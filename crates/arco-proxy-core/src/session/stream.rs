@@ -73,7 +73,8 @@ const BODY_READ: usize = 64 * 1024;
 ///
 /// [`FrontendReader::read`] and [`FrontendReader::read_within`] are cancel-safe: their only await point is
 /// `read_buf`, which either reads bytes into the buffer or reads nothing, so dropping the future (in
-/// `tokio::select!` or on a timeout) loses no data and a later call continues where it stopped. The codec's `read_message` is not, which is why the session uses this instead.
+/// `tokio::select!` or on a timeout) loses no data and a later call continues where it stopped. The codec's
+/// `read_message` is not, which is why the session uses this instead.
 pub(crate) struct FrontendReader {
     buf: BytesMut,
 }

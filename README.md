@@ -148,10 +148,15 @@ Run it with `arco-proxy --config arco-proxy.toml`. Clients connect to port 6432 
 the same password. The pool's password comes from `{ env = "NAME" }`, `{ file = "/path" }` or `{ value = "..." }`.
 
 Optional settings: in `[node]`, `max_clients` (5000), `query_wait_timeout` ("30s"), `server_idle_timeout` ("60s"),
-`server_lifetime` ("1h"), `connect_timeout` ("120s"), `prepared_cache_size` (200 statements per server connection)
-and `[node.tls]` with `cert_file`, `key_file` and `required`; per upstream, `tls` and `ca_file`; per pool,
-`upstream_database` when the database has another name on the server. Durations are written like `"500ms"`, `"30s"`,
-`"5m"` or `"1h"`. A configuration with an error is refused as a whole, and error messages never show a password.
+`server_lifetime` ("1h"), `connect_timeout` ("120s"), `prepared_cache_size` (200 statements per server connection),
+`client_write_timeout` ("30s") and `[node.tls]` with `cert_file`, `key_file` and `required`; per upstream, `tls` and
+`ca_file`; per pool, `upstream_database` when the database has another name on the server. Durations are written like
+`"500ms"`, `"30s"`, `"5m"` or `"1h"`. A configuration with an error is refused as a whole, and error messages never
+show a password.
+
+`client_write_timeout` is the time a client that holds a server connection gets to accept each chunk of up to 64 KiB
+of its result; a client that takes longer is disconnected. At the default, a client that reads a large result more
+slowly than a few tens of kilobytes per second can be cut. Raise the setting if you have such clients.
 
 ## Running the tests
 

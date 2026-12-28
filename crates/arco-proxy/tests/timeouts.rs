@@ -186,6 +186,7 @@ async fn non_reading_client_in_copy_out_is_cut() {
     let mut frozen = env.frozen().await;
     let first = backend_pid(frozen.raw()).await;
     let mut second = env.raw().await;
+    let start = Instant::now();
     frozen
         .raw()
         .send_query("copy (select repeat('x',1000) from generate_series(1,200000)) to stdout")
@@ -194,6 +195,10 @@ async fn non_reading_client_in_copy_out_is_cut() {
     let other = tokio::time::timeout(LIMIT + SLACK, backend_pid(&mut second))
         .await
         .expect("the connection of a client that does not read must be given up");
+    assert!(
+        start.elapsed() >= LIMIT,
+        "the first client was not holding the connection"
+    );
     assert_ne!(first, other);
     assert!(frozen.freeze(Duration::ZERO).await.closed);
 }
@@ -233,8 +238,8 @@ async fn idle_in_transaction_is_closed() {
     let mut c = env.raw().await;
     let mut second = env.raw().await;
     assert_eq!(tags(&c.query("BEGIN").await), "CZ");
-    c.query("insert into t (who, n) values ('lost', -1)").await;
     let since = Instant::now();
+    c.query("insert into t (who, n) values ('lost', -1)").await;
     assert_closed(&mut c, since, LIMIT, "25P03", IN_TRANSACTION).await;
     let r = tokio::time::timeout(
         SLACK,
@@ -369,11 +374,12 @@ async fn activity_restarts_the_idle_clock() {
         return;
     };
     let mut c = env.raw().await;
+    let mut since = Instant::now();
     for _ in 0..2 {
         tokio::time::sleep(IDLE_LIMIT * 6 / 10).await;
+        since = Instant::now();
         assert_eq!(tags(&c.exchange(&[sync()]).await), "Z");
     }
-    let since = Instant::now();
     assert_closed(&mut c, since, IDLE_LIMIT, "57P05", IDLE_SESSION).await;
 }
 

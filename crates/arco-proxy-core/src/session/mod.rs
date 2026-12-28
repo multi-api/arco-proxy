@@ -14,8 +14,9 @@
 //!
 //! # Bounds on the client
 //!
-//! While a connection is held, a client that accepts no output for `client_write_timeout` or sends nothing for
-//! `idle_in_transaction_timeout` is closed; without one, `client_idle_timeout` bounds both.
+//! While a connection is held, a client that does not accept a whole chunk of output (64 KiB, or what is left) within
+//! `client_write_timeout`, or sends nothing for `idle_in_transaction_timeout`, is closed; without one,
+//! `client_idle_timeout` bounds both.
 //!
 //! # Reading both sides
 //!
@@ -75,7 +76,8 @@ use stream::{ClientStream, FrontendReader};
 
 /// Bound on the ROLLBACK sent for a client that left inside a transaction; past it the connection is closed.
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bound on writing a final error to a client that is going away.
+/// Bound on writing a final error to a client that is going away, unless a server connection is held and
+/// `client_write_timeout` is shorter.
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on flushing a reply to the client before its dirty connection is reset, unless `client_write_timeout` is
 /// shorter; past it the client is closed.
@@ -114,7 +116,8 @@ pub enum SessionError {
     Protocol(&'static str),
     /// Startup and authentication took longer than `startup_timeout`.
     StartupTimeout,
-    /// The client accepted no output, or sent nothing, for as long as the named setting allows.
+    /// The client did not accept a whole chunk of output (at most 64 KiB), or sent nothing, within the time the named
+    /// setting allows.
     ClientTimeout(&'static str),
     /// The TLS handshake with the client failed.
     Tls,
@@ -571,10 +574,11 @@ where
         self.batch.is_empty() && !self.unsynced && !self.replies.discarding()
     }
 
-    /// Writes what waits for the client. With a connection held, a client that accepts nothing for
-    /// `client_write_timeout` loses it: the connection is closed, as the rest of its reply is unread. Without one,
-    /// the client only occupies its slot and `client_idle_timeout` applies. After either the client must not be
-    /// written to again, since it may have got half a message.
+    /// Writes what waits for the client. With a connection held, a client that does not accept a whole chunk of
+    /// [`FLUSH_AT`] bytes (or what is left) within `client_write_timeout` loses it, even if it accepted a part: the
+    /// connection is closed, as the rest of its reply is unread. Without one, the client only occupies its slot and
+    /// `client_idle_timeout` applies. After either the client must not be written to again, since it may have got half
+    /// a message.
     async fn flush(&mut self) -> Result<(), SessionError> {
         let node = &self.shared.config.node;
         let (limit, setting) = if self.checkout.is_some() {
@@ -618,11 +622,16 @@ where
         Err(SessionError::ClientTimeout(setting))
     }
 
-    /// Sends a FATAL error and closes the client side, best effort and bounded in time.
+    /// Sends a FATAL error and closes the client side, best effort and bounded by [`FAREWELL_TIMEOUT`], or by
+    /// `client_write_timeout` if that is shorter and a server connection waits for it.
     async fn farewell(&mut self, sqlstate: &str, message: &str) {
+        let mut limit = FAREWELL_TIMEOUT;
+        if self.checkout.is_some() {
+            limit = limit.min(self.shared.config.node.client_write_timeout);
+        }
         self.out
             .extend_from_slice(&error_response("FATAL", sqlstate, message));
-        let _ = tokio::time::timeout(FAREWELL_TIMEOUT, async {
+        let _ = tokio::time::timeout(limit, async {
             let _ = self.write_out(None, "").await;
             let _ = self.stream.shutdown().await;
         })
@@ -1501,7 +1510,8 @@ mod tests {
     const BIG: usize = 16 * 1024;
 
     /// A scripted PostgreSQL that logs every simple query it gets: trust login; each `;`-separated statement
-    /// answers its CommandComplete, `SELECT big` after one DataRow of [`BIG`] bytes. Every reply ends idle.
+    /// answers its CommandComplete, `SELECT big` after one DataRow of [`BIG`] bytes. Every reply ends idle, except
+    /// that of a query starting with `BEGIN`.
     async fn stall_server(listener: TcpListener, log: Arc<Mutex<Vec<String>>>) {
         loop {
             let (mut s, _) = listener.accept().await.unwrap();
@@ -1539,7 +1549,8 @@ mod tests {
                             r.extend_from_slice(&command_complete("SELECT 0"));
                         }
                     }
-                    r.extend_from_slice(&ready_for_query(b'I'));
+                    let in_transaction = q.starts_with("BEGIN");
+                    r.extend_from_slice(&ready_for_query(if in_transaction { b'T' } else { b'I' }));
                     if s.write_all(&r).await.is_err() {
                         break;
                     }
@@ -1766,6 +1777,36 @@ mod tests {
         ));
         assert_eq!(pool.stats().idle, 1, "reset and returned");
         assert!(log.lock().unwrap().last().unwrap().starts_with("RESET"));
+        drop(stalled);
+    }
+
+    /// The error for a client silent inside a transaction holds the connection no longer than the write timeout when
+    /// the client does not read it.
+    #[tokio::test]
+    async fn idle_in_transaction_farewell_obeys_a_shorter_write_timeout() {
+        let (shared, pool, _log) = stall_setup_with(|n| {
+            n.idle_in_transaction_timeout = Some(Duration::from_millis(100));
+            n.client_write_timeout = Duration::from_millis(300);
+        })
+        .await;
+        let start = tokio::time::Instant::now();
+        // The reply (35 CommandCompletes of 14 bytes and a ReadyForQuery) fits the client's 512 bytes; the error does
+        // not fit after it.
+        let query = format!("{}\0", vec!["BEGIN"; 35].join(";"));
+        let (stalled, session) = stalled_client(&shared, query.as_bytes()).await;
+        let ended = tokio::time::timeout(Duration::from_secs(3), session)
+            .await
+            .expect("bounded by the write timeout, not by 5 s")
+            .unwrap();
+        assert!(matches!(
+            ended,
+            Err(SessionError::ClientTimeout(IDLE_IN_TRANSACTION_TIMEOUT))
+        ));
+        assert!(
+            start.elapsed() >= Duration::from_millis(400),
+            "the error had its time to be read"
+        );
+        assert_eq!(pool.stats().idle, 1, "rolled back and returned");
         drop(stalled);
     }
 
