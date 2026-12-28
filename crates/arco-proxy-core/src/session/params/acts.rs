@@ -44,10 +44,10 @@ impl Acts {
         self.portals.get(cut(portal)).copied().unwrap_or(unlisted)
     }
 
-    /// Whether any of them clears the statements, or may.
-    pub(super) fn may_clear(&self) -> bool {
+    /// Whether any of them [unsettles](Act::unsettles) what comes behind it, or may.
+    pub(super) fn may_unsettle(&self) -> bool {
         let mut all = self.portals.values().chain([&self.unnamed]);
-        self.refused || all.any(|a| a.clears() || *a == Act::Unforeseen)
+        self.refused || all.any(|a| a.unsettles())
     }
 }
 
@@ -61,7 +61,7 @@ mod tests {
         let mut a = Acts::default();
         a.bind(&[b'p'; 64], ClearsStatements);
         assert_eq!(a.of(&[b'p'; 63]), ClearsStatements, "cut");
-        assert!(a.may_clear());
+        assert!(a.may_unsettle());
         for i in 0..MAX_ACT_PORTALS {
             a.bind(format!("{i}").as_bytes(), EndsFailedBlock);
         }
@@ -73,7 +73,7 @@ mod tests {
         a.bind(b"0", Other);
         assert_eq!(a.of(b"1"), EndsFailedBlock, "known all the same");
         assert_eq!(a.of(b"0"), Unforeseen, "or the one there was no room for");
-        assert!(a.may_clear(), "the one there was no room for may");
+        assert!(a.may_unsettle(), "the one there was no room for may");
     }
 
     #[test]
@@ -86,7 +86,7 @@ mod tests {
             a.bind(format!("{i}").as_bytes(), EndsFailedBlock);
         }
         assert_eq!(a.of(b"none"), Other);
-        assert!(!a.may_clear());
+        assert!(!a.may_unsettle());
         // One of them bound again.
         a.bind(b"0", RollsBackTo);
         assert_eq!((a.of(b"0"), a.of(b"none")), (RollsBackTo, Other));

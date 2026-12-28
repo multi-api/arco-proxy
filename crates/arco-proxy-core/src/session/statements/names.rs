@@ -1,4 +1,4 @@
-use super::lexer::{Lexer, Tok, Token, Unterminated};
+use super::lexer::{Lexer, Tok, Token, Unterminated, is_one_piece};
 #[cfg(doc)]
 use super::maps::StatementId;
 
@@ -184,15 +184,17 @@ pub fn touches_server_names(sql: &[u8]) -> bool {
 
 /// Whether the text has a `U&"` and one of the words without which the name after it does no harm, wherever they stand.
 fn may_name_by_escapes(sql: &[u8]) -> bool {
-    let has = |word: &[u8]| {
-        let first = [word[0], word[0].to_ascii_uppercase()];
-        let starts = sql.iter().enumerate().filter(|(_, b)| first.contains(b));
-        starts.into_iter().any(|(at, _)| {
-            sql.get(at..at + word.len())
-                .is_some_and(|w| w.eq_ignore_ascii_case(word))
-        })
-    };
-    has(b"u&\"") && (has(b"prepare") || has(b"deallocate"))
+    has(sql, b"u&\"") && (has(sql, b"prepare") || has(sql, b"deallocate"))
+}
+
+/// Whether `word`, given in lower case, stands anywhere in the text, in any case.
+fn has(sql: &[u8], word: &[u8]) -> bool {
+    let first = [word[0], word[0].to_ascii_uppercase()];
+    let mut starts = sql.iter().enumerate().filter(|(_, b)| first.contains(b));
+    starts.any(|(at, _)| {
+        sql.get(at..at + word.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+    })
 }
 
 /// Whether `arco_` stands anywhere in the text: `whole`, as the start of a name of the proxy.
@@ -271,9 +273,288 @@ pub(crate) fn rolls_back_to(sql: &[u8]) -> bool {
     to.is_some_and(|t| t.is("to")) && toks.all(|t| t.is_ok())
 }
 
+/// What statement text that is no `SET` may do to what the names in the statements behind it stand for: it calls
+/// `set_config`, or makes a temporary table, which is found before all others. That holds up to the end of the transaction
+/// at least.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Shift {
+    /// By a `set_config` that may be about the `search_path` or the role, and may be for the session.
+    pub(crate) session: bool,
+    /// By a table, view or sequence that may outlive the transaction.
+    pub(crate) temp: bool,
+}
+
+/// The [`Shift`] of a text, whichever of its statements it is, or `None`. It is looked for in both readings of ordinary
+/// literals, since the server's `standard_conforming_strings` is not known here. A mention of `set_config` is enough; that
+/// it is harmless beyond the transaction has to be plain.
+pub(crate) fn shifts_names(sql: &[u8]) -> Option<Shift> {
+    // Once over the text for all of them: most have none.
+    let (mut config, mut temp) = (false, false);
+    for (at, b) in sql.iter().enumerate() {
+        let word: &[u8] = match b {
+            b's' | b'S' => b"set_config",
+            b'u' | b'U' => b"u&\"",
+            b't' | b'T' => b"temp",
+            _ => continue,
+        };
+        let here = sql.get(at..at + word.len());
+        if here.is_some_and(|here| here.eq_ignore_ascii_case(word)) {
+            temp |= word == b"temp";
+            config |= word != b"temp";
+        }
+    }
+    if !config && !temp {
+        return None;
+    }
+    let mut found = None;
+    for backslash_quotes in [false, true] {
+        if scan_shifts(sql, backslash_quotes, &mut found).is_err() && config {
+            // The server rejects it, unless it is the proxy that misreads it.
+            found.get_or_insert_default();
+        }
+    }
+    found
+}
+
+fn scan_shifts(
+    sql: &[u8],
+    backslash_quotes: bool,
+    found: &mut Option<Shift>,
+) -> Result<(), Unterminated> {
+    let mut toks = Lexer::new(sql, backslash_quotes);
+    // The two tokens before, comments left out.
+    let mut before: [Option<Token<'_>>; 2] = [None; 2];
+    // Of the statement in hand: it has a `CREATE`, makes something temporary, and that is dropped `ON COMMIT`.
+    let (mut creates, mut temp, mut drops) = (false, false, false);
+    loop {
+        let token = match toks.next().transpose() {
+            Ok(Some(t)) if t.kind == Tok::Comment => continue,
+            Ok(t) => t,
+            Err(e) => {
+                if temp {
+                    found.get_or_insert_default().temp = true;
+                }
+                return Err(e);
+            }
+        };
+        let Some(token) = token.filter(|t| t.kind != Tok::Semi) else {
+            if temp {
+                found.get_or_insert_default().temp |= !drops;
+            }
+            if token.is_none() {
+                return Ok(());
+            }
+            before = [None; 2];
+            (creates, temp, drops) = (false, false, false);
+            continue;
+        };
+        let was = |i: usize, words: &[&str]| {
+            before[i].is_some_and(|t: Token<'_>| words.iter().any(|w| t.is(w)))
+        };
+        // `INSERT INTO temp` is about a table of that name.
+        let selects_into = was(0, &["into"]) && !was(1, &["insert", "merge"]);
+        creates |= token.is("create");
+        temp |= if token.is("temp") || token.is("temporary") {
+            selects_into || was(0, &["create", "replace", "local", "global"])
+        } else {
+            let made = ["table", "view", "sequence", "exists"];
+            names_temp_schema(token) && (selects_into || (creates && was(0, &made)))
+        };
+        drops |= token.is("drop") && was(0, &["commit"]) && was(1, &["on"]);
+        // An identifier with an escape character of its own: whatever it names.
+        if token.is("uescape") && before[0].is_some_and(|t| t.kind == Tok::Unicode) {
+            found.get_or_insert_default().session = true;
+        }
+        if is_set_config(token) {
+            let shift = found.get_or_insert_default();
+            if !shift.session {
+                shift.session = !passes_with_transaction(&mut toks);
+            }
+        }
+        before = [Some(token), before[0]];
+    }
+}
+
+/// `pg_temp`, or the name of the schema that stands for.
+fn names_temp_schema(token: Token<'_>) -> bool {
+    let name = match token.kind {
+        Tok::Word => token.text,
+        Tok::Quoted => &token.text[1..token.text.len() - 1],
+        // Whatever it names.
+        Tok::Unicode => return true,
+        _ => return false,
+    };
+    let start = name.get(..7);
+    start.is_some_and(|s| s.eq_ignore_ascii_case(b"pg_temp"))
+        && matches!(name.get(7), None | Some(b'_'))
+}
+
+/// For a `U&"..."` identifier `true` also when the proxy cannot tell.
+fn is_set_config(token: Token<'_>) -> bool {
+    match token.kind {
+        Tok::Quoted => &token.text[1..token.text.len() - 1] == b"set_config",
+        Tok::Unicode => unicode_name(&token.text[2..]).is_none_or(|n| n.bytes() == b"set_config"),
+        _ => token.is("set_config"),
+    }
+}
+
+/// Reads on behind a `set_config`: whether what it sets has nothing to do with names (a literal says which parameter it
+/// is), or ends with the transaction (the literal `true` says so). It goes no further than it has to, and not behind the
+/// end of the call, nor into another one.
+fn passes_with_transaction(toks: &mut Lexer<'_>) -> bool {
+    let mut next = || loop {
+        match toks.next()?.ok()? {
+            t if t.kind == Tok::Comment => {}
+            t => return Some(t),
+        }
+    };
+    let is = |t: Option<Token<'_>>, p: &[u8]| t.is_some_and(|t| t.text == p);
+    let open = next();
+    if !is(open, b"(") {
+        // Not a call, unless it is an identifier whose escape character is still to come.
+        return !open.is_some_and(|t| t.is("uescape"));
+    }
+    let name = next().filter(|t| is_one_piece(t.text) && !t.text.contains(&b'\\'));
+    let Some(name) = name.filter(|_| is(next(), b",")) else {
+        return false;
+    };
+    let name = &name.text[1..name.text.len() - 1];
+    let about_names: [&[u8]; 3] = [b"search_path", b"role", b"session_authorization"];
+    if !about_names.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        return true;
+    }
+    let mut depth = 0;
+    loop {
+        let Some(token) = next().filter(|t| !is_set_config(*t)) else {
+            return false;
+        };
+        match token.text {
+            b"(" | b"[" => depth += 1,
+            b")" | b"]" if depth == 0 => return false,
+            b")" | b"]" => depth -= 1,
+            b"," if depth == 0 => break,
+            _ => {}
+        }
+    }
+    next().is_some_and(|t| t.is("true")) && is(next(), b")")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_shifts_names() {
+        let of = |session, temp| Some(Shift { session, temp });
+        let (passes, stays) = (of(false, false), of(true, false));
+        for (sql, want) in [
+            ("select 1", None),
+            ("select * from templates where temp > 1", None),
+            (
+                "select 'set_config', $$set_config('search_path', 'a', false)$$",
+                None,
+            ),
+            ("select 1 -- set_config", None),
+            ("select set_config('search_path', 'a', true)", passes),
+            (
+                "SELECT pg_catalog.Set_Config ( 'Search_Path' , $1, TRUE )",
+                passes,
+            ),
+            ("select \"set_config\"('role', f(1, a[2, 3]), true)", passes),
+            (
+                "select U&\"set\\005fconfig\"('search_path', 'a', true)",
+                passes,
+            ),
+            // Which parameter it is says enough.
+            ("select set_config('app.tenant', '7', false)", passes),
+            ("select set_config('app.tenant', $1, $2) from t", passes),
+            ("drop function set_config", passes),
+            ("select set_config('search_path', 'a', false)", stays),
+            ("select set_config('search_path', 'a', $1)", stays),
+            (
+                "select set_config('search_path', 'a', true and false)",
+                stays,
+            ),
+            ("select set_config('search_path', 'a', not true)", stays),
+            ("select set_config('role', 'a', 'f')", stays),
+            ("select set_config($1, 'a', false)", stays),
+            ("select set_config(name, setting, true) from s", stays),
+            ("select set_config('search' || '_path', 'a', false)", stays),
+            (
+                "select set_config(is_local => false, setting_name => 'x', new_value => '')",
+                stays,
+            ),
+            ("select set_config(E'search\\137path', 'a', false)", stays),
+            ("select set_config('search\\137path', 'a', false)", stays),
+            (
+                "select set_config('app.a', set_config('search_path', 'a', false), true)",
+                stays,
+            ),
+            (
+                "select set_config('role', set_config('search_path', 'a', false), true)",
+                stays,
+            ),
+            (
+                "select set_config('app.a', 'b', true), set_config('role', 'b', false)",
+                stays,
+            ),
+            (
+                "select U&\"set!005fconfig\" uescape '!' ('app.a', 'a', true)",
+                stays,
+            ),
+            // Hidden in a literal if backslashes are ordinary characters, and the other way round.
+            ("select '\\'', set_config('role', 'a', false), '--'", stays),
+            ("select '\\', set_config('role', 'a', false), '--'", stays),
+            // It ends in one reading only.
+            ("select set_config('app.a', 'C:\\', false)", passes),
+            ("select set_config", passes),
+            ("begin; select set_config('search_path', 'a', true)", passes),
+            ("create temp table t (a int)", of(false, true)),
+            (
+                "CREATE LOCAL TEMPORARY TABLE IF NOT EXISTS t (a int)",
+                of(false, true),
+            ),
+            ("create or replace temp view t as select 1", of(false, true)),
+            ("create temp sequence t", of(false, true)),
+            ("create temp table t (a int) on commit drop", passes),
+            ("create temp table t on commit drop as select 1", passes),
+            (
+                "create temp table t (a int) on commit delete rows",
+                of(false, true),
+            ),
+            (
+                "create temp table t () on commit drop; create temp table s ()",
+                of(false, true),
+            ),
+            ("select 1 as v into temp t", of(false, true)),
+            (
+                "select 1 as v into temporary table t from s",
+                of(false, true),
+            ),
+            ("create table pg_temp.t (a int)", of(false, true)),
+            (
+                "create table if not exists \"pg_temp\".t (a int)",
+                of(false, true),
+            ),
+            ("select 1 into pg_temp_3.t", of(false, true)),
+            (
+                "create temp table t as select set_config('role', 'a', false)",
+                of(true, true),
+            ),
+            // Not a relation, or none that is new.
+            (
+                "create function pg_temp.f() returns int language sql as 'select 1'",
+                None,
+            ),
+            ("create table t as select * from pg_temp.s", None),
+            ("insert into temp values (1)", None),
+            ("insert into pg_temp.t values (1)", None),
+            ("select temp from temporary", None),
+            ("drop table pg_temp.t", None),
+        ] {
+            assert_eq!(shifts_names(sql.as_bytes()), want, "{sql}");
+        }
+    }
 
     #[test]
     fn rollback_to_a_savepoint() {

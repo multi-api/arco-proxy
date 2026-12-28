@@ -35,7 +35,7 @@ pub fn statement(sql: &[u8]) {
 }
 
 /// The parts of [`statement`], by name.
-pub fn classifiers() -> [(&'static str, impl Fn(&[u8]) + Copy); 4] {
+pub fn classifiers() -> [(&'static str, impl Fn(&[u8]) + Copy); 5] {
     session::CLASSIFIERS
 }
 

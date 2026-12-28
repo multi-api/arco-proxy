@@ -2198,6 +2198,513 @@ async fn behind_a_set_role_a_known_path_is_not_shared() {
         .expect("drop the role");
 }
 
+/// Two clients whose own path is `b`: `one` runs `before` in a transaction, prepares a text there and runs `after`; then `two`
+/// prepares the same text, which has to be about `b.t` for it. `known`: the proxy can read the path. Says what went wrong.
+async fn shared_wrongly(
+    env: &Env,
+    known: bool,
+    what: &str,
+    before: &[&str],
+    after: &[&str],
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for batched in [false, true] {
+        let sql = format!("select v from t /* {what} {batched} */");
+        let (mut one, mut two) = (env.raw().await, env.raw().await);
+        for c in [&mut one, &mut two] {
+            assert_eq!(answers(&c.query("set search_path = b").await), "CZ");
+        }
+        if batched {
+            let mut batch: Vec<Frame> = before.iter().flat_map(|s| run("", s)).collect();
+            batch.extend(run("q", &sql));
+            batch.push(sync());
+            let r = one.exchange(&batch).await;
+            assert!(!tags(&r).contains('E'), "{what}: {:?}", seen(&r));
+        } else {
+            for sql in before {
+                assert!(!tags(&one.query(sql).await).contains('E'), "{what}: {sql}");
+            }
+            prepared(&mut one, "q", &sql).await;
+        }
+        for sql in after {
+            assert!(!tags(&one.query(sql).await).contains('E'), "{what}: {sql}");
+        }
+        let got = prepared(&mut two, "q", &sql).await;
+        if got != ["2"] {
+            wrong.push(format!("{what}, one batch {batched}: {got:?}"));
+        }
+        // The client's own use of it later: prepared anew if nobody knew the path, else what a session of its own gets, which
+        // is a refusal, since the row has another type under the path it has now.
+        let later = one.exchange(&bind_exec("q", &[])).await;
+        let mut direct = env.direct().await;
+        for sql in ["set search_path = b"].iter().chain(before) {
+            direct.query(sql).await;
+        }
+        prepared(&mut direct, "q", &sql).await;
+        for sql in after {
+            direct.query(sql).await;
+        }
+        let theirs = direct.exchange(&bind_exec("q", &[])).await;
+        // Where the path is reported a client keeps the one that a function gave it for the session.
+        let same = seen(&later) == seen(&theirs) && (known || answers(&later) != "EZ");
+        if values(&later) != ["2"] && !same {
+            wrong.push(format!(
+                "{what}, one batch {batched}, later: {:?}",
+                seen(&later)
+            ));
+        }
+    }
+    wrong
+}
+
+/// What `SET LOCAL` gives is the path a text means its tables by, up to the end of the transaction.
+#[tokio::test]
+async fn a_local_path_is_not_shared_with_the_session_path() {
+    let Some(env) = setup_sized("localpath", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    let ways: [(&str, &[&str]); 4] = [
+        ("local", &["begin", "set local search_path = a"]),
+        (
+            "over the session's",
+            &[
+                "begin",
+                "set search_path = b",
+                "set local search_path to 'a'",
+            ],
+        ),
+        ("by its other name", &["begin", "set local schema 'a'"]),
+        ("quoted", &["begin", "set local \"search_path\" = a"]),
+    ];
+    let mut wrong = Vec::new();
+    for (what, before) in ways {
+        for end in ["commit", "rollback"] {
+            let what = format!("{what}, {end}");
+            let known = !what.starts_with("by its") && !what.starts_with("quoted");
+            wrong.extend(shared_wrongly(&env, known, &what, before, &[end]).await);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_local_path_undone_by_a_savepoint_is_nobody_elses() {
+    let Some(env) = setup_sized("localundone", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    let ways: [(&str, &[&str]); 2] = [
+        (
+            "back to another",
+            &[
+                "begin",
+                "set local search_path = a",
+                "savepoint s",
+                "set local search_path = b",
+                "rollback to s",
+            ],
+        ),
+        (
+            "back to the session's",
+            &[
+                "begin",
+                "savepoint s",
+                "set local search_path = a",
+                "rollback to s",
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, before) in ways {
+        wrong.extend(shared_wrongly(&env, false, what, before, &["commit"]).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The role decides which schemas of a path count, and what `"$user"` is.
+#[tokio::test]
+async fn a_local_role_is_nobody_elses() {
+    let Some(env) = setup_sized("localrole", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    let (name, role) = (&env.name, format!("{}_other", env.name));
+    let admin = admin_client(&env.pg, "postgres").await;
+    for sql in [
+        format!("drop role if exists {role}"),
+        format!("create role {role}"),
+        format!("grant {role} to {name}"),
+    ] {
+        admin.batch_execute(&sql).await.expect("prepare the role");
+    }
+    // It may not use schema `a`, and has one of its own name.
+    for sql in [
+        format!("grant usage on schema b to {role}"),
+        format!("grant select on b.t to {role}"),
+        format!("create schema {role}"),
+        format!("create table {role}.t (v date)"),
+        format!("insert into {role}.t values ('2026-01-01')"),
+        format!("grant usage on schema {role} to {role}"),
+        format!("grant select on {role}.t to {role}"),
+    ] {
+        migrate(&env, &sql).await;
+    }
+    let mut wrong = Vec::new();
+    for (i, (path, as_role, as_self)) in
+        [("a, b", "2", "of a"), ("\"$user\", b", "2026-01-01", "2")]
+            .into_iter()
+            .enumerate()
+    {
+        for form in ["set local role", "set local role ="] {
+            let sql = format!("select v from t /* {i} {} */", form.len());
+            let (mut one, mut two) = (env.raw().await, env.raw().await);
+            for c in [&mut one, &mut two] {
+                let set = format!("set search_path = {path}");
+                assert_eq!(answers(&c.query(&set).await), "CZ");
+            }
+            for sql in ["begin", &format!("{form} {role}")] {
+                assert!(!tags(&one.query(sql).await).contains('E'), "{sql}");
+            }
+            assert_eq!(prepared(&mut one, "q", &sql).await, [as_role]);
+            assert_eq!(answers(&one.query("commit").await), "CZ");
+            let got = prepared(&mut two, "q", &sql).await;
+            if got != [as_self] {
+                wrong.push(format!("{path}, {form}: {got:?}"));
+            }
+        }
+    }
+    migrate(&env, &format!("drop schema {role} cascade")).await;
+    migrate(&env, &format!("drop owned by {role}")).await;
+    let drop = format!("drop role {role}");
+    admin.batch_execute(&drop).await.expect("drop the role");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_path_set_by_set_config_is_nobody_elses() {
+    let Some(env) = setup_sized("configpath", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    let mut wrong = Vec::new();
+    for (what, call) in [
+        ("local", "select set_config('search_path', 'a', true)"),
+        ("session", "select set_config('search_path', 'a', false)"),
+        (
+            "quoted",
+            "select pg_catalog.\"set_config\"('search_path', 'a', true)",
+        ),
+        (
+            "by a cursor",
+            "declare c cursor for select set_config('search_path', 'a', true)",
+        ),
+    ] {
+        let fetch = if what == "by a cursor" {
+            "fetch c"
+        } else {
+            "select 1"
+        };
+        let before = ["begin", call, fetch];
+        wrong.extend(shared_wrongly(&env, false, what, &before, &["commit"]).await);
+    }
+    // Several statements in one query, and one that was prepared by the protocol in an earlier transaction.
+    let query = "begin; select set_config('search_path', 'a', true)";
+    let sql = "select v from t /* several */";
+    let (mut one, mut two) = (env.raw().await, env.raw().await);
+    for c in [&mut one, &mut two] {
+        assert_eq!(answers(&c.query("set search_path = b").await), "CZ");
+    }
+    assert!(!tags(&one.query(query).await).contains('E'));
+    assert_eq!(prepared(&mut one, "q", sql).await, ["of a"]);
+    one.query("commit").await;
+    let got = prepared(&mut two, "q", sql).await;
+    if got != ["2"] {
+        wrong.push(format!("several: {got:?}"));
+    }
+    let sql = "select v from t /* bound */";
+    let parse = parse("set", "select set_config($1, $2, true)", &[]);
+    assert_eq!(answers(&one.exchange(&[parse, sync()]).await), "1Z");
+    one.query("begin").await;
+    let r = one.exchange(&bind_exec("set", &["search_path", "a"])).await;
+    assert_eq!(values(&r), ["a"]);
+    assert_eq!(prepared(&mut one, "q2", sql).await, ["of a"]);
+    one.query("commit").await;
+    let got = prepared(&mut two, "q2", sql).await;
+    if got != ["2"] {
+        wrong.push(format!("bound: {got:?}"));
+    }
+    // One for the session does not stay on the connection either.
+    let mut nobody = env.raw().await;
+    let shown = values(&nobody.query("show search_path").await);
+    one.query("select set_config('search_path', 'a', false)")
+        .await;
+    let now = values(&nobody.query("show search_path").await);
+    if now != shown {
+        wrong.push(format!("left to another client: {now:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_block_that_may_set_the_path_is_nobody_elses() {
+    let Some(env) = setup_sized("blockpath", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    let body = "$$ begin set local search_path = a; end $$";
+    migrate(
+        &env,
+        &format!("create procedure b.p() language plpgsql as {body}"),
+    )
+    .await;
+    let block = format!("do {body}");
+    let mut wrong = Vec::new();
+    for (what, sql) in [("do", block.as_str()), ("call", "call b.p()")] {
+        wrong.extend(shared_wrongly(&env, false, what, &["begin", sql], &["commit"]).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A function whose call does not show that it changes the path: PostgreSQL tells of it from 18 on, with the next
+/// ReadyForQuery.
+#[tokio::test]
+async fn a_path_changed_by_a_function_is_nobody_elses_where_it_is_reported() {
+    let Some(env) = setup_sized("functionpath", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    if !env
+        .raw()
+        .await
+        .params
+        .iter()
+        .any(|(k, _)| k == "search_path")
+    {
+        skipped("search_path is reported from PostgreSQL 18 on");
+        return;
+    }
+    let body = "$$ begin set local search_path = a; return 1; end $$";
+    let create = format!("create function b.moves() returns int language plpgsql as {body}");
+    migrate(&env, &create).await;
+    let sql = "select v from t";
+    let (mut one, mut two) = (env.raw().await, env.raw().await);
+    for c in [&mut one, &mut two] {
+        c.query("set search_path = b").await;
+    }
+    for sql in ["begin", "select b.moves()"] {
+        assert!(!tags(&one.query(sql).await).contains('E'), "{sql}");
+    }
+    assert_eq!(prepared(&mut one, "q", sql).await, ["of a"]);
+    one.query("commit").await;
+    assert_eq!(prepared(&mut two, "q", sql).await, ["2"]);
+}
+
+/// `pg_temp` is searched before all others. A temporary table is there up to the end of its transaction, or for as long as
+/// the connection: then whatever is prepared on it later can be about the table.
+#[tokio::test]
+async fn a_temp_table_is_nobody_elses() {
+    let Some(env) = setup_sized("temptable", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    let drops = "create temp table t (v date) on commit drop";
+    let stays = "create temporary table t (v date)";
+    let drop = "drop table pg_temp.t";
+    let mut wrong = Vec::new();
+    for (what, before, after) in [
+        ("on commit drop", &["begin", drops][..], &["commit"][..]),
+        ("rolled back", &["begin", stays], &["rollback"]),
+        ("dropped", &["begin", stays], &["commit", drop]),
+        (
+            "into",
+            &["begin", "select 'x' as v into temp t"],
+            &["commit", drop],
+        ),
+        (
+            "by its schema",
+            &["begin", "create table pg_temp.t (v date)"],
+            &["rollback"],
+        ),
+        // The transaction of the table is long over.
+        ("stayed", &[stays, "begin", "select 1"], &["commit", drop]),
+    ] {
+        wrong.extend(shared_wrongly(&env, false, what, before, after).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A path that the proxy could read is known: what is prepared under it is for all who have it.
+#[tokio::test]
+async fn two_clients_with_the_same_local_path_share() {
+    let Some(env) = setup_sized("localshared", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    let mut watch = env.raw().await;
+    let pid = backend(&mut watch).await;
+    let sql = "select v from t /* mark */";
+    for own in ["b", "a", "public"] {
+        let mut c = env.raw().await;
+        c.query(&format!("set search_path = {own}")).await;
+        for sql in ["begin", "set local search_path = a"] {
+            assert_eq!(answers(&c.query(sql).await), "CZ");
+        }
+        // Were it sent to the server, there would be another or an error.
+        assert_eq!(prepared(&mut c, "q", sql).await, ["of a"], "{own}");
+        assert_eq!(answers(&c.query("commit").await), "CZ");
+        assert_eq!(on_server(&mut watch, "mark").await, "1", "{own}");
+    }
+    // In a batch, and by one who has the path for the session.
+    let mut c = env.raw().await;
+    let mut batch: Vec<Frame> = ["begin", "set local search_path = a"]
+        .iter()
+        .flat_map(|s| run("", s))
+        .collect();
+    batch.extend(run("q", sql));
+    batch.extend(run("", "commit"));
+    batch.push(sync());
+    assert_eq!(values(&c.exchange(&batch).await), ["of a"]);
+    let mut c = env.raw().await;
+    c.query("set search_path = a").await;
+    assert_eq!(prepared(&mut c, "q", sql).await, ["of a"]);
+    assert_eq!(on_server(&mut watch, "mark").await, "1");
+    assert_eq!(backend(&mut watch).await, pid);
+}
+
+#[tokio::test]
+async fn a_local_path_ends_with_its_transaction() {
+    let Some(env) = setup_sized("localends", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    let mut watch = env.raw().await;
+    for (i, end) in [
+        "commit",
+        "rollback",
+        "commit and chain",
+        "rollback and chain",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for batched in [false, true] {
+            let sql = format!("select v from t /* mark {i} {batched} */");
+            let (mut one, mut two) = (env.raw().await, env.raw().await);
+            for c in [&mut one, &mut two] {
+                assert_eq!(answers(&c.query("set search_path = b").await), "CZ");
+            }
+            if batched {
+                let mut batch: Vec<Frame> = ["begin", "set local search_path = a"]
+                    .iter()
+                    .flat_map(|s| run("", s))
+                    .collect();
+                batch.extend(run("q", &sql));
+                batch.extend(run("", end));
+                batch.extend(run("q2", &sql));
+                batch.push(sync());
+                let r = one.exchange(&batch).await;
+                assert_eq!(values(&r), ["of a", "2"], "{end}: {:?}", seen(&r));
+            } else {
+                for sql in ["begin", "set local search_path = a"] {
+                    assert_eq!(answers(&one.query(sql).await), "CZ", "{sql}");
+                }
+                assert_eq!(prepared(&mut one, "q", &sql).await, ["of a"]);
+                assert_eq!(answers(&one.query(end).await), "CZ");
+                assert_eq!(prepared(&mut one, "q2", &sql).await, ["2"], "{end}");
+            }
+            one.query("commit").await;
+            assert_eq!(prepared(&mut two, "q", &sql).await, ["2"], "{end}");
+            // One for each path: the session's is known again, so the last is shared.
+            let there = on_server(&mut watch, &format!("mark {i} {batched}")).await;
+            assert_eq!(there, "2", "{end}");
+        }
+    }
+}
+
+/// What is nobody else's is of no use after its transaction. It is closed with the next batch on its connection, whoever
+/// sends that, and costs no round trip of its own.
+#[tokio::test]
+async fn unshared_statements_are_closed_with_the_next_batch() {
+    let Some(env) = setup_sized("closedlater", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    let mut watch = env.raw().await;
+    let pid = backend(&mut watch).await;
+    for (round, end) in ["commit", "rollback", "leave"].into_iter().enumerate() {
+        for next in ["batch", "failed", "simple"] {
+            let mut one = env.raw().await;
+            one.query("set search_path = a").await;
+            for sql in ["begin", "do $$ begin end $$"] {
+                one.query(sql).await;
+            }
+            for i in 0..5 {
+                let name = format!("q{i}");
+                let row = prepared(&mut one, &name, "select v from t /* mark */").await;
+                assert_eq!(row, ["of a"]);
+            }
+            match end {
+                "leave" => drop(one),
+                _ => assert_eq!(answers(&one.query(end).await), "CZ"),
+            }
+            // Not what the batches of before left.
+            let left = on_server(&mut watch, "mark").await;
+            assert_eq!(left, "5", "{round} {next}: still there, and no more");
+            let mut two = env.raw().await;
+            match next {
+                "batch" => {
+                    assert_eq!(prepared(&mut two, "q", "select 1").await, ["1"]);
+                }
+                // It fails at its first message; the closes went before that.
+                "failed" => {
+                    let r = two.exchange(&bind_exec("none", &[])).await;
+                    assert_eq!(answers(&r), "EZ");
+                }
+                _ => {
+                    assert_eq!(values(&two.query("select 7").await), ["7"]);
+                    let r = two.exchange(&[parse("", "select 8", &[]), sync()]).await;
+                    assert_eq!(answers(&r), "1Z");
+                }
+            }
+            assert_eq!(on_server(&mut watch, "mark").await, "0", "{round} {next}");
+        }
+    }
+    assert_eq!(backend(&mut watch).await, pid, "it kept its connection");
+}
+
+/// More of them than are kept waiting: they are closed with a reset, at once.
+#[tokio::test]
+async fn too_many_unshared_statements_are_closed_at_once() {
+    let Some(env) = setup_sized("closedatonce", "prepared_cache_size = 400", 1).await else {
+        return;
+    };
+    let mut watch = env.raw().await;
+    let pid = backend(&mut watch).await;
+    for (many, left) in [(200, "200"), (300, "0")] {
+        let mut one = env.raw().await;
+        for sql in ["begin", "do $$ begin end $$"] {
+            one.query(sql).await;
+        }
+        let mut batch: Vec<Frame> = (0..many)
+            .map(|i| parse(&format!("q{i}"), &format!("select {i} /* mark */"), &[]))
+            .collect();
+        batch.push(sync());
+        assert!(!tags(&one.exchange(&batch).await).contains('E'));
+        assert_eq!(answers(&one.query("commit").await), "CZ");
+        assert_eq!(on_server(&mut watch, "mark").await, left, "{many}");
+        // They are the client's all the same.
+        let r = one.exchange(&bind_exec("q7", &[])).await;
+        assert_eq!(values(&r), ["7"], "{many}");
+        watch.exchange(&[parse("", "select 1", &[]), sync()]).await;
+        assert_eq!(on_server(&mut watch, "mark").await, "1", "{many}: q7");
+        watch.query("select 1").await;
+        let mut clear = env.raw().await;
+        assert_eq!(answers(&clear.query("discard all").await), "CZ");
+    }
+    assert_eq!(backend(&mut watch).await, pid);
+}
+
 /// Every DataRow of `msgs`, all columns as text (`NULL` for null).
 fn rows(msgs: &[arco_proxy_core::protocol::Message]) -> Vec<Vec<String>> {
     msgs.iter()

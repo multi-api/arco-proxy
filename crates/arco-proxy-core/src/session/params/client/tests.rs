@@ -742,6 +742,7 @@ fn run_batch(
         failed_tx: false,
         key: &key,
         path: p.batch_path(&key, None),
+        closes: false,
     };
     let tags = p.tag_batch(&reqs, &client);
     let mut plan = plan(&reqs, &mut client, &mut prepared, start, &tags, false);
@@ -1714,4 +1715,172 @@ fn a_statement_of_another_client_is_not_asked_about() {
     p.transaction_over();
     tag(&mut p, vec![parse(), bind_of("", "")]);
     assert!(p.may_ask());
+}
+
+/// Statements as simple queries of one client, each with its tag; then the path in force: `None` if it is not known. The
+/// client has `start` for the session.
+fn path_behind(statements: &[(&str, &str)]) -> (Option<Option<String>>, bool) {
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    let idle = rfq(b'I');
+    let start = [cc("SET"), idle.clone()];
+    run(&mut p, &mut srv, "set search_path = start", &start);
+    let mut open = false;
+    for (sql, tag) in statements {
+        open = match *tag {
+            "BEGIN" => true,
+            "COMMIT" | "ROLLBACK" if !sql.contains(" to ") => sql.contains("chain"),
+            _ => open,
+        };
+        let status = rfq(if open { b'T' } else { b'I' });
+        run(&mut p, &mut srv, sql, &[cc(tag), status]);
+    }
+    let path = match p.search_path(Some(&srv)) {
+        PathInForce::Default => Some(None),
+        PathInForce::Is(path) => Some(Some(path.to_string())),
+        PathInForce::Unknown(_) => None,
+    };
+    // A batch begins with the same.
+    let key = StatementKey::from_bytes([1; 32]);
+    let batch = p.batch_path(&key, Some(&srv));
+    let known = !matches!(batch.now(), PathInForce::Unknown(_));
+    assert_eq!(known, path.is_some(), "{statements:?}");
+    // What only keeps statements from being shared asks nothing and resets nothing.
+    (path, in_doubt(&p) || srv.is_dirty())
+}
+
+#[test]
+fn a_local_path_lives_as_long_as_its_transaction() {
+    const BEGIN: (&str, &str) = ("begin", "BEGIN");
+    const LOCAL: (&str, &str) = ("set local search_path = l", "SET");
+    const OWN: (&str, &str) = ("set search_path = own", "SET");
+    const SAVE: (&str, &str) = ("savepoint s", "SAVEPOINT");
+    const BACK: (&str, &str) = ("rollback to s", "ROLLBACK");
+    const COMMIT: (&str, &str) = ("commit", "COMMIT");
+    const ROLLBACK: (&str, &str) = ("rollback", "ROLLBACK");
+    let is = |p: &str| Some(Some(p.to_string()));
+    for (statements, want) in [
+        (&[BEGIN, LOCAL][..], is("l")),
+        (&[BEGIN, LOCAL, ("select 1", "SELECT 1")], is("l")),
+        (&[BEGIN, LOCAL, SAVE, ("release s", "RELEASE")], is("l")),
+        (
+            &[BEGIN, LOCAL, ("set local search_path to default", "SET")],
+            Some(None),
+        ),
+        (&[BEGIN, LOCAL, COMMIT], is("start")),
+        (&[BEGIN, LOCAL, ROLLBACK], is("start")),
+        (&[BEGIN, LOCAL, ("commit and chain", "COMMIT")], is("start")),
+        (
+            &[BEGIN, LOCAL, ("rollback and chain", "ROLLBACK")],
+            is("start"),
+        ),
+        // Outside a transaction it does nothing.
+        (&[LOCAL], is("start")),
+        // The last word of the two is in force, and that for the session stays.
+        (&[BEGIN, OWN, LOCAL], is("l")),
+        (&[BEGIN, OWN, LOCAL, COMMIT], is("own")),
+        (&[BEGIN, OWN, LOCAL, ROLLBACK], is("start")),
+        (&[BEGIN, LOCAL, OWN], is("own")),
+        (&[BEGIN, LOCAL, OWN, COMMIT], is("own")),
+        (&[BEGIN, LOCAL, ("reset search_path", "RESET")], Some(None)),
+        (&[BEGIN, LOCAL, ("reset all", "RESET")], Some(None)),
+        // Nobody can tell which savepoint it was.
+        (&[BEGIN, LOCAL, SAVE, BACK], None),
+        (&[BEGIN, SAVE, LOCAL, BACK], None),
+        (&[BEGIN, SAVE, LOCAL, BACK, LOCAL], None),
+        (&[BEGIN, SAVE, LOCAL, BACK, COMMIT], is("start")),
+        (&[BEGIN, SAVE, BACK], is("start")),
+        // Of the transaction before.
+        (
+            &[BEGIN, LOCAL, ("commit and chain", "COMMIT"), SAVE, BACK],
+            is("start"),
+        ),
+    ] {
+        let (path, costs) = path_behind(statements);
+        assert_eq!(path, want, "{statements:?}");
+        assert!(!costs, "{statements:?}");
+    }
+}
+
+#[test]
+fn what_may_shift_names_costs_nothing_but_the_sharing() {
+    const BEGIN: (&str, &str) = ("begin", "BEGIN");
+    const COMMIT: (&str, &str) = ("commit", "COMMIT");
+    for shift in [
+        ("set local role x", "SET"),
+        ("set local session authorization x", "SET"),
+        ("set local schema 'a'", "SET"),
+        ("set local search_path = $$a$$", "SET"),
+        ("do $$ begin end $$", "DO"),
+        ("call p()", "CALL"),
+        ("select set_config('search_path', 'a', true)", "SELECT 1"),
+        ("select set_config('app.tenant', '7', false)", "SELECT 1"),
+        ("create temp table t (v int) on commit drop", "CREATE TABLE"),
+    ] {
+        assert_eq!(path_behind(&[BEGIN, shift]), (None, false), "{shift:?}");
+        let over = path_behind(&[BEGIN, shift, COMMIT]);
+        assert_eq!(over, (Some(Some("start".into())), false), "{shift:?}");
+    }
+    // One for the session is as a `SET` that cannot be read.
+    let session = ("select set_config('search_path', 'a', false)", "SELECT 1");
+    let unread = ("/* c */ set search_path = a", "SET");
+    for statements in [[BEGIN, session], [BEGIN, unread]] {
+        assert_eq!(path_behind(&statements), (None, true), "{statements:?}");
+    }
+}
+
+/// It is there for everybody that the connection serves, until a `DISCARD ALL`: a reset leaves it.
+#[test]
+fn a_temporary_table_stays_with_the_connection() {
+    const BEGIN: (&str, &str) = ("begin", "BEGIN");
+    const TEMP: (&str, &str) = ("create temp table t (v int)", "CREATE TABLE");
+    const COMMIT: (&str, &str) = ("commit", "COMMIT");
+    let start = Some(Some("start".to_string()));
+    for (statements, want) in [
+        (&[TEMP][..], None),
+        (&[BEGIN, TEMP], None),
+        (&[BEGIN, TEMP, COMMIT], None),
+        (&[BEGIN, TEMP, ("rollback", "ROLLBACK")], start),
+        (&[TEMP, ("discard all", "DISCARD ALL")], Some(None)),
+    ] {
+        assert_eq!(path_behind(statements), (want, false), "{statements:?}");
+    }
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    run(&mut p, &mut srv, TEMP.0, &[cc(TEMP.1), rfq(b'I')]);
+    srv.clear();
+    assert!(srv.has_temp());
+    let other = SessionParams::new(ParamState::default());
+    assert!(matches!(
+        other.search_path(Some(&srv)),
+        PathInForce::Unknown(_)
+    ));
+    // On another connection it is known.
+    assert!(matches!(other.search_path(None), PathInForce::Default));
+}
+
+/// More of them than are told apart leave the path unknown, and nothing else.
+#[test]
+fn too_many_local_paths_in_a_batch_are_only_not_known() {
+    use crate::session::extended::decode;
+    let execute = || Message {
+        tag: b'E',
+        payload: vec![0; 5].into(),
+    };
+    let sql = vec!["set local search_path = l"; MAX_HELD + 1];
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    run(&mut p, &mut srv, "begin", &[cc("BEGIN"), rfq(b'T')]);
+    let stmts = ClientStatements::new();
+    let key = StatementKey::from_bytes([1; 32]);
+    let mut messages = vec![parse_of("s", sql[0])];
+    messages.extend((0..sql.len()).flat_map(|_| [bind_of("", "s"), execute()]));
+    let reqs: Vec<Request> = messages
+        .into_iter()
+        .map(|m| decode(m, &key, PathInForce::Default).unwrap())
+        .collect();
+    let sets = p.tag_batch(&reqs, &stmts).sets;
+    let last = sets.iter().flatten().next_back().unwrap();
+    assert_eq!(**last, SetStmt::LocalUnknown);
+    assert!(sets.iter().flatten().all(|s| **s != SetStmt::TooMany));
 }

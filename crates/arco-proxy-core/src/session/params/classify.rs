@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-use super::super::statements::{self, Lexer, MAX_NAME_BYTES, PathInForce, Tok, Token};
+use super::super::statements::{self, Lexer, MAX_NAME_BYTES, PathInForce, Shift, Tok, Token};
 use super::MAX_PARAM_BYTES;
 
 /// What a statement does to the session's parameters. `Debug` shows no value.
@@ -18,6 +18,11 @@ pub enum SetStmt {
     ResetAll,
     /// `SET LOCAL` and settings that end with the transaction: nothing to track.
     Local,
+    /// `SET LOCAL search_path`, with the SQL text of the value; `None` for `DEFAULT`.
+    LocalPath(Option<String>),
+    /// A `SET LOCAL` after which names may stand for something else, and the proxy cannot tell what: of the role, or of a
+    /// name or path it cannot read. It ends with the transaction as well.
+    LocalUnknown,
     /// A `SET`/`RESET` the proxy cannot replay safely.
     Unreadable,
     /// One of a batch that has more than the proxy keeps: nothing its transaction set is known.
@@ -30,11 +35,16 @@ impl SetStmt {
         match self {
             Self::Set { name, value } => name.len() + value.len(),
             Self::Reset { name } => name.len(),
-            Self::ResetAll | Self::Local | Self::Unreadable | Self::TooMany => 0,
+            Self::LocalPath(value) => value.as_ref().map_or(0, String::len),
+            Self::ResetAll
+            | Self::Local
+            | Self::LocalUnknown
+            | Self::Unreadable
+            | Self::TooMany => 0,
         }
     }
 
-    /// The `search_path` it leaves in force on its connection, if it changes that. A `RESET` gives the server's, also to a
+    /// The `search_path` it leaves in force for the session, if it changes that. A `RESET` gives the server's, also to a
     /// client that gave another at login.
     pub(crate) fn path(&self) -> Option<PathInForce<'_>> {
         match self {
@@ -45,17 +55,29 @@ impl SetStmt {
         }
     }
 
-    /// Whether the `search_path` can be another after it.
+    /// The one it leaves in force up to the end of the transaction.
+    pub(crate) fn local_path(&self) -> Option<PathInForce<'_>> {
+        match self {
+            Self::LocalPath(value) => Some(value.as_deref().into()),
+            _ => None,
+        }
+    }
+
+    /// Whether the `search_path`, or what it stands for, can be another after it.
     pub(super) fn moves_path(&self) -> bool {
-        matches!(self, Self::Unreadable | Self::TooMany) || self.path().is_some()
+        matches!(
+            self,
+            Self::Unreadable | Self::TooMany | Self::LocalUnknown | Self::LocalPath(_)
+        ) || self.path().is_some()
     }
 
     /// Its record. There is one for all of a kind that has neither name nor value.
     pub(super) fn record(self) -> Arc<Self> {
-        static PLAIN: LazyLock<[Arc<SetStmt>; 4]> = LazyLock::new(|| {
+        static PLAIN: LazyLock<[Arc<SetStmt>; 5]> = LazyLock::new(|| {
             [
                 SetStmt::ResetAll,
                 SetStmt::Local,
+                SetStmt::LocalUnknown,
                 SetStmt::Unreadable,
                 SetStmt::TooMany,
             ]
@@ -76,6 +98,8 @@ impl fmt::Debug for SetStmt {
             Self::Reset { name } => f.debug_struct("Reset").field("name", name).finish(),
             Self::ResetAll => f.write_str("ResetAll"),
             Self::Local => f.write_str("Local"),
+            Self::LocalPath(_) => f.write_str("LocalPath(..)"),
+            Self::LocalUnknown => f.write_str("LocalUnknown"),
             Self::Unreadable => f.write_str("Unreadable"),
             Self::TooMany => f.write_str("TooMany"),
         }
@@ -99,6 +123,8 @@ pub(crate) enum Act {
     RollsBackTo,
     /// `CALL` or `DO`, which may commit or roll back what came before it.
     Calls,
+    /// The names behind it may stand for something else.
+    Shifts(Shift),
     /// Nobody knows: it is run through a portal that is not remembered, or is the unnamed statement of an earlier
     /// transaction.
     Unforeseen,
@@ -119,6 +145,8 @@ impl Act {
                 true => Self::Commits,
                 false => Self::EndsFailedBlock,
             }
+        } else if let Some(shift) = statements::shifts_names(sql) {
+            Self::Shifts(shift)
         } else if begins(&["call", "do"]) {
             Self::Calls
         } else {
@@ -129,6 +157,12 @@ impl Act {
     /// Whether no prepared statement is left.
     pub(crate) fn clears(self) -> bool {
         matches!(self, Self::ClearsStatements | Self::DiscardsAll)
+    }
+
+    /// Whether what is prepared behind it is not what it would be without it: it clears the statements, or names may stand
+    /// for something else.
+    pub(super) fn unsettles(self) -> bool {
+        self.clears() || matches!(self, Self::Calls | Self::Shifts(_) | Self::Unforeseen)
     }
 }
 
@@ -160,7 +194,7 @@ impl Effect {
     /// Whether what a batch prepares behind it is not what it would be without it: it clears the statements, or moves the
     /// `search_path`.
     pub(crate) fn unsettles(&self) -> bool {
-        self.act.clears() || self.set.as_ref().is_some_and(|s| s.moves_path())
+        self.act.unsettles() || self.set.as_ref().is_some_and(|s| s.moves_path())
     }
 
     /// Bytes it takes beyond its own size.
@@ -293,10 +327,34 @@ impl<'a> Rest<'a> {
         Some(SetStmt::Local)
     }
 
+    /// What comes behind `SET LOCAL`; `None` if names may stand for something else after it.
+    fn local_change(mut self) -> Option<SetStmt> {
+        let name = self.name()?;
+        match name.as_str() {
+            // `SCHEMA 'x'` is the path as well.
+            "role" | "session" | "session_authorization" | "schema" => None,
+            "search_path" => {
+                if !(self.takes("to")? || self.takes_punct(b'=')?) {
+                    return None;
+                }
+                if self.is_just("default") {
+                    return Some(SetStmt::LocalPath(None));
+                }
+                match self.value()? {
+                    Value::Text(value) => Some(SetStmt::LocalPath(Some(value))),
+                    Value::Default => None,
+                }
+            }
+            _ => Some(SetStmt::Local),
+        }
+    }
+
     /// `SET` statements.
     fn set(mut self) -> Option<SetStmt> {
         if self.takes("local")? {
-            return self.local();
+            // What is not one statement is not read at all.
+            self.clone().local()?;
+            return Some(self.local_change().unwrap_or(SetStmt::LocalUnknown));
         }
         if self.takes("session")? {
             if self.takes("characteristics")? {
@@ -519,6 +577,43 @@ mod tests {
 
     fn reset(name: &str) -> Option<SetStmt> {
         Some(SetStmt::Reset { name: name.into() })
+    }
+
+    #[test]
+    fn local_forms() {
+        let path = |p: &str| SetStmt::LocalPath(Some(p.into()));
+        for (sql, want) in [
+            ("set local search_path = a", path("a")),
+            (
+                "SET LOCAL Search_Path TO \"$user\", 'b' ;",
+                path("\"$user\", 'b'"),
+            ),
+            ("set local search_path to default", SetStmt::LocalPath(None)),
+            ("set local app.tenant = $$x$$", SetStmt::Local),
+            ("set local time zone 'UTC'", SetStmt::Local),
+            ("set local transaction read only", SetStmt::Local),
+            ("set local session.x = 1", SetStmt::Local),
+            ("set local search_path = $$a$$", SetStmt::LocalUnknown),
+            ("set local \"search_path\" = a", SetStmt::LocalUnknown),
+            ("set local schema 'a'", SetStmt::LocalUnknown),
+            ("set local role x", SetStmt::LocalUnknown),
+            ("set local role = x", SetStmt::LocalUnknown),
+            ("set local session authorization x", SetStmt::LocalUnknown),
+            (
+                "set local session_authorization to x",
+                SetStmt::LocalUnknown,
+            ),
+            // As before: it may be more than one statement.
+            ("set local search_path = a; select 1", SetStmt::Unreadable),
+            ("set local search_path = a /* c */", SetStmt::Unreadable),
+        ] {
+            assert_eq!(classify(sql), Some(want), "{sql}");
+        }
+        let long = "x".repeat(MAX_PARAM_BYTES + 1);
+        let long = classify(&format!("set local search_path = {long}"));
+        assert_eq!(long, Some(SetStmt::LocalUnknown));
+        let shown = format!("{:?}", path("secret"));
+        assert!(!shown.contains("secret"));
     }
 
     #[test]

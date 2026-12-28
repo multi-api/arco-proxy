@@ -7,8 +7,14 @@
 //! A server connection never leaves its pool, so statements are only ever shared between clients of one pool.
 //!
 //! The `search_path` in force where a statement is prepared is part of its content ([`PathInForce`]), also when it is
-//! prepared once more because the connection lacks it. If the proxy does not know the path the statement is nobody
-//! else's: it is closed when its transaction ends, and the client's next use of it prepares it as any other.
+//! prepared once more because the connection lacks it. A `SET LOCAL` gives the path up to the end of its transaction, so
+//! clients that use the same one share. If the proxy does not know the path the statement is nobody else's: it is forgotten
+//! when its transaction ends, and closed on the server with the next batch on the connection ([`ServerStatements`] keeps
+//! which); the client's next use of it prepares it as any other.
+//!
+//! The path is also taken for not known, up to the end of the transaction, where a text may mean something else under the
+//! same one: behind a local role, `CALL` or `DO`, a text with `set_config` or one that makes a temporary table
+//! ([`Shift`]). What a function does that such a text does not show is not noticed.
 //!
 //! Nothing here logs or formats query text: `Debug` shows neither SQL nor statement names.
 
@@ -27,7 +33,9 @@ pub(crate) use maps::{STATEMENT_OVERHEAD, kept_cost};
 pub use names::{
     Deallocate, is_server_name, is_transaction_exit, parse_deallocate, touches_server_names,
 };
-pub(crate) use names::{MAX_NAME_BYTES, clears_all, first_word_is, rolls_back_to};
+pub(crate) use names::{
+    MAX_NAME_BYTES, Shift, clears_all, first_word_is, rolls_back_to, shifts_names,
+};
 pub(crate) use path::BatchPath;
 pub use path::PathInForce;
 pub(crate) use rewrite::split_cstr;

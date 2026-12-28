@@ -340,10 +340,19 @@ A connection over `max_unauthenticated` is closed at once, without a message.
 ## Prepared statements and session settings
 
 - **Prepared statements are shared.** A named statement a client prepares (protocol `Parse`) is kept per client and
-  prepared on server connections under a name the proxy chooses (`ARCO_` and 16 hex digits), shared by all clients of the
-  same (database, user) pool that prepare the same text with the same `search_path`. A client must not use statement
-  names of the form `ARCO_...` in SQL. SQL-level `PREPARE` and `EXECUTE` sent as queries are not tracked: they run on
-  whatever server connection the transaction gets.
+  prepared on server connections under a name the proxy chooses (`ARCO_` and 16 hex digits), shared by all clients of
+  the same (database, user) pool that prepare the same text with the same `search_path`. That includes the path of a
+  `SET LOCAL search_path`, up to the end of its transaction: what is prepared after it is shared only with clients
+  that have the same path. After a `DO`, a `CALL`, a call of `set_config()`, a `SET LOCAL ROLE` or `SET LOCAL SESSION
+  AUTHORIZATION`, a `SET LOCAL` of the path that the proxy cannot read, or a `CREATE TEMP TABLE`, what is prepared in
+  the rest of that transaction is not shared at all: it is closed after the transaction, with the next batch on that
+  server connection, and prepared again when the client next uses it. So it is after a `ROLLBACK TO` in a transaction
+  that used `SET LOCAL search_path`. A temporary table that is not `ON COMMIT DROP` ends the sharing on its server
+  connection until that is closed or gets a `DISCARD ALL`. None of this adds a round trip, unless more than 256
+  statements wait to be closed: then the connection is reset at once. [A function that changes the path on its
+  own](#what-is-not-detected-or-supported) is not noticed. A client must not use statement names of the form
+  `ARCO_...` in SQL. SQL-level `PREPARE` and `EXECUTE` sent as queries are not tracked: they run on whatever server
+  connection the transaction gets.
 - **After a schema change, a statement prepared before it is prepared again where that is safe.** When, for example, a
   migration adds a column to a table a prepared statement reads, PostgreSQL refuses the old statement with `0A000`
   (`cached plan must not change result type`). The proxy prepares it again and repeats the batch once, so the client
@@ -365,7 +374,7 @@ A connection over `max_unauthenticated` is closed at once, without a message.
   (`SET [SESSION] name = value`, `SET name TO value`, `SET TIME ZONE`, `SET NAMES`,
   `SET SESSION CHARACTERISTICS AS TRANSACTION ...`), whether sent as a query or prepared and executed, and applies
   them on every server connection the client gets. A `SET` inside a transaction counts only if the transaction
-  commits; `SET LOCAL` is not tracked. `RESET name` and `RESET ALL` are tracked.
+  commits; `SET LOCAL` ends with its transaction and is not carried over. `RESET name` and `RESET ALL` are tracked.
 - What it cannot follow is listed under [What is not detected or supported](#what-is-not-detected-or-supported).
 
 ## Reload
@@ -716,9 +725,22 @@ clients of the same (database, user) pool.
   middle of it, so nobody else gets the setting. The client keeps it if it has set that parameter itself, at login or with
   a `SET`, and loses it after the transaction otherwise. In doubt the connection is reset too: a
   `SET` of such a parameter in one batch with other statements costs that round trip, and one more to set what the next
-  client has set. **A value of any other parameter set that way (`statement_timeout`, `role`, ...) stays on the
+  client has set. **A value of any other parameter set that way (`statement_timeout`, `lock_timeout`, ...) stays on the
   server connection and can be seen by the next clients of the same pool** (never of another pool)
-- in both cases above where a client loses a setting it hears of it only with the reply to its next statement. If the setting
+- **`set_config()` of `search_path`, `role` or `session_authorization`** that is in the text of a statement is treated
+  as a `SET` the proxy cannot read, unless its last argument is the literal `true`: the server connection is reset
+  after the transaction. So is one whose parameter name is not a plain literal. A literal name of any other parameter
+  costs no reset
+- **a function that changes `search_path` on its own is not detected on PostgreSQL 14 to 17**, which do not report
+  that parameter: a function called in a `SELECT`, or by a trigger, whose body has a `SET search_path`, a `SET LOCAL
+  search_path` or a `set_config()`. A statement prepared after it in the same transaction is taken for one of the path
+  the client had before. **Another client of the pool that prepares the same text can then receive the statement that
+  was resolved under the function's path**, and with it the `cached plan must not change result type` error (`0A000`).
+  The same goes on every version for a function that sets the role or creates a temporary table, and from PostgreSQL 18
+  on for one that changes the path in the same batch, or in the same query as a `SET`. Use `SET LOCAL
+  search_path` as a statement of its own instead. A `SET search_path` clause in `CREATE FUNCTION` is no problem: it
+  ends with the function
+- in the cases above where a client loses a setting it hears of it only with the reply to its next statement. If the setting
   was `client_encoding`, or `standard_conforming_strings`, that one statement was written for a value no longer in force:
   its text may be read wrongly. Set these at login, or in a `SET` of their own
 - **`SET seed` and `setseed()` leave the random generator of the server connection as they set it**: nothing resets it, so

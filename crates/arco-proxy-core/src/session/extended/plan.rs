@@ -13,7 +13,7 @@ use crate::server::Outgoing;
 use crate::session::params::{Act, SetStmt, Tags};
 use crate::session::statements::{
     BatchPath, ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, ServerStatements, StatementId,
-    StatementKey, Stored, is_transaction_exit, rewrite_bind_parts, rewrite_describe,
+    StatementKey, Stored, is_transaction_exit, rewrite_bind_parts, rewrite_describe, shifts_names,
     touches_server_names,
 };
 
@@ -88,6 +88,11 @@ pub(super) enum Undo {
         id: StatementId,
         generation: u64,
     },
+    /// One that had waited for it was closed.
+    ServerClosed {
+        id: StatementId,
+        generation: u64,
+    },
     /// All of them were cleared. They keep their reservations.
     ClientCleared(Box<ClientStatements>),
     ServerCleared(Box<ServerStatements>),
@@ -114,6 +119,9 @@ pub(super) fn undo(
             Undo::ServerEvicted { id, generation } if generation == server.generation() => {
                 // Undone in reverse order, so the statement that took its place is gone again: nothing is evicted.
                 server.insert(id);
+            }
+            Undo::ServerClosed { id, generation } if generation == server.generation() => {
+                server.close_later(id);
             }
             Undo::ClientCleared(was) => client.put_back(*was),
             Undo::ServerCleared(was) => server.put_back(*was),
@@ -180,6 +188,9 @@ pub(crate) struct Start<'a> {
     pub(crate) key: &'a StatementKey,
     /// The one its messages were decoded with, unless that was not known.
     pub(crate) path: BatchPath,
+    /// There is room for the messages that close what waits for it on the connection. They go first: to close a statement
+    /// is no error in any state of a transaction.
+    pub(crate) closes: bool,
 }
 
 /// Plans `reqs` against the client's statements and those of the server connection that will run them. Changes both
@@ -212,6 +223,9 @@ pub(crate) fn plan(
         slots: Vec::with_capacity(reqs.len()),
         queries: 0,
     };
+    if start.closes {
+        p.close_waiting();
+    }
     for r in reqs {
         p.add(r);
     }
@@ -400,7 +414,15 @@ impl<'a> Planner<'a> {
             Request::Query(msg) if touches_server_names(query_text(msg)) => {
                 refusal(&mut self.out, &mut self.slots, "42939", RESERVED_NAME);
             }
-            Request::Query(msg) => self.raw(msg, Expect::Query),
+            Request::Query(msg) => {
+                self.raw(msg, Expect::Query);
+                // Whichever of its statements does it. The rest is told by their tags.
+                if let (Some(shift), Some(slot)) =
+                    (shifts_names(query_text(msg)), self.slots.last_mut())
+                {
+                    slot.act = Act::Shifts(shift);
+                }
+            }
             Request::Flush(msg) => {
                 self.out.message(msg.tag, &msg.payload);
                 self.slot(Kind::Flush, Vec::new());
@@ -424,7 +446,7 @@ impl<'a> Planner<'a> {
             Act::ClearsStatements | Act::DiscardsAll => self.clear(),
             // Nothing to undo: if it fails, the rest is skipped.
             Act::EndsFailedBlock | Act::Commits | Act::RollsBackTo => self.failed_tx = false,
-            Act::Calls | Act::Unforeseen | Act::Other => {}
+            Act::Calls | Act::Shifts(_) | Act::Unforeseen | Act::Other => {}
         }
     }
 
@@ -609,6 +631,14 @@ impl<'a> Planner<'a> {
         self.out.bytes(head);
         self.out.text(text);
         self.shared_slot(kind, undo, None);
+    }
+
+    /// Closes the statements of transactions that are over.
+    fn close_waiting(&mut self) {
+        let generation = self.server.generation();
+        for id in self.server.take_closing() {
+            self.close_shared(id, vec![Undo::ServerClosed { id, generation }]);
+        }
     }
 
     fn close_shared(&mut self, id: StatementId, undo: Vec<Undo>) {
@@ -973,6 +1003,35 @@ mod tests {
         );
         w.reply(vec![ok(b'3'), ok(b'3'), ok(b'n'), rfq()]);
         assert_eq!(tags(&w.seen()), "33nZ");
+    }
+
+    /// What waits on the connection to be closed goes ahead of the batch, and waits on if the server skips it.
+    #[test]
+    fn what_waits_to_be_closed_goes_first() {
+        let mut w = World::new(10);
+        let ids = [(); 2].map(|()| body("select 1").under(&key(), PathInForce::unknown()).id());
+        for id in ids {
+            w.server.insert(id);
+        }
+        assert!(w.server.retire_unshared());
+        // The server skips up to a Sync.
+        w.replies.start_discarding();
+        let to_server = w.send(vec![parse("s", "select 2"), ok(b'S')]);
+        assert_eq!(tags(&to_server), "CCPS");
+        w.reply(vec![rfq()]);
+        assert_eq!(tags(&w.seen()), "Z");
+        assert_eq!(w.server.closing(), 2);
+        let to_server = w.send(vec![bind("none"), ok(b'S')]);
+        assert_eq!(tags(&to_server), "CCES");
+        let closed: Vec<_> = to_server[..2].iter().map(|(_, n)| n.clone()).collect();
+        for id in ids {
+            assert!(closed.contains(&format!("S{}", id.server_name())));
+        }
+        // They are closed, whatever becomes of the batch, and the client hears nothing of it.
+        w.reply(vec![ok(b'3'), ok(b'3'), err(), rfq()]);
+        assert_eq!(tags(&w.seen()), "EZ");
+        assert_eq!(w.server.closing(), 0);
+        assert_eq!(tags(&w.send(vec![ok(b'S')])), "S");
     }
 
     /// Where a batch moves the path, what it prepares behind it is another statement; so is one of before that the connection

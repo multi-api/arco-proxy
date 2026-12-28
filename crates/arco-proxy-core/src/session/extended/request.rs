@@ -145,6 +145,9 @@ const CLEAR_COST: usize = 2 * size_of::<Undo>()
 /// The tables of a client and a connection with one statement each. What more of them take is counted with the statements.
 const SMALL_TABLES: usize = 768;
 
+/// The `Close` of a statement that waited for it on the connection: its slot, how to undo it, and the message.
+pub(crate) const WAITING_CLOSE_COST: usize = REPLY_COST + size_of::<Undo>() + 2 * ALLOCATION;
+
 /// The part of the [`memory_cost`] of a batch that is held until it is answered, however long that takes. The room for its
 /// named statements comes on top.
 pub(crate) fn unanswered_cost(reqs: &[Request]) -> usize {

@@ -797,6 +797,25 @@ async fn what_is_free_stays_free() {
     for sql in others {
         cases.push((sql.join("; "), simply(sql)));
     }
+    // A named statement prepared in the transaction: under a path of the transaction, and where nobody can tell the path.
+    let named = || {
+        let run = [parse("q", "select 1", &[]), bind("", "q", &[])];
+        run.into_iter()
+            .chain([execute("", 0), close(b'S', "q"), sync()])
+            .collect::<Vec<Frame>>()
+    };
+    let locals = [
+        "set local search_path = pg_catalog",
+        "do $$ begin end $$",
+        "select set_config('search_path', 'pg_catalog', true)",
+        "create temp table shade (v int) on commit drop",
+    ];
+    for local in locals {
+        let mut round = simply(&["begin", local]);
+        round.push(named());
+        round.extend(simply(&["commit"]));
+        cases.push((format!("{local}: a named statement"), round));
+    }
 
     let mut dear = Vec::new();
     for (name, round) in &cases {
@@ -2413,7 +2432,8 @@ impl History {
         }
         for p in (0..4).filter(|p| !self.tried[*p].is_empty()) {
             self.alike[p] = Alike::default();
-            self.by_function[p] = false;
+            // One that failed, and of which nothing stands, leaves what was there before it.
+            self.by_function[p] &= failed && self.events[p].is_empty();
         }
         self.asks |= self.resets && self.touched.contains(&true);
         let questions = self.questions.load(Ordering::SeqCst);
@@ -2640,7 +2660,10 @@ impl Pair {
 
     /// Which of [`NAMES`] the reference has not set in its session. Both are asked.
     async fn unset(&mut self) -> [bool; 4] {
-        let sql = "select name from pg_settings where source = 'session'";
+        // After a `RESET ALL` a `set_config` for the transaction can leave that source to a path that nobody has set. No
+        // statement of the test sets the default one.
+        let sql = "select name from pg_settings where source = 'session' \
+                   and (name <> 'search_path' or setting <> reset_val)";
         self.proxied.query(sql).await;
         let set = values(&self.reference.direct.query(sql).await);
         NAMES.map(|n| !set.iter().any(|s| s == n))
@@ -2710,6 +2733,8 @@ struct Round {
     seed: u64,
     number: u32,
     sent: Vec<String>,
+    /// [`READER`] is among its statements.
+    reads: bool,
 }
 
 impl Drop for Round {
@@ -2831,6 +2856,27 @@ fn statements(r: &mut StdRng, left: Option<usize>) -> Vec<Stmt> {
     sql
 }
 
+/// Which table it reads is a matter of the `search_path`, and each has a row of another type: prepared under one path, and
+/// given to a client that has another, it fails or gives the wrong row.
+const READER: &str = "select v from shadowed";
+
+/// Puts [`READER`] among the statements of a round, if the client and its reference have the same path throughout: not
+/// where something gives a path that the client loses, as [`accepted`] says.
+fn read_by_path(r: &mut StdRng, sql: &mut Vec<Stmt>, left: &[String]) {
+    let loses = |s: &Stmt| match s.does {
+        Does::Called(p, _) | Does::Done(p, _) | Does::Unreadable(p, _) => p == PATH,
+        Does::Ends => true,
+        _ => false,
+    };
+    if !left.is_empty() || sql.iter().any(loses) || r.random_bool(0.3) {
+        return;
+    }
+    for _ in 0..r.random_range(1..4) {
+        let at = r.random_range(0..=sql.len());
+        sql.insert(at, stmt(READER, Does::Nothing));
+    }
+}
+
 /// Sends `now` in one of the framings a client may use, and notes what of it was run.
 async fn send(
     a: &mut Pair,
@@ -2842,7 +2888,10 @@ async fn send(
 ) {
     let texts: Vec<&str> = now.iter().map(|s| s.sql.as_str()).collect();
     let framing = r.random_range(0..100);
-    if framing < 8 && now.len() > 1 {
+    // A client loses what it sets that way, and so perhaps its path.
+    let loses = |s: &Stmt| matches!(s.does, Does::Set(..) | Does::Reset(_) | Does::ResetAll);
+    let joined = framing < 8 && now.len() > 1;
+    if joined && !(round.reads && now.iter().any(loses)) {
         round.sent.push(format!("in one query: {texts:?}"));
         let replies = a.query(&texts.join("; ")).await;
         history.ran(now, true, &replies, forms);
@@ -2871,7 +2920,12 @@ async fn send(
                     bind("", &name, &[]),
                     execute("", 0),
                 ]);
-                a.prepared.push((name, s.clone()));
+                // Under another path a session of its own refuses to run it again, for the type of its row.
+                if s.sql == READER {
+                    frames.push(close(b'S', &name));
+                } else {
+                    a.prepared.push((name, s.clone()));
+                }
             }
             frames.push(sync());
             round.sent.push(format!("as named statements: {texts:?}"));
@@ -3088,6 +3142,15 @@ async fn random_transactions_leave_every_client_its_own() {
             format!("create procedure public.{end}s() language plpgsql as $$ begin {end}; end $$");
         assert_eq!(tags(&owner.query(&sql).await), "CZ");
     }
+    for sql in [
+        "create schema \"a b\"",
+        "create table \"a b\".shadowed (v text)",
+        "insert into \"a b\".shadowed values ('of a b')",
+        "create table public.shadowed (v int)",
+        "insert into public.shadowed values (7)",
+    ] {
+        assert!(!tags(&owner.query(sql).await).contains('E'), "{sql}");
+    }
     let forms = Forms::of(&mut owner).await;
     let verbose = std::env::var_os("ARCO_RANDOM_VERBOSE").is_some_and(|v| v == "1");
 
@@ -3135,6 +3198,7 @@ async fn random_transactions_leave_every_client_its_own() {
         seed,
         number: 0,
         sent: Vec::new(),
+        reads: false,
     };
     // What functions left on the server connection in earlier rounds.
     let mut left: [Vec<String>; 4] = Default::default();
@@ -3171,10 +3235,12 @@ async fn random_transactions_leave_every_client_its_own() {
             history.start[p] = shown[1].clone();
         }
         let bound = r.random_ratio(1, 50);
-        let sql = statements(
+        let mut sql = statements(
             &mut r,
             (0..4).find(|p| !reported[*p] && !history.given.left[*p].is_empty()),
         );
+        read_by_path(&mut r, &mut sql, &history.given.left[PATH]);
+        round.reads = sql.iter().any(|s| s.sql == READER);
         if sql
             .iter()
             .any(|s| matches!(s.does, Does::Called(p, _) | Does::Done(p, _) if reported[p]))

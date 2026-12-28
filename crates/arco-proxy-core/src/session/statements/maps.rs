@@ -410,7 +410,13 @@ pub struct ServerStatements {
     distrusted: bool,
     /// There may be some that are nobody else's.
     unshared: bool,
+    /// Those of transactions that are over: no longer among the others, but the server has them still.
+    closing: Vec<StatementId>,
 }
+
+/// Statements that may wait on a connection to be closed with its next batch, which is about 7 KiB of messages. If there
+/// are more they are closed at once.
+const MAX_CLOSING: usize = 256;
 
 impl fmt::Debug for ServerStatements {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -432,6 +438,7 @@ impl ServerStatements {
             generation: 0,
             distrusted: false,
             unshared: false,
+            closing: Vec::new(),
         }
     }
 
@@ -465,22 +472,34 @@ impl ServerStatements {
         evicted
     }
 
-    /// Whether some were prepared under a path that was not known. They are of no use once their transaction is over.
-    pub(crate) fn has_unshared(&self) -> bool {
-        self.unshared && self.last_use.keys().any(|id| id.unshared)
+    /// The transaction is over: those that were prepared under a path that was not known are of no use any more. They are
+    /// forgotten here and now, so that not even their client finds one again, and wait to be closed
+    /// ([`Self::take_closing`]). Returns whether there is room for them to wait; if not, that must not be put off.
+    pub(crate) fn retire_unshared(&mut self) -> bool {
+        if std::mem::take(&mut self.unshared) {
+            let all = self.last_use.keys().copied();
+            let ids: Vec<StatementId> = all.filter(|id| id.unshared).collect();
+            for id in &ids {
+                self.remove(*id);
+            }
+            self.closing.extend(ids);
+        }
+        self.closing.len() <= MAX_CLOSING
     }
 
-    /// Forgets those of [`Self::has_unshared`]; the caller must close them on the server.
-    pub(crate) fn take_unshared(&mut self) -> Vec<StatementId> {
-        if !std::mem::take(&mut self.unshared) {
-            return Vec::new();
-        }
-        let all = self.last_use.keys().copied();
-        let ids: Vec<StatementId> = all.filter(|id| id.unshared).collect();
-        for id in &ids {
-            self.remove(*id);
-        }
-        ids
+    /// How many wait to be closed.
+    pub(crate) fn closing(&self) -> usize {
+        self.closing.len()
+    }
+
+    /// Hands those out; the caller must close them on the server.
+    pub(crate) fn take_closing(&mut self) -> Vec<StatementId> {
+        std::mem::take(&mut self.closing)
+    }
+
+    /// One of them was not closed after all.
+    pub(crate) fn close_later(&mut self, id: StatementId) {
+        self.closing.push(id);
     }
 
     pub fn clear(&mut self) {
@@ -489,6 +508,7 @@ impl ServerStatements {
         self.generation += 1;
         self.distrusted = false;
         self.unshared = false;
+        self.closing = Vec::new();
     }
 
     /// The connection may have others besides, until the next [`Self::clear`]. It is not for another transaction.
@@ -676,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn unshared_statements_are_handed_out_once() {
+    fn unshared_statements_are_forgotten_and_handed_out_once() {
         let of = |path| {
             let payload = parse_payload("s", "select 1", &[]);
             let body = ParseBody::decode(&payload.into(), &key(), path);
@@ -686,20 +706,47 @@ mod tests {
         let own = [(); 3].map(|()| of(PathInForce::unknown()));
         let mut s = ServerStatements::new(4);
         s.insert(shared);
-        assert!(!s.has_unshared());
+        assert!(s.retire_unshared() && s.closing() == 0);
         for id in own {
             assert_eq!(s.insert(id), None);
         }
-        assert!(s.has_unshared());
+        assert_eq!(s.closing(), 0);
         s.remove(own[2]);
-        let mut taken = s.take_unshared();
+        assert!(s.retire_unshared());
+        assert!(!own.iter().any(|id| s.contains(*id)));
+        let mut taken = s.take_closing();
         taken.sort_unstable();
         let mut want = own[..2].to_vec();
         want.sort_unstable();
         assert_eq!(taken, want);
-        assert!(!s.has_unshared() && s.take_unshared().is_empty());
+        assert!(s.retire_unshared() && s.take_closing().is_empty());
         assert_eq!(s.len(), 1);
         assert!(s.contains(shared));
+        // One that comes back waits again, and a clear leaves nothing to close.
+        s.close_later(own[0]);
+        assert_eq!(s.closing(), 1);
+        assert!(!s.contains(own[0]));
+        s.clear();
+        assert_eq!(s.closing(), 0);
+    }
+
+    #[test]
+    fn those_that_wait_to_be_closed_are_bounded() {
+        let mut s = ServerStatements::new(1000);
+        let mut add = |many: usize| {
+            for _ in 0..many {
+                s.insert(
+                    body("select 1", &[])
+                        .under(&key(), PathInForce::unknown())
+                        .id(),
+                );
+            }
+            s.retire_unshared()
+        };
+        assert!(add(MAX_CLOSING));
+        assert!(!add(1));
+        assert_eq!(s.take_closing().len(), MAX_CLOSING + 1, "none is lost");
+        assert!(s.retire_unshared());
     }
 
     #[test]

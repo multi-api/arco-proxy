@@ -151,7 +151,7 @@ where
         let last = self.batch.last().expect("not empty").tag;
         let key = &self.shared.statement_key;
         let held = self.checkout.as_ref().map(|conn| conn.session());
-        let path = self.params.batch_path(key, held);
+        let mut path = self.params.batch_path(key, held);
         let mut refused = None;
         for msg in std::mem::take(&mut self.batch) {
             match extended::decode(msg, &self.shared.statement_key, path.now()) {
@@ -197,7 +197,7 @@ where
             };
             Reservation::add(&mut memory, more);
         }
-        let owed = memory.as_mut().map(|m| ReplyMemory {
+        let mut owed = memory.as_mut().map(|m| ReplyMemory {
             statements,
             rest: m.split(unanswered),
         });
@@ -227,10 +227,21 @@ where
         let conn = self.checkout.as_mut().expect("checked out above");
         // The status is of the last ReadyForQuery, and a Flush brings none.
         let failed_tx = conn.tx_status() == b'E' && !self.replies.block_ended();
+        if fresh {
+            path.runs_on(conn.session());
+        }
+        // Without room they wait for another batch.
+        let waiting = conn.statements().closing() * extended::WAITING_CLOSE_COST;
+        let closes = waiting > 0
+            && owed.as_mut().is_some_and(|owed| {
+                let more = self.shared.reserve(self.pool.counters(), waiting);
+                more.map(|more| owed.rest.absorb(more)).is_ok()
+            });
         let start = Start {
             failed_tx,
             key: &self.shared.statement_key,
             path,
+            closes,
         };
         let tags = self.params.tag_batch(&reqs, &self.statements);
         let may_repeat = fresh && extended::repeatable(&reqs);
@@ -325,6 +336,8 @@ where
             failed_tx: false,
             key,
             path,
+            // They went with the first send.
+            closes: false,
         };
         let (client, server) = (&mut self.statements, conn.statements_mut());
         let mut plan = extended::plan(&reqs, client, server, start, &tags, false);

@@ -12,7 +12,7 @@
 //!   `CloseComplete` for a client's `Close` of a statement). Emitted when it reaches the head of the queue, that
 //!   is after every earlier reply, and only if no earlier message failed.
 //! - `Swallow`: a message the proxy injected (`Parse` of a statement the connection lacks, `Close` of an evicted
-//!   one). Its success reply is dropped; its error goes to the client in place of the client's next message.
+//!   one, or of one that was for an earlier transaction only). Its success reply is dropped; its error goes to the client in place of the client's next message.
 //! - `Replace`: the proxy needs an error at this position (unknown or duplicate statement name, too many names).
 //!   It sends an `Execute` of a portal that never exists, so the server fails here too and skips to `Sync`
 //!   exactly as for a real error, and the client gets the proxy's error instead of the server's.
@@ -52,8 +52,8 @@ pub(crate) use plan::{
 };
 pub(crate) use replies::{Event, Replies, shown};
 pub(crate) use request::{
-    PlanCost, Request, answer_locally, decode, detached, memory_cost, parse_any, query_text,
-    repreparing_cost, unanswered_cost,
+    PlanCost, Request, WAITING_CLOSE_COST, answer_locally, decode, detached, memory_cost,
+    parse_any, query_text, repreparing_cost, unanswered_cost,
 };
 
 #[cfg(test)]
@@ -213,6 +213,7 @@ mod tests {
             let start = Start {
                 failed_tx: self.failed_tx,
                 path: self.params.batch_path(&key, None),
+                closes: true,
                 key: &key,
             };
             let (client, server) = (&mut self.client, &mut self.server);

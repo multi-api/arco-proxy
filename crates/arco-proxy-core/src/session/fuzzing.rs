@@ -89,13 +89,16 @@ pub(crate) fn statement(sql: &[u8]) {
 pub(crate) type Classifier = (&'static str, fn(&[u8]));
 
 /// Everything that looks into the text of a statement, one by one.
-pub(crate) const CLASSIFIERS: [Classifier; 4] = [
+pub(crate) const CLASSIFIERS: [Classifier; 5] = [
     ("set", |sql| drop(black_box(params::classify_bytes(sql)))),
     ("deallocate", |sql| {
         drop(black_box(statements::parse_deallocate(sql)))
     }),
     ("server names", |sql| {
         black_box(statements::touches_server_names(sql));
+    }),
+    ("shifts", |sql| {
+        black_box(statements::shifts_names(sql));
     }),
     ("transaction exit", |sql| {
         black_box(statements::is_transaction_exit(sql));
@@ -221,6 +224,7 @@ impl Transaction {
             failed_tx: false,
             key: &key,
             path: self.batch_path(&key),
+            closes: true,
         };
         let tags = self.params.tag_batch(&reqs, &self.client);
         let (client, prepared) = (&mut self.client, &mut self.prepared);

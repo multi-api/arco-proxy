@@ -75,7 +75,9 @@
 //!
 //! Not noticed: a parameter PostgreSQL does not report (`statement_timeout`, `role`, `search_path` before 18, ...). A value
 //! that a function gives it stays on the connection for the next clients of the pool, unless the transaction is in doubt for
-//! another reason. And no reset undoes `seed`: the
+//! another reason. A `set_config` in the text of a statement is noticed if it may be about the `search_path` or the role: it is
+//! treated as a `SET` that is `Unreadable`, unless it says that it is for the transaction. What it does to the statements
+//! prepared after it is told in `statements`. And no reset undoes `seed`: the
 //! generator of `random()` stays as a `SET seed` or `setseed()` left it.
 //!
 //! A procedure or `DO` block outside a transaction block can commit, or roll back, the statements before it in its batch

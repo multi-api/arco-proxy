@@ -38,7 +38,11 @@ impl ParamState {
                 }
             },
             SetStmt::ResetAll => *self = base.clone(),
-            SetStmt::Local | SetStmt::Unreadable | SetStmt::TooMany => {}
+            SetStmt::Local
+            | SetStmt::LocalPath(_)
+            | SetStmt::LocalUnknown
+            | SetStmt::Unreadable
+            | SetStmt::TooMany => {}
         }
     }
 
@@ -280,6 +284,8 @@ pub struct ServerSession {
     pub(super) due: BTreeMap<String, Option<String>>,
     /// A parameter was reported since then that is not readable as text.
     unreadable: bool,
+    /// It may have a temporary table that shadows another one, for everybody it serves.
+    pub(super) temp: bool,
 }
 
 impl ServerSession {
@@ -295,9 +301,17 @@ impl ServerSession {
         self.dirty = true;
     }
 
-    /// After [`RESET_SESSION`]: the connection has its defaults, and reports them.
+    /// After [`RESET_SESSION`]: the connection has its defaults, and reports them. Temporary tables are still there.
     pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            temp: self.temp,
+            ..Self::default()
+        };
+    }
+
+    /// Whether a text may be about a temporary table here: what is prepared on it is nobody else's.
+    pub(crate) fn has_temp(&self) -> bool {
+        self.temp
     }
 
     /// The server reported the parameter `name`; before, it had reported `before`.

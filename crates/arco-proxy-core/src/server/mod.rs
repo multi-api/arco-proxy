@@ -355,9 +355,10 @@ impl ServerConn {
     /// Outside a transaction: marks the session parameters unless what the server last reported goes with their record.
     /// Returns the names of those that do not.
     ///
-    /// It is marked as well if it has statements that were for the transaction only: they are closed with the reset.
+    /// The statements that were for the transaction only are forgotten. They are closed on the server with the next batch;
+    /// only if they are too many is the connection marked for them, since a reset closes them as well.
     pub(crate) fn compare_session(&mut self) -> Vec<String> {
-        if self.statements.has_unshared() {
+        if !self.statements.retire_unshared() {
             self.session.mark_dirty();
         }
         self.session.compare(&self.params)
@@ -606,7 +607,7 @@ impl ServerConn {
     /// [`Self::simple`], and closes the statements that nobody can use after their transaction, in the same round trip.
     pub(crate) async fn reset(&mut self, sql: &str) -> Result<(), ServerError> {
         let mut out = BytesMut::new();
-        for id in self.statements.take_unshared() {
+        for id in self.statements.take_closing() {
             let target = [b"S", id.server_name().as_bytes(), b"\0"].concat();
             write_message(&mut out, b'C', &target);
         }
