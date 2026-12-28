@@ -7,13 +7,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
-use std::io;
+use std::io::{self, Write as _};
+use std::mem::MaybeUninit;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -163,8 +165,72 @@ impl From<CodecError> for ServerError {
     }
 }
 
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+/// `Terminate`: how a client says goodbye.
+const TERMINATE: [u8; 5] = [b'X', 0, 0, 0, 4];
+
+/// The stream to a server, with what the pool needs beyond reading and writing. Neither method waits.
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {
+    /// Whether anything waits to be read: bytes, the end of the stream or an error. Reads nothing away.
+    fn has_pending(&mut self) -> bool;
+    /// Sends [`TERMINATE`] if the socket takes it now.
+    fn try_terminate(&mut self);
+}
+
+type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+impl Io for TcpStream {
+    fn has_pending(&mut self) -> bool {
+        // Asks the kernel: tokio's own `try_` and `poll_` calls answer from the last readiness it was told of, which
+        // on a busy runtime can be older than a close that has already arrived.
+        let mut byte = [MaybeUninit::uninit()];
+        match SockRef::from(&*self).peek(&mut byte) {
+            Err(e) => e.kind() != io::ErrorKind::WouldBlock,
+            Ok(_) => true,
+        }
+    }
+
+    fn try_terminate(&mut self) {
+        let _ = self.try_write(&TERMINATE);
+    }
+}
+
+impl Io for TlsStream {
+    fn has_pending(&mut self) -> bool {
+        let (tcp, tls) = self.get_mut();
+        // A TLS record still in the socket counts whatever is in it; data may also be decrypted already.
+        tcp.has_pending()
+            || match tls.process_new_packets() {
+                Ok(state) => state.plaintext_bytes_to_read() > 0 || state.peer_has_closed(),
+                Err(_) => true,
+            }
+    }
+
+    fn try_terminate(&mut self) {
+        let (tcp, tls) = self.get_mut();
+        if tls.writer().write_all(&TERMINATE).is_err() {
+            return;
+        }
+        while tls.wants_write() {
+            match tls.write_tls(&mut TryWrite(tcp)) {
+                Ok(n) if n > 0 => {}
+                _ => return,
+            }
+        }
+    }
+}
+
+/// Writes what the socket takes now; `WouldBlock` otherwise.
+struct TryWrite<'a>(&'a TcpStream);
+
+impl io::Write for TryWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.try_write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// An authenticated connection to a server, owned by one pool for its whole life.
 pub struct ServerConn {
@@ -245,6 +311,7 @@ impl ServerConn {
         authenticate(&mut stream, &mut buf, pool, &mut conn_info).await?;
         let now = Instant::now();
         let cancel_target = Arc::new(ServerTarget {
+            pool: pool.key.clone(),
             addr,
             tls: upstream.tls.clone(),
             host: upstream.host.clone(),
@@ -448,6 +515,19 @@ impl ServerConn {
         }
     }
 
+    /// Whether an idle connection can still serve a client: a healthy server sends nothing unasked, so any byte, the
+    /// end of the stream or an error waiting to be read means it cannot. Costs one system call, sends nothing and
+    /// never waits. For a connection between transactions, before it is used again.
+    pub fn is_usable(&mut self) -> bool {
+        self.buf.is_empty() && !self.stream.has_pending()
+    }
+
+    /// Closes a healthy connection, telling the server so with `Terminate` if the socket takes it at once. Never
+    /// waits. A connection that is broken or in the middle of a message is dropped instead.
+    pub fn close(mut self) {
+        self.stream.try_terminate();
+    }
+
     /// The pool this connection was opened for.
     pub fn pool(&self) -> &PoolKey {
         &self.pool
@@ -524,7 +604,7 @@ pub(crate) async fn negotiate_tls(
     mut tcp: TcpStream,
     host: &str,
     tls: &UpstreamTls,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ServerError> {
+) -> Result<TlsStream, ServerError> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let config = match tls {
         UpstreamTls::VerifyFull { extra_ca_pem } => {
@@ -1080,5 +1160,95 @@ mod tests {
             matches!(&r, Err(ServerError::Fatal { sqlstate }) if sqlstate == "28000"),
             "got {r:?}"
         );
+    }
+
+    /// A connection to a scripted server that lets anyone in, and the server's end of it.
+    async fn connected() -> (ServerConn, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = Upstream {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            upstream_max: 1,
+            tls: UpstreamTls::Disable,
+        };
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            crate::protocol::read_startup(&mut s).await.unwrap();
+            let mut hello = auth(0, b"");
+            hello.extend_from_slice(&framed(b'Z', b"I"));
+            s.write_all(&hello).await.unwrap();
+            s
+        });
+        let conn = ServerConn::connect(&upstream, &pool(), &[], Duration::from_secs(5))
+            .await
+            .unwrap();
+        (conn, server.await.unwrap())
+    }
+
+    /// Waits (at most 2 s) until the kernel has delivered what the server did.
+    async fn becomes_unusable(conn: &mut ServerConn) -> bool {
+        for _ in 0..200 {
+            if !conn.is_usable() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_quiet_connection_is_usable_and_nothing_is_sent() {
+        let (mut conn, mut server) = connected().await;
+        for _ in 0..3 {
+            assert!(conn.is_usable());
+        }
+        drop(conn);
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty(), "sent {got:?}");
+    }
+
+    #[tokio::test]
+    async fn eof_or_a_pending_byte_makes_a_connection_unusable() {
+        let (mut conn, server) = connected().await;
+        drop(server);
+        assert!(becomes_unusable(&mut conn).await, "EOF");
+
+        let (mut conn, mut server) = connected().await;
+        server.write_all(b"N").await.unwrap();
+        assert!(becomes_unusable(&mut conn).await, "one byte");
+        assert!(!conn.is_usable(), "the byte was not swallowed");
+
+        // Bytes already read and not yet returned as a message count too.
+        let (mut conn, _server) = connected().await;
+        conn.buf.extend_from_slice(b"N");
+        assert!(!conn.is_usable());
+    }
+
+    #[tokio::test]
+    async fn close_says_goodbye_and_never_waits() {
+        let (conn, mut server) = connected().await;
+        conn.close();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, [b'X', 0, 0, 0, 4]);
+
+        // A server that stopped reading, its socket full: `close` gives up at once.
+        let (mut conn, server) = connected().await;
+        let chunk = vec![0u8; 1 << 20];
+        while tokio::time::timeout(Duration::from_millis(200), conn.stream.write_all(&chunk))
+            .await
+            .is_ok()
+        {}
+        let start = Instant::now();
+        conn.close();
+        assert!(start.elapsed() < Duration::from_millis(100));
+        drop(server);
+
+        // A server that is gone.
+        let (mut conn, server) = connected().await;
+        drop(server);
+        assert!(becomes_unusable(&mut conn).await);
+        conn.close();
     }
 }

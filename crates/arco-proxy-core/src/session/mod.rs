@@ -209,6 +209,7 @@ impl<C: Connector> Shared<C> {
         let statement_key = StatementKey::random().ok_or_else(|| {
             ConfigError::Parse("the operating system's random number generator failed".into())
         })?;
+        let cancels = CancelRegistry::new(config.node.cancel_permits_per_pool);
         let cfg = config.clone();
         // Each verifier is derived once, so a pool's salt is stable for the life of the process.
         let verifiers = tokio::task::spawn_blocking(move || {
@@ -222,7 +223,7 @@ impl<C: Connector> Shared<C> {
         Ok(Self {
             config,
             registry,
-            cancels: CancelRegistry::new(),
+            cancels,
             auth_limiter: AuthLimiter::new(),
             verifiers,
             unknown_secret,

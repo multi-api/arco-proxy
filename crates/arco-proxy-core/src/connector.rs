@@ -24,6 +24,14 @@ impl Connector for UpstreamConnector {
         conn.pool() == key
     }
 
+    fn is_usable(conn: &mut ServerConn) -> bool {
+        conn.is_usable()
+    }
+
+    fn close(conn: ServerConn) {
+        conn.close();
+    }
+
     async fn connect(&self, pool: &PoolConfig) -> Result<ServerConn, ServerError> {
         // Registry::new validated the config, so the upstream exists.
         let upstream = self

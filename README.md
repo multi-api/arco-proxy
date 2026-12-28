@@ -101,12 +101,15 @@ and 18.
   the pool. When the pool stays saturated for `query_wait_timeout`, the login fails with `53300`.
 - **Messages larger than 64 MiB** are refused in either direction: a client that sends one is disconnected, and a
   server connection that sends one is closed (the client gets `08006`).
-- **No retry when a pooled server connection turns out to be dead.** The client whose statement finds it gets
-  `08006` and is disconnected; it must reconnect.
+- **A pooled server connection that died while idle costs no client an error**: it is noticed before it is used, and
+  another one is taken or opened. There is no retry when a connection dies later, while a client holds it: that
+  client gets `08006` and is disconnected; it must reconnect.
 - **`query_wait_timeout` bounds the whole wait for a server connection**, including opening a new one. A client
   waiting for an Aurora cluster to resume from 0 ACU needs a `query_wait_timeout` long enough for that
   (`connect_timeout`, default 120 s, bounds the opening itself).
-- **Cancel requests** reach the server connection the client holds at that moment, and nothing at any other time.
+- **Cancel requests** reach the server connection the client holds at that moment, and nothing at any other time. At
+  most 16 are on their way to servers at once, and at most `cancel_permits_per_pool` (default 4) for one pool;
+  further ones are dropped.
 
 ## Unsupported session features
 

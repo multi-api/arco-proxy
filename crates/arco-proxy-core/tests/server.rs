@@ -249,3 +249,35 @@ async fn connect_timeout_fires() {
     assert!(matches!(err, ServerError::Timeout), "got {err:?}");
     assert!(start.elapsed() < Duration::from_secs(1));
 }
+
+/// Over TLS: nothing left from the handshake makes a fresh or used connection look dead, and a killed one is seen.
+#[tokio::test]
+async fn is_usable_over_tls() {
+    let Some(pg) = test_pg_tls() else {
+        println!("skipped: ARCO_TEST_PG_TLS is not set");
+        return;
+    };
+    let p = pool("postgres", "postgres", superuser_password());
+    let up = upstream(&pg, UpstreamTls::Require);
+    let mut conn = ServerConn::connect(&up, &p, &[], TIMEOUT)
+        .await
+        .expect("connect");
+    let mut killer = ServerConn::connect(&up, &p, &[], TIMEOUT)
+        .await
+        .expect("connect");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(conn.is_usable(), "fresh");
+    conn.simple("select 1").await.expect("select 1");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(conn.is_usable(), "used");
+    conn.simple("select 1").await.expect("still works");
+
+    let kill = format!("select pg_terminate_backend({})", conn.backend_pid);
+    killer.simple(&kill).await.expect("terminate");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while conn.is_usable() {
+        assert!(Instant::now() < deadline, "a dead connection looks usable");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    killer.close();
+}

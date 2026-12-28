@@ -9,9 +9,11 @@
 //! server connection instead of releasing it.
 //!
 //! CancelRequest needs no login, so it is bounded: the key comparison is constant-time, a wrong key or unknown pid is
-//! silent, at most [`MAX_CANCELS_IN_PROGRESS`] cancel connections to servers are open at once across the process
-//! (further requests are dropped), and each is bounded by [`CANCEL_TIMEOUT`]. Cancel connections never go through the
-//! pools and do not count against `upstream_max`. Keys are never logged and no `Debug` output here shows one.
+//! silent, at most [`MAX_CANCELS_IN_PROGRESS`] cancel connections to servers are open at once across the process, and
+//! fewer (`cancel_permits_per_pool`) for the clients of one pool, so that no tenant can use up the bound of all
+//! (requests beyond either are dropped), and each is bounded by [`CANCEL_TIMEOUT`]. Cancel connections never go
+//! through the pools and do not count against `upstream_max`. Keys are never logged and no `Debug` output here shows
+//! one.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -28,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::config::UpstreamTls;
+use crate::config::{PoolKey, UpstreamTls};
 use crate::server::negotiate_tls;
 
 /// Key length for protocol 3.0 clients.
@@ -45,6 +47,8 @@ const CANCEL_REQUEST_CODE: u32 = 80_877_102;
 
 /// Where a server connection lives and its cancel key: what a CancelRequest for it needs. `Debug` omits the key.
 pub struct ServerTarget {
+    /// The pool the server connection belongs to.
+    pub pool: PoolKey,
     /// The address the server connection is connected to (not a new DNS lookup).
     pub addr: SocketAddr,
     /// TLS mode and verification of the upstream, as for the server connection.
@@ -59,6 +63,7 @@ pub struct ServerTarget {
 impl fmt::Debug for ServerTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerTarget")
+            .field("pool", &self.pool)
             .field("addr", &self.addr)
             .field("host", &self.host)
             .field("backend_pid", &self.backend_pid)
@@ -81,21 +86,50 @@ struct Entry {
 }
 
 type Entries = Arc<Mutex<HashMap<i32, Entry>>>;
+type PerPool = Arc<Mutex<HashMap<PoolKey, usize>>>;
+
+/// One cancel in progress of a pool. Dropping it gives the place back.
+struct PoolPermit {
+    pool: PoolKey,
+    per_pool: PerPool,
+}
+
+impl PoolPermit {
+    fn try_acquire(per_pool: &PerPool, pool: &PoolKey, max: usize) -> Option<Self> {
+        let mut counts = lock(per_pool);
+        let count = counts.get(pool).copied().unwrap_or(0);
+        if count >= max {
+            return None;
+        }
+        counts.insert(pool.clone(), count + 1);
+        Some(Self {
+            pool: pool.clone(),
+            per_pool: per_pool.clone(),
+        })
+    }
+}
+
+impl Drop for PoolPermit {
+    fn drop(&mut self) {
+        let mut counts = lock(&self.per_pool);
+        if let Some(count) = counts.get_mut(&self.pool) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.pool);
+            }
+        }
+    }
+}
 
 /// Issues cancel keys, links them to server connections and forwards cancel requests. Clones share the registry.
 #[derive(Clone)]
 pub struct CancelRegistry {
     entries: Entries,
     in_progress: Arc<Semaphore>,
-}
-
-impl Default for CancelRegistry {
-    fn default() -> Self {
-        Self {
-            entries: Entries::default(),
-            in_progress: Arc::new(Semaphore::new(MAX_CANCELS_IN_PROGRESS)),
-        }
-    }
+    /// Bound on `per_pool`'s numbers.
+    max_per_pool: usize,
+    /// Cancels in progress of each pool that has any.
+    per_pool: PerPool,
 }
 
 impl fmt::Debug for CancelRegistry {
@@ -183,16 +217,23 @@ fn os_random(buf: &mut [u8]) {
         .expect("the operating system's random number generator failed");
 }
 
-/// A cancel allowed to go: its target, its hold on the link and its share of the process-wide bound.
+/// A cancel allowed to go: its target, its hold on the link and its share of the bounds of its pool and the process.
 struct Job {
     target: Arc<ServerTarget>,
     _held: mpsc::Sender<()>,
+    _pool_permit: PoolPermit,
     _permit: OwnedSemaphorePermit,
 }
 
 impl CancelRegistry {
-    pub fn new() -> Self {
-        Self::default()
+    /// `per_pool`: cancels in progress at once for the clients of one pool.
+    pub fn new(per_pool: usize) -> Self {
+        Self {
+            entries: Entries::default(),
+            in_progress: Arc::new(Semaphore::new(MAX_CANCELS_IN_PROGRESS)),
+            max_per_pool: per_pool,
+            per_pool: PerPool::default(),
+        }
     }
 
     /// Issues a pair with a positive pid unique among live entries and a random key of `key_len` bytes
@@ -244,8 +285,8 @@ impl CancelRegistry {
 
     /// Handles a CancelRequest: if `key` is client `pid`'s key and the client holds a server connection, opens a
     /// connection to that server (not through the pools), sends it a CancelRequest with the server's own key and waits
-    /// for the server to close it, within [`CANCEL_TIMEOUT`]. Silent on any mismatch, and when
-    /// [`MAX_CANCELS_IN_PROGRESS`] cancels are already in progress.
+    /// for the server to close it, within [`CANCEL_TIMEOUT`]. Silent on any mismatch, and when the pool or the process
+    /// has as many cancels in progress as it may.
     pub async fn cancel(&self, pid: i32, key: &[u8]) {
         let Some(job) = self.start(pid, key) else {
             return;
@@ -259,10 +300,13 @@ impl CancelRegistry {
         let entry = entries.get(&pid)?;
         let key_ok = entry.key.len() == key.len() && bool::from(entry.key[..].ct_eq(key));
         let link = entry.link.as_ref().filter(|_| key_ok)?;
+        let pool_permit =
+            PoolPermit::try_acquire(&self.per_pool, &link.target.pool, self.max_per_pool)?;
         let permit = self.in_progress.clone().try_acquire_owned().ok()?;
         Some(Job {
             target: link.target.clone(),
             _held: link.held.clone(),
+            _pool_permit: pool_permit,
             _permit: permit,
         })
     }
@@ -320,6 +364,7 @@ mod tests {
 
     const BACKEND_PID: i32 = 4242;
     const BACKEND_KEY: [u8; 4] = [1, 2, 3, 4];
+    const PER_POOL: usize = 4;
 
     /// What the fake server does with each cancel connection once it has read the request.
     #[derive(Clone, Copy)]
@@ -382,7 +427,16 @@ mod tests {
     }
 
     fn target(addr: SocketAddr) -> Arc<ServerTarget> {
+        target_of("a", addr)
+    }
+
+    /// A connection of the pool of database `database`.
+    fn target_of(database: &str, addr: SocketAddr) -> Arc<ServerTarget> {
         Arc::new(ServerTarget {
+            pool: PoolKey {
+                database: database.into(),
+                user: "u".into(),
+            },
             addr,
             tls: UpstreamTls::Disable,
             host: "127.0.0.1".into(),
@@ -409,7 +463,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_key_does_nothing() {
         let mut server = fake_server(Script::Close).await;
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let k = reg.register(KEY_LEN_3_2);
         reg.link(k.pid(), target(server.addr));
 
@@ -429,7 +483,7 @@ mod tests {
     #[tokio::test]
     async fn unlinked_client_does_nothing() {
         let mut server = fake_server(Script::Close).await;
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let k = reg.register(KEY_LEN_3_0);
         reg.cancel(k.pid(), k.key()).await;
         reg.link(k.pid(), target(server.addr));
@@ -447,7 +501,7 @@ mod tests {
     #[tokio::test]
     async fn unlink_waits_for_cancels_in_flight() {
         let mut server = fake_server(Script::HoldFor(Duration::from_millis(400))).await;
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let k = reg.register(KEY_LEN_3_0);
         reg.link(k.pid(), target(server.addr));
         let job = {
@@ -472,7 +526,7 @@ mod tests {
     #[tokio::test]
     async fn unlink_gives_up_after_two_seconds() {
         let mut server = fake_server(Script::Hold).await;
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let k = reg.register(KEY_LEN_3_0);
         reg.link(k.pid(), target(server.addr));
         let job = {
@@ -495,7 +549,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlink_without_cancels_settles_at_once() {
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let k = reg.register(KEY_LEN_3_0);
         let start = Instant::now();
         assert!(reg.unlink(k.pid()).settled().await);
@@ -507,7 +561,7 @@ mod tests {
     #[tokio::test]
     async fn cancels_in_progress_are_bounded() {
         let mut server = fake_server(Script::Hold).await;
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(MAX_CANCELS_IN_PROGRESS);
         let keys: Vec<_> = (0..MAX_CANCELS_IN_PROGRESS + 4)
             .map(|_| reg.register(KEY_LEN_3_0))
             .collect();
@@ -534,6 +588,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn one_pool_cannot_take_every_permit() {
+        let mut slow = fake_server(Script::Hold).await;
+        let mut other = fake_server(Script::Close).await;
+        let reg = CancelRegistry::new(PER_POOL);
+        let a: Vec<_> = (0..=PER_POOL).map(|_| reg.register(KEY_LEN_3_0)).collect();
+        let mut jobs = Vec::new();
+        for k in &a {
+            reg.link(k.pid(), target_of("a", slow.addr));
+        }
+        for k in &a[..PER_POOL] {
+            let (reg, pid, key) = (reg.clone(), k.pid(), k.key().to_vec());
+            jobs.push(tokio::spawn(async move { reg.cancel(pid, &key).await }));
+            slow.requests.recv().await.unwrap();
+        }
+        // A's fifth is dropped: it returns at once and nothing reaches the server.
+        let fifth = &a[PER_POOL];
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            reg.cancel(fifth.pid(), fifth.key()),
+        )
+        .await
+        .expect("dropped, not queued");
+        assert_eq!(slow.accepted.load(Ordering::SeqCst), PER_POOL);
+
+        // B's goes at once.
+        let b = reg.register(KEY_LEN_3_0);
+        reg.link(b.pid(), target_of("b", other.addr));
+        tokio::time::timeout(Duration::from_millis(500), reg.cancel(b.pid(), b.key()))
+            .await
+            .expect("sent at once");
+        assert_eq!(other.requests.recv().await.unwrap(), expected_request());
+
+        // A permit comes back with the end of its cancel, and nothing is kept for a pool without cancels.
+        for j in jobs {
+            j.abort();
+            let _ = j.await;
+        }
+        assert!(lock(&reg.per_pool).is_empty());
+        reg.link(fifth.pid(), target_of("a", other.addr));
+        reg.cancel(fifth.pid(), fifth.key()).await;
+        assert_eq!(other.requests.recv().await.unwrap(), expected_request());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_cancel_gives_up_after_five_seconds() {
         // A server that accepts and never reads: the cancel's own timeout ends it.
@@ -545,7 +643,7 @@ mod tests {
                 held.push(s);
             }
         });
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let k = reg.register(KEY_LEN_3_0);
         reg.link(k.pid(), target(addr));
         let start = tokio::time::Instant::now();
@@ -568,7 +666,7 @@ mod tests {
 
     #[tokio::test]
     async fn debug_shows_no_key_material() {
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let k = reg.register(KEY_LEN_3_0);
         let t = target("127.0.0.1:5432".parse().unwrap());
         reg.link(k.pid(), t.clone());
@@ -580,7 +678,7 @@ mod tests {
 
     #[test]
     fn pairs_are_unique_and_keys_have_the_asked_length() {
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let keys: Vec<_> = (0..1000).map(|_| reg.register(KEY_LEN_3_0)).collect();
         let pids: std::collections::HashSet<_> = keys.iter().map(|k| k.pid()).collect();
         assert_eq!(pids.len(), 1000);
@@ -591,7 +689,7 @@ mod tests {
 
     #[test]
     fn dropping_the_key_removes_the_entry() {
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let a = reg.register(KEY_LEN_3_0);
         let b = reg.register(KEY_LEN_3_0);
         assert_eq!(reg.len(), 2);
@@ -603,7 +701,7 @@ mod tests {
 
     #[test]
     fn debug_hides_the_key() {
-        let reg = CancelRegistry::new();
+        let reg = CancelRegistry::new(PER_POOL);
         let k = reg.register(KEY_LEN_3_2);
         let shown = format!("{k:?}");
         assert!(shown.contains(&k.pid().to_string()));
