@@ -3,8 +3,8 @@
 //!
 //! Needs `scripts/test-pg.sh up` and `scripts/test-pgbouncer.sh up`; skips without them. Under `ARCO_TEST_UPSTREAM_TLS=1`
 //! it skips as well: PgBouncer is in front of the server without TLS, and both must have the same one.
-//! The differences are those with PostgreSQL 16, the default of `scripts/test-pg.sh`: from 18 on the server reports
-//! `search_path` too, which PgBouncer then follows.
+//! The differences are those of the server's version: from PostgreSQL 18 on the server reports `search_path` too, which
+//! PgBouncer then follows, and the entries about that no longer apply.
 //!
 //! # What is compared
 //!
@@ -780,6 +780,8 @@ struct Known {
     arco: &'static [&'static str],
     pgbouncer: &'static [&'static str],
     why: &'static str,
+    /// The first major version of PostgreSQL with which the two no longer differ.
+    until: u32,
 }
 
 const fn known(
@@ -795,6 +797,16 @@ const fn known(
         arco,
         pgbouncer,
         why,
+        until: u32::MAX,
+    }
+}
+
+impl Known {
+    const fn until(self, version: u32) -> Self {
+        Self {
+            until: version,
+            ..self
+        }
     }
 }
 
@@ -828,6 +840,9 @@ const LOGIN: &str = "The proxy has the SQLSTATE of PostgreSQL for a wrong passwo
     nobody can find out names. PgBouncer has 08P01 for all.";
 const REPLICATION: &str = "The proxy refuses replication connections itself. PgBouncer makes one, for which this role has no \
     right.";
+
+/// The first major version of PostgreSQL that reports `search_path` to clients.
+const SEARCH_PATH_REPORTED: u32 = 18;
 
 /// Every step whose results differ, and why. An entry fails the test when it no longer matches.
 #[rustfmt::skip]
@@ -882,13 +897,15 @@ const KNOWN: &[Known] = &[
         &["T statement_timeout:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\x027s", "C SHOW\\x00", "Z T"]),
     known("settings", "b: b sees no path of a", LEAK,
         &["T search_path:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\x0f\\\"$user\\\", public", "C SHOW\\x00", "Z T"],
-        &["T search_path:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\npg_catalog", "C SHOW\\x00", "Z T"]),
+        &["T search_path:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\npg_catalog", "C SHOW\\x00", "Z T"])
+        .until(SEARCH_PATH_REPORTED),
     known("settings", "a: a has its timeout elsewhere", LEAK,
         &["T statement_timeout:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\x027s", "C SHOW\\x00", "Z I"],
         &["T statement_timeout:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\x010", "C SHOW\\x00", "Z I"]),
     known("settings", "a: a has its path elsewhere", LEAK,
         &["T search_path:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\npg_catalog", "C SHOW\\x00", "Z I"],
-        &["T search_path:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\x0f\\\"$user\\\", public", "C SHOW\\x00", "Z I"]),
+        &["T search_path:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\x0f\\\"$user\\\", public", "C SHOW\\x00", "Z I"])
+        .until(SEARCH_PATH_REPORTED),
     known("settings that are hard to read", "a: by a function", UNREAD,
         &["S TimeZone=UTC", "S application_name=", "T set_config:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\x0bGerman, DMY", "C SELECT 1\\x00", "S DateStyle=German, DMY", "Z I"],
         &["T set_config:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\x0bGerman, DMY", "C SELECT 1\\x00", "S DateStyle=German, DMY", "Z I"]),
@@ -981,6 +998,13 @@ async fn the_proxy_behaves_as_pgbouncer() {
         passwords.insert(name, password);
     }
     let proxy = spawn_proxy(Path::new(BIN), &toml).await;
+    let sql = "select current_setting('server_version_num')::int / 10000";
+    let admin = admin_client(&pg, "postgres").await;
+    let version = admin
+        .query_one(sql, &[])
+        .await
+        .expect("the server's version");
+    let version = version.get::<_, i32>(0).unsigned_abs();
 
     // The name of one script: runs only that, and prints all of it.
     let only = std::env::var("ARCO_DIFFERENTIAL").ok();
@@ -1029,7 +1053,7 @@ async fn the_proxy_behaves_as_pgbouncer() {
             }
             let known = KNOWN
                 .iter()
-                .position(|k| k.script == script.name && k.step == step);
+                .position(|k| k.script == script.name && k.step == step && version < k.until);
             let (arco_wanted, other_wanted) = match known {
                 Some(i) => (KNOWN[i].arco, KNOWN[i].pgbouncer),
                 None if arco == other => continue,
@@ -1050,10 +1074,13 @@ async fn the_proxy_behaves_as_pgbouncer() {
             }
         }
     }
-    println!("{steps} steps compared, {} known differences", met.len());
+    println!(
+        "{steps} steps compared with PostgreSQL {version}, {} known differences",
+        met.len()
+    );
     assert!(wrong.is_empty(), "{wrong}");
     if only.is_none() {
-        for (i, k) in KNOWN.iter().enumerate() {
+        for (i, k) in KNOWN.iter().enumerate().filter(|(_, k)| version < k.until) {
             assert!(
                 met.contains(&i),
                 "no such step: {} / {} ({})",
