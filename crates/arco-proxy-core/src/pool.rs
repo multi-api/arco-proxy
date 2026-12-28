@@ -169,8 +169,8 @@ impl<T> UpstreamState<T> {
         self.max / d.max(1)
     }
 
-    /// Frees a unit another pool `from` gave up and hands it to waiting pools below the share (round-robin,
-    /// never `skip`); if nobody took it (waiter vanished meanwhile) anyone, including `skip`, may have it.
+    /// Hands free budget to the waiting pools below the share (round-robin, never `skip`); what they do not take
+    /// anyone, including `skip`, may have.
     fn hand_out(&mut self, skip: Option<usize>, share: usize) {
         self.dispatch_budget(skip, Some(share.max(1)));
         if self.used < self.max {
@@ -213,9 +213,11 @@ impl<T> UpstreamState<T> {
         }
     }
 
-    /// Offers free budget to every waiting pool, then settles what is still owed (see [`Self::rebalance`]).
+    /// Offers free budget to the waiting pools, those below their share first, then settles what is still owed (see
+    /// [`Self::rebalance`]).
     fn redistribute(&mut self) -> Vec<Entry<T>> {
-        self.dispatch_budget(None, None);
+        let share = self.share();
+        self.hand_out(None, share);
         self.rebalance()
     }
 
@@ -1834,31 +1836,24 @@ mod tests {
         assert_books(&fake, &a);
     }
 
-    /// Four pools on a budget of 8. A's five connections are all idle. X lost its only connection and its waiter
-    /// lost the unit to B, so X is queued below its share when D, holding nothing, queues twice. Both units D is
-    /// owed, and the one X is owed, come from A at once.
+    /// Four pools on a budget of 8. A's five connections are all idle and B holds the other three. X, holding nothing,
+    /// queues once and D twice: the unit X is owed and both that D is owed come from A at once.
     #[tokio::test(start_paused = true)]
     async fn waiter_below_share_evicts_as_many_as_it_needs() {
         let (reg, fake) = setup(&[("a", 8), ("b", 8), ("x", 1), ("d", 8)], 8);
         let [a, b, x, d] = ["a", "b", "x", "d"].map(|n| reg.pool(&key(n)).unwrap());
-        let mut a_conns = Vec::new();
+        let (mut a_conns, mut b_conns) = (Vec::new(), Vec::new());
         for _ in 0..5 {
             a_conns.push(a.checkout(W).await.unwrap());
         }
-        let x_held = x.checkout(W).await.unwrap();
-        let (_b1, _b2) = (b.checkout(W).await.unwrap(), b.checkout(W).await.unwrap());
+        for _ in 0..3 {
+            b_conns.push(b.checkout(W).await.unwrap());
+        }
         for c in a_conns {
             c.release();
         }
-        let bw = spawn_checkout(&b);
-        yield_now().await;
-        let xw = spawn_checkout(&x);
-        yield_now().await;
-        // The next unit goes to the pool after the last one served: b's position is before x's.
-        lock(&a.shared).cursor = b.index;
         let start = tokio::time::Instant::now();
-        x_held.discard();
-        let _b3 = bw.await.unwrap().unwrap();
+        let xw = spawn_checkout(&x);
         let (d1, d2) = (spawn_checkout(&d), spawn_checkout(&d));
         let served = async {
             (
@@ -1875,6 +1870,33 @@ mod tests {
         assert_eq!((b.stats().active, x.stats().active), (3, 1));
         assert_eq!(d.stats(), stats(0, 2, 0));
         assert_eq!(fake.closes.load(SeqCst), 3, "evicted politely");
+        assert_books(&fake, &a);
+    }
+
+    /// A freed unit goes to a waiter of a pool below its share before one of a pool already at it, wherever the
+    /// round-robin stands.
+    #[tokio::test(start_paused = true)]
+    async fn a_freed_unit_goes_to_the_pool_below_its_share_first() {
+        let (reg, fake) = setup(&[("a", 6), ("b", 6), ("c", 6)], 6);
+        let [a, b, c] = ["a", "b", "c"].map(|n| reg.pool(&key(n)).unwrap());
+        let mut held = Vec::new();
+        for pool in [&a, &b, &c] {
+            for _ in 0..2 {
+                held.push(pool.checkout(W).await.unwrap());
+            }
+        }
+        // The last unit went to c, so a is next in the round-robin.
+        let aw = spawn_checkout(&a);
+        yield_now().await;
+        let cw = spawn_checkout(&c);
+        yield_now().await;
+        held.pop().unwrap().discard(); // c is left with one, its share being two
+        yield_now().await;
+        assert!(cw.is_finished() && !aw.is_finished());
+        assert_eq!((a.stats().active, c.stats().active), (2, 2));
+        aw.abort();
+        let _ = aw.await;
+        drop((cw.await.unwrap().unwrap(), held));
         assert_books(&fake, &a);
     }
 
