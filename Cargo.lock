@@ -16,6 +16,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-rustls",
  "toml",
+ "zeroize",
 ]
 
 [[package]]

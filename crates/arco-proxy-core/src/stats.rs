@@ -401,7 +401,7 @@ pub struct NodeSnapshot {
     pub memory_limit: usize,
     /// The number of the configuration in force: 1 is the one read at the start.
     pub config_generation: u64,
-    /// Why the last attempt to load another configuration was rejected. `None` if none was.
+    /// Why the last attempt to load another configuration was rejected. `None` if it was not.
     pub config_error: Option<String>,
     pub upstreams: Vec<UpstreamSnapshot>,
     /// Failed logins (wrong password, whatever it was) for a (database, user) that has no pool.
@@ -625,6 +625,7 @@ impl<C: Connector> Shared<C> {
 
         let node = &self.stats;
         let config = self.config();
+        let load = self.config_state();
         Snapshot {
             node: NodeSnapshot {
                 version: env!("CARGO_PKG_VERSION"),
@@ -634,8 +635,8 @@ impl<C: Connector> Shared<C> {
                 unauthenticated: self.unauthenticated(),
                 memory_used: self.memory_used(),
                 memory_limit: config.node.memory_limit,
-                config_generation: 1,
-                config_error: None,
+                config_generation: load.generation,
+                config_error: load.error,
                 upstreams: self.registry.upstreams(),
                 login_failures_unknown_total: node.login_failures_unknown.get(),
                 login_limited_unknown_total: node.login_limited_unknown.get(),

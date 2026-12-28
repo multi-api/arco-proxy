@@ -149,7 +149,7 @@ pub struct TestProxy {
     child: Child,
     stdout: Lines,
     stderr: Lines,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 /// The lines of one output of the proxy, collected by a thread of its own for as long as the pipe is open.
@@ -193,10 +193,17 @@ impl TestProxy {
 
     /// Waits up to 5 s for a log line that contains every one of `parts`; panics, showing the log, if none comes.
     pub async fn expect_log(&self, parts: &[&str]) -> String {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        self.expect_log_after(0, parts).await
+    }
+
+    /// [`Self::expect_log`] without the first `seen` lines, and waiting up to 15 s.
+    pub async fn expect_log_after(&self, seen: usize, parts: &[&str]) -> String {
+        let limit = if seen == 0 { 5 } else { 15 };
+        let deadline = Instant::now() + Duration::from_secs(limit);
         loop {
             let lines = self.stdout_lines();
-            if let Some(line) = lines.iter().find(|l| parts.iter().all(|p| l.contains(p))) {
+            let mut new = lines.iter().skip(seen);
+            if let Some(line) = new.find(|l| parts.iter().all(|p| l.contains(p))) {
                 return line.clone();
             }
             assert!(
@@ -224,7 +231,33 @@ impl TestProxy {
         false
     }
 
-    /// Process id of the proxy, to send it signals.
+    /// The configuration file the proxy was started with.
+    pub fn config_path(&self) -> PathBuf {
+        config_path(&self.dir)
+    }
+
+    /// Replaces the configuration file by rename. As in [`spawn_proxy`], `toml` must not set `node.listen`: it stays.
+    pub fn rewrite_config(&self, toml: &str) {
+        let new = self.dir.path().join("new.toml");
+        std::fs::write(&new, with_listen(toml, self.port)).expect("write config");
+        std::fs::rename(&new, self.config_path()).expect("replace config");
+    }
+
+    /// Sends the signal `name` (`HUP`, `TERM`...) to the proxy.
+    pub fn signal(&self, name: &str) {
+        let sent = Command::new("kill")
+            .args(["-s", name, &self.child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(sent.success(), "kill -s {name}");
+    }
+
+    /// The exit code of the process: `None` while it runs, or if a signal ended it.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        self.child.try_wait().ok().flatten()?.code()
+    }
+
+    /// Process id of the proxy.
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -242,6 +275,20 @@ impl Drop for TestProxy {
     }
 }
 
+fn config_path(dir: &TempDir) -> PathBuf {
+    dir.path().join("arco-proxy.toml")
+}
+
+/// `toml` with `node.listen` set to `port` of 127.0.0.1.
+fn with_listen(toml: &str, port: u16) -> String {
+    let listen = format!("listen = \"127.0.0.1:{port}\"\n");
+    if toml.contains("[node]\n") {
+        toml.replacen("[node]\n", &format!("[node]\n{listen}"), 1)
+    } else {
+        format!("[node]\n{listen}\n{toml}")
+    }
+}
+
 /// Starts the proxy binary `bin` (pass `env!("CARGO_BIN_EXE_arco-proxy")`) with `toml` as its configuration, on a free
 /// port of 127.0.0.1 (`node.listen` is set here; `toml` must not set it), and waits until the proxy logs the event
 /// `listening`. Readiness is read from its log rather than probed with a connection, so no extra client ever counts
@@ -256,15 +303,9 @@ pub async fn spawn_proxy_with_env(bin: &Path, toml: &str, env: &[(&str, &str)]) 
         .and_then(|l| l.local_addr())
         .expect("pick a free port")
         .port();
-    let listen = format!("listen = \"127.0.0.1:{port}\"\n");
-    let toml = if toml.contains("[node]\n") {
-        toml.replacen("[node]\n", &format!("[node]\n{listen}"), 1)
-    } else {
-        format!("[node]\n{listen}\n{toml}")
-    };
     let dir = TempDir::new("arco-proxy-test");
-    let config = dir.path().join("arco-proxy.toml");
-    std::fs::write(&config, toml).expect("write config");
+    let config = config_path(&dir);
+    std::fs::write(&config, with_listen(toml, port)).expect("write config");
 
     let echo = std::env::var_os("ARCO_TEST_PROXY_LOG").is_some();
     let mut child = Command::new(bin)
@@ -311,7 +352,7 @@ pub async fn spawn_proxy_with_env(bin: &Path, toml: &str, env: &[(&str, &str)]) 
         child,
         stdout,
         stderr,
-        _dir: dir,
+        dir,
     }
 }
 

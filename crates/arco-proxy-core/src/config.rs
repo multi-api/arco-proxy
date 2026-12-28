@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -170,9 +171,17 @@ const TLS: &str = "node.tls";
 const ADMIN_LISTEN: &str = "admin.listen";
 const HTTP_LISTEN: &str = "http.listen";
 
-/// Never carries a password: `Parse` and `Password` hold messages built by the loader.
+/// Never carries a password: the texts are built by the loader, and name settings, files and variables.
 #[derive(Debug)]
 pub enum ConfigError {
+    /// A file could not be read: the one that the setting `named_by` has the path of, or the configuration file.
+    Unreadable {
+        named_by: Option<(String, String)>,
+        kind: io::ErrorKind,
+        errno: Option<i32>,
+    },
+    /// The configuration file has nothing in it.
+    Empty,
     DuplicatePool(PoolKey),
     UnknownUpstream {
         pool: PoolKey,
@@ -188,13 +197,103 @@ pub enum ConfigError {
     PoolLargerThanUpstream {
         pool: PoolKey,
     },
-    Parse(String),
-    Password(String),
+    /// The file is not TOML of the right structure.
+    Syntax {
+        line: Option<usize>,
+        problem: String,
+    },
+    /// A setting has a value that cannot be used.
+    Setting {
+        field: String,
+        problem: String,
+    },
+    /// The password of `field` could not be had.
+    Password {
+        field: String,
+        problem: String,
+    },
+    /// Nothing is wrong with the configuration.
+    Internal(&'static str),
+}
+
+impl ConfigError {
+    /// [`Self::Unreadable`] for the file at `path`, which the setting `field` names.
+    pub fn unreadable(field: &str, path: &str, e: &io::Error) -> Self {
+        Self::Unreadable {
+            named_by: Some((field.into(), path.into())),
+            kind: e.kind(),
+            errno: e.raw_os_error(),
+        }
+    }
+
+    /// [`Self::Setting`]
+    pub fn setting(field: impl Into<String>, problem: impl Into<String>) -> Self {
+        Self::Setting {
+            field: field.into(),
+            problem: problem.into(),
+        }
+    }
+
+    /// What is wrong, as a word fixed here.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Unreadable { .. } => "unreadable",
+            Self::Empty => "empty",
+            Self::DuplicatePool(_) => "duplicate_pool",
+            Self::UnknownUpstream { .. } => "unknown_upstream",
+            Self::ZeroLimit(_) => "zero_limit",
+            Self::TooSmall { .. } => "too_small",
+            Self::AdminNotLocal => "admin_not_local",
+            Self::HttpNeedsPassword => "http_needs_password",
+            Self::PoolLargerThanUpstream { .. } => "pool_larger_than_upstream",
+            Self::Syntax { .. } => "syntax",
+            Self::Setting { .. } => "invalid_setting",
+            Self::Password { .. } => "password",
+            Self::Internal(_) => "internal",
+        }
+    }
+
+    /// The setting that is wrong.
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            Self::Unreadable { named_by, .. } => named_by.as_ref().map(|(field, _)| field.as_str()),
+            Self::DuplicatePool(_) => Some("pools"),
+            Self::UnknownUpstream { .. } => Some("pools.upstream"),
+            Self::ZeroLimit(name) | Self::TooSmall { name, .. } => Some(name),
+            Self::AdminNotLocal => Some(ADMIN_LISTEN),
+            Self::HttpNeedsPassword => Some("http.password"),
+            Self::PoolLargerThanUpstream { .. } => Some("pool_size"),
+            Self::Setting { field, .. } | Self::Password { field, .. } => Some(field),
+            Self::Empty | Self::Syntax { .. } | Self::Internal(_) => None,
+        }
+    }
+
+    /// The pool that is wrong.
+    pub fn pool(&self) -> Option<&PoolKey> {
+        match self {
+            Self::DuplicatePool(pool)
+            | Self::UnknownUpstream { pool, .. }
+            | Self::PoolLargerThanUpstream { pool } => Some(pool),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Unreadable {
+                named_by,
+                kind,
+                errno,
+            } => {
+                match named_by {
+                    Some((field, path)) => write!(f, "{field}: cannot read {path}: {kind:?}")?,
+                    None => write!(f, "cannot read the configuration file: {kind:?}")?,
+                }
+                errno.map_or(Ok(()), |n| write!(f, " (errno {n})"))
+            }
+            Self::Empty => f.write_str("the configuration file is empty"),
             Self::DuplicatePool(k) => write!(f, "duplicate pool {}/{}", k.database, k.user),
             Self::UnknownUpstream { pool, upstream } => write!(
                 f,
@@ -214,8 +313,14 @@ impl fmt::Display for ConfigError {
                 "pool_size of {}/{} is larger than upstream_max of its upstream",
                 pool.database, pool.user
             ),
-            Self::Parse(m) => write!(f, "invalid configuration: {m}"),
-            Self::Password(m) => write!(f, "cannot read password: {m}"),
+            Self::Syntax { problem, .. } => write!(f, "invalid configuration: {problem}"),
+            Self::Setting { field, problem } => {
+                write!(f, "invalid configuration: {field}: {problem}")
+            }
+            Self::Password { field, problem } => {
+                write!(f, "cannot read password: {field}: {problem}")
+            }
+            Self::Internal(m) => f.write_str(m),
         }
     }
 }

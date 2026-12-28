@@ -52,11 +52,7 @@ async fn connect(
 
 /// SIGTERM, then every line of the log, each of which must be one JSON object.
 async fn stop(mut proxy: TestProxy) -> (String, Vec<Vec<(String, String)>>) {
-    let sent = Command::new("kill")
-        .arg(proxy.pid().to_string())
-        .status()
-        .expect("run kill");
-    assert!(sent.success());
+    proxy.signal("TERM");
     assert!(
         proxy.wait_exit(Duration::from_secs(20)).await,
         "the proxy did not exit"
@@ -162,7 +158,7 @@ async fn no_secret_or_sql_in_logs() {
         "server_connect_failed",
         "client_refused",
         "shutdown_started",
-        "shutdown_done",
+        "shutdown",
     ] {
         assert!(!events(&log, name).is_empty(), "no {name}:\n{text}");
     }
@@ -212,12 +208,7 @@ async fn nothing_per_connection_or_query_at_info() {
     let names: Vec<&str> = log.iter().map(|l| field(l, "event")).collect();
     assert_eq!(
         names,
-        [
-            "config_loaded",
-            "listening",
-            "shutdown_started",
-            "shutdown_done"
-        ],
+        ["config_loaded", "listening", "shutdown_started", "shutdown"],
         "{text}"
     );
 }

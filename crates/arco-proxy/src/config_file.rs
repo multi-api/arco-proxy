@@ -10,6 +10,7 @@ use arco_proxy_core::config::{
 };
 use arco_proxy_core::secret::Secret;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,15 +105,24 @@ struct RawPassword {
     ssm: Option<String>,
 }
 
+/// Reads and validates the file at `path` and the files it names, as they are now.
 pub(crate) fn load(path: &Path) -> Result<Config, ConfigError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| ConfigError::Parse(format!("cannot read config file: {:?}", e.kind())))?;
+    let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Unreadable {
+        named_by: None,
+        kind: e.kind(),
+        errno: e.raw_os_error(),
+    })?;
+    // It has passwords.
+    let text = Zeroizing::new(text);
+    // Valid TOML, but what is found while the file is being written: not a wish to have no pools.
+    if text.trim().is_empty() {
+        return Err(ConfigError::Empty);
+    }
     parse(&text, &|name| std::env::var(name).ok())
 }
 
 fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
-    let raw: RawConfig =
-        toml::from_str(text).map_err(|e| ConfigError::Parse(describe(text, &e)))?;
+    let raw: RawConfig = toml::from_str(text).map_err(|e| describe(text, &e))?;
 
     let mut node = NodeConfig::default();
     let n = raw.node;
@@ -133,8 +143,9 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
     }
     if let Some(s) = n.memory_limit {
         node.memory_limit = parse_size(&s).ok_or_else(|| {
-            ConfigError::Parse(
-                "node.memory_limit: expected a size like \"256MiB\" or \"1GiB\"".into(),
+            ConfigError::setting(
+                "node.memory_limit",
+                "expected a size like \"256MiB\" or \"1GiB\"",
             )
         })?;
     }
@@ -205,7 +216,7 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
         let cert_pem = read_file("node.tls.cert_file", &t.cert_file)?;
         let key = read_file("node.tls.key_file", &t.key_file)?;
         let key = String::from_utf8(key)
-            .map_err(|_| ConfigError::Parse("node.tls.key_file: not valid UTF-8 PEM".into()))?;
+            .map_err(|_| ConfigError::setting("node.tls.key_file", "not valid UTF-8 PEM"))?;
         node.client_tls = Some(ClientTls {
             cert_pem,
             key_pem: Secret::new(key),
@@ -226,16 +237,18 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
                 }
             }
             ("require" | "disable", Some(_)) => {
-                return Err(ConfigError::Parse(format!(
-                    "upstreams.{name}.ca_file: only valid with tls = \"verify-full\""
-                )));
+                return Err(ConfigError::setting(
+                    format!("upstreams.{name}.ca_file"),
+                    "only valid with tls = \"verify-full\"",
+                ));
             }
             ("require", None) => UpstreamTls::Require,
             ("disable", None) => UpstreamTls::Disable,
             _ => {
-                return Err(ConfigError::Parse(format!(
-                    "upstreams.{name}.tls: expected \"verify-full\", \"require\" or \"disable\""
-                )));
+                return Err(ConfigError::setting(
+                    format!("upstreams.{name}.tls"),
+                    "expected \"verify-full\", \"require\" or \"disable\"",
+                ));
             }
         };
         upstreams.insert(
@@ -267,9 +280,9 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
     let admin = match raw.admin {
         Some(a) => Some(AdminConfig {
             listen: parse_admin_listen(&a.listen).ok_or_else(|| {
-                ConfigError::Parse(
-                    "admin.listen: expected \"unix:/path\" or an address like \"127.0.0.1:6432\""
-                        .into(),
+                ConfigError::setting(
+                    "admin.listen",
+                    "expected \"unix:/path\" or an address like \"127.0.0.1:6432\"",
                 )
             })?,
             password: a
@@ -303,9 +316,10 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
 }
 
 fn bad_duration(name: &str) -> ConfigError {
-    ConfigError::Parse(format!(
-        "{name}: expected a duration like \"30s\", \"5m\", \"1h\" or \"500ms\""
-    ))
+    ConfigError::setting(
+        name,
+        "expected a duration like \"30s\", \"5m\", \"1h\" or \"500ms\"",
+    )
 }
 
 /// `unix:<path>` or a socket address.
@@ -323,30 +337,36 @@ fn resolve_password(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Secret, ConfigError> {
     if p.ssm.is_some() {
-        return Err(ConfigError::Parse(format!(
-            "{at}: `ssm` passwords are not supported yet (planned for a later milestone); use value, env or file"
-        )));
+        return Err(ConfigError::setting(
+            at,
+            "`ssm` passwords are not supported yet (planned for a later milestone); use value, env or file",
+        ));
     }
     match (p.value, p.env, p.file) {
         (Some(v), None, None) => Ok(Secret::new(v)),
-        (None, Some(name), None) => env(&name).map(Secret::new).ok_or_else(|| {
-            ConfigError::Password(format!("{at}: environment variable {name} is not set"))
-        }),
+        (None, Some(name), None) => {
+            env(&name)
+                .map(Secret::new)
+                .ok_or_else(|| ConfigError::Password {
+                    field: at.into(),
+                    problem: format!("environment variable {name} is not set"),
+                })
+        }
         (None, None, Some(path)) => {
-            let s = std::fs::read_to_string(&path).map_err(|e| {
-                ConfigError::Password(format!("{at}: cannot read {path}: {:?}", e.kind()))
-            })?;
+            let s = std::fs::read_to_string(&path)
+                .map_err(|e| ConfigError::unreadable(at, &path, &e))?;
+            let s = Zeroizing::new(s);
             Ok(Secret::new(s.trim_end_matches(['\n', '\r']).to_string()))
         }
-        _ => Err(ConfigError::Parse(format!(
-            "{at}: set exactly one of value, env or file"
-        ))),
+        _ => Err(ConfigError::setting(
+            at,
+            "set exactly one of value, env or file",
+        )),
     }
 }
 
 fn read_file(what: &str, path: &str) -> Result<Vec<u8>, ConfigError> {
-    std::fs::read(path)
-        .map_err(|e| ConfigError::Parse(format!("{what}: cannot read {path}: {:?}", e.kind())))
+    std::fs::read(path).map_err(|e| ConfigError::unreadable(what, path, &e))
 }
 
 /// `<integer><ms|s|m|h>`.
@@ -375,14 +395,17 @@ fn parse_size(s: &str) -> Option<usize> {
     }
 }
 
-/// Builds a message from the deserializer error. Safe by construction: the result holds only the line number,
+/// Builds an error from the deserializer's. Safe by construction: the result holds only the line number,
 /// fixed text, and serde's expectation text (which never comes from the file). Anything unrecognised becomes
 /// a generic message, because serde echoes input values (they may be passwords).
-fn describe(text: &str, e: &toml::de::Error) -> String {
+fn describe(text: &str, e: &toml::de::Error) -> ConfigError {
     let line = e
         .span()
         .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1);
-    describe_message(line, e.message())
+    ConfigError::Syntax {
+        line,
+        problem: describe_message(line, e.message()),
+    }
 }
 
 fn describe_message(line: Option<usize>, msg: &str) -> String {
@@ -483,7 +506,10 @@ pool_size = 20
         let t = SPEC.replace("{ value = \"s3cret\" }", "{ env = \"DB_PW\" }");
         let c = parse(&t, &|n| (n == "DB_PW").then(|| "from-env".to_string())).unwrap();
         assert_eq!(c.pools[0].password.expose(), "from-env");
-        assert!(matches!(parse(&t, &no_env), Err(ConfigError::Password(_))));
+        assert!(matches!(
+            parse(&t, &no_env),
+            Err(ConfigError::Password { .. })
+        ));
 
         let path = std::env::temp_dir().join(format!("arco-proxy-pw-{}", std::process::id()));
         std::fs::write(&path, "from-file\n").unwrap();
@@ -499,9 +525,7 @@ pool_size = 20
     #[test]
     fn ssm_is_a_parse_error_for_now() {
         let t = SPEC.replace("{ value = \"s3cret\" }", "{ ssm = \"/x\" }");
-        let Err(ConfigError::Parse(m)) = parse(&t, &no_env) else {
-            panic!()
-        };
+        let m = parse(&t, &no_env).unwrap_err().to_string();
         assert!(m.contains("not supported yet"), "{m}");
     }
 
@@ -561,14 +585,14 @@ pool_size = 20
             assert!(
                 matches!(
                     with_node(&format!("{key} = \"0\"")),
-                    Err(ConfigError::Parse(_))
+                    Err(ConfigError::Setting { .. })
                 ),
                 "{key}"
             );
         }
         assert!(matches!(
             with_node("client_idle_timeout = \"0d\""),
-            Err(ConfigError::Parse(_))
+            Err(ConfigError::Setting { .. })
         ));
     }
 
@@ -590,10 +614,9 @@ pool_size = 20
         ] {
             assert_eq!(parse_size(bad), None, "{bad}");
         }
-        let Err(ConfigError::Parse(m)) = with_node("memory_limit = \"hunter2\"") else {
-            panic!()
-        };
-        assert!(m.starts_with("node.memory_limit:"), "{m}");
+        let e = with_node("memory_limit = \"hunter2\"").unwrap_err();
+        assert_eq!(e.field(), Some("node.memory_limit"));
+        let m = e.to_string();
         assert!(!m.contains("hunter2"), "{m}");
     }
 
@@ -741,7 +764,7 @@ pool_size = 20
         ] {
             let toml_src = format!("[[pools]]\n{src}\n");
             let e = toml::from_str::<RawConfig>(&toml_src).err().unwrap();
-            let m = describe(&toml_src, &e);
+            let m = describe(&toml_src, &e).to_string();
             assert!(!m.contains("hunter2"), "{m}");
         }
     }

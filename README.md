@@ -5,9 +5,9 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
 
 ## Status
 
-**Pre-release.** Milestone 1 is done: the core proxy with configuration from a file. Not there yet: the admin
-console, metrics, configuration reload, AWS SSM Parameter Store as a configuration source, and Arco Cloud mode. Do
-not run it in production yet.
+**Pre-release.** Milestone 1 is done: the core proxy with configuration from a file. Milestone 2 is under way; reload
+and graceful shutdown are there. Not there yet: the admin console, metrics, AWS SSM Parameter Store as a configuration
+source, and Arco Cloud mode. Do not run it in production yet.
 
 ## What it is
 
@@ -169,7 +169,7 @@ the same password. The pool's password comes from `{ env = "NAME" }`, `{ file = 
 
 Optional settings: in `[node]`, `max_clients` (5000), `query_wait_timeout` ("30s"), `server_idle_timeout` ("60s"),
 `server_lifetime` ("1h"), `connect_timeout` ("120s"), `prepared_cache_size` (200 statements per server connection),
-`client_write_timeout` ("30s") and `[node.tls]` with `cert_file`, `key_file` and `required`; per upstream, `tls` and
+`client_write_timeout` ("30s"), `shutdown_grace` ("30s") and `[node.tls]` with `cert_file`, `key_file` and `required`; per upstream, `tls` and
 `ca_file`; per pool, `upstream_database` when the database has another name on the server. Durations are written like
 `"500ms"`, `"30s"`, `"5m"` or `"1h"`. A configuration with an error is refused as a whole, and error messages never
 show a password.
@@ -181,6 +181,38 @@ slowly than a few tens of kilobytes per second can be cut. Raise the setting if 
 `prepared_cache_size` is fixed for a server connection when it is opened: when the configuration changes at run time, the
 new value holds for connections opened from then on, and an open one keeps the old value until it closes
 (`server_lifetime` at the latest).
+
+## Changing the configuration while it runs
+
+On `SIGHUP` the proxy reads its configuration file again, with the password, certificate and CA files it names, and
+applies what changed. No transaction is cut, and pools that did not change are not touched.
+
+- A file that cannot be read or has any error in it changes nothing. The log says why (`config_rejected`), and the proxy
+  goes on with the configuration it has.
+- **Replace the file by rename** (write a new file beside it, then `mv` it over the old one). A file that is written in
+  place can be read half-written. Nearly always that is an error and changes nothing, and an empty file is refused too;
+  but a file cut exactly between two sections can be valid, and the pools missing from it would be removed.
+- A new pool can be logged in to at once. The clients of a removed one get `57P01` when they are outside a transaction.
+- A new password is required of clients at once; there is no period in which the old one still works. Clients that are
+  logged in stay so. Their next transactions run on server connections opened with the new password, so change it in
+  PostgreSQL first. The same way, transactions that begin after a change of server run on the new one, and those that are
+  open finish on the old one.
+- `node.listen`, `[node.tls]` (certificate and key), `admin.listen` and `http.listen` need a restart. A reload that
+  changes them applies the rest, keeps the running values of these, and names them in `restart_required`, each time until
+  the restart. Environment variables are those the process was started with.
+- Signals that arrive during a reload lead to one more after it, so the last content of the file wins.
+
+## Stopping
+
+On `SIGTERM` or `SIGINT` the proxy stops listening. Clients outside a transaction, also those waiting for a server
+connection, get `57P01` at once; the others when their transaction ends. A login in progress may finish, within
+`startup_timeout`, and its client is told then. The process exits with code 0 when no client is left, or when
+`shutdown_grace` ends: whoever is still in a transaction then is cut, and PostgreSQL rolls the transaction back (what was
+running at that moment, a `COMMIT` included, may still complete there). A second signal ends the wait at once. `SIGHUP`
+is ignored meanwhile.
+
+A client that was told to go and does not close its connection (a suspended Lambda) is waited for up to 1 second, so that
+it does not lose the end of its last reply.
 
 ## Logs
 
@@ -212,13 +244,13 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 
 | Event | Level | Fields |
 |---|---|---|
-| `config_loaded` | info | `pools`, `upstreams` |
-| `config_rejected` | error | `message` (names settings and pools, never a value) |
+| `config_loaded` | info | `generation` (1 at the start, one more for each reload), `pools`, `upstreams`; for a reload, the numbers of pools `added`, `removed` and `changed`, and if there are any, the names of the settings in `restart_required` (they keep their old value until a restart) and `new_connections` (only server connections opened from now on have them) |
+| `config_rejected` | error | `reason` (`unreadable`, `empty`, `syntax`, `invalid_setting`, `password`, `duplicate_pool`, `unknown_upstream`, `pool_larger_than_upstream`, `zero_limit`, `too_small`, `admin_not_local`, `http_needs_password`, `internal`); when there is one, `field` (the setting), `database` and `user` (the pool), `line`, `kind` and `errno`. Never a value |
 | `listening` | info | `listen` |
 | `startup_failed` | error | `reason` (`runtime`, `listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen` |
 | `accept_failed` | error | `kind`, `errno`, `count` |
 | `client_connected` | debug | `peer`, `database`, `user` |
-| `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`, `pool_removed`), `database` and `user` once logged in |
+| `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`, `pool_removed`, `shutdown`), `database` and `user` once logged in |
 | `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer` |
 | `client_timeout` | warn; debug for `idle_session` | `kind` (`write`, `idle_in_transaction`, `idle_session`, `startup`); `source`, `database` and `user`; for `startup`, `peer` and `count` instead. A client that stops reading while it holds no server connection counts as `idle_session` |
 | `login_failed` | warn | `database`, `user`, `source`, `reason` (`wrong_password`, `unknown_pool`), `count` |
@@ -233,7 +265,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `pool_paused` | info | `database`, `user` |
 | `pool_resumed` | info | `database`, `user` |
 | `shutdown_started` | info | `clients`, `unauthenticated` |
-| `shutdown_done` | info | `open` (client sockets still open when the grace time ran out) |
+| `shutdown` | info | `cut` (logged-in clients that were cut because the grace time ran out or a second signal came). The last line of the log |
 | `log_dropped` | warn | `count` |
 
 ## Running the tests

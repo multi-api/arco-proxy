@@ -13,7 +13,7 @@ use std::time::Duration;
 use super::limiter;
 use super::startup::{MAX_SHOWN_NAME, truncate};
 use super::{CLIENT_IDLE_TIMEOUT, CLIENT_WRITE_TIMEOUT, IDLE_IN_TRANSACTION_TIMEOUT, SessionError};
-use crate::config::PoolKey;
+use crate::config::{Config, ConfigDiff, ConfigError, PoolKey};
 use crate::log::{self, Level, Throttle, Value};
 use crate::server::ServerError;
 use crate::stats::{self, Refusal, TimeoutKind};
@@ -292,6 +292,57 @@ fn is_sqlstate(s: &str) -> bool {
     s.len() == 5 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// The configuration read at the start is in force.
+pub(super) fn config_loaded(config: &Config) {
+    let fields = [
+        ("generation", Value::U64(1)),
+        ("pools", Value::U64(config.pools.len() as u64)),
+        ("upstreams", Value::U64(config.upstreams.len() as u64)),
+    ];
+    log::event(Level::Info, "config_loaded", &fields);
+}
+
+/// Another one is, which differs by `diff`.
+pub(super) fn config_reloaded(generation: u64, config: &Config, diff: &ConfigDiff) {
+    let restart = diff.restart_required.join(",");
+    let new_connections = diff.node.new_connections.join(",");
+    let mut fields = vec![
+        ("generation", Value::U64(generation)),
+        ("pools", Value::U64(config.pools.len() as u64)),
+        ("upstreams", Value::U64(config.upstreams.len() as u64)),
+        ("added", Value::U64(diff.added.len() as u64)),
+        ("removed", Value::U64(diff.removed.len() as u64)),
+        ("changed", Value::U64(diff.changed.len() as u64)),
+    ];
+    for (name, settings) in [
+        ("restart_required", &restart),
+        ("new_connections", &new_connections),
+    ] {
+        if !settings.is_empty() {
+            fields.push((name, Value::Str(settings)));
+        }
+    }
+    log::event(Level::Info, "config_loaded", &fields);
+}
+
+/// Logs that a configuration was refused and why: words fixed in the code and names, never a value.
+pub fn config_rejected(e: &ConfigError) {
+    let mut fields = vec![("reason", Value::Str(e.reason()))];
+    fields.extend(e.field().map(|field| ("field", Value::Str(field))));
+    fields.extend(e.pool().map(pool_fields).into_iter().flatten());
+    let mut buf = String::new();
+    match e {
+        ConfigError::Unreadable { kind, errno, .. } => {
+            cause_fields((*kind, *errno), &mut buf, &mut fields);
+        }
+        ConfigError::Syntax { line: Some(n), .. } => {
+            fields.push(("line", Value::U64(*n as u64)));
+        }
+        _ => {}
+    }
+    log::event(Level::Error, "config_rejected", &fields);
+}
+
 impl Events {
     /// `pool`: the counters of the pool the login was for, `None` if there is no such pool.
     pub(super) fn login_failed(
@@ -431,6 +482,7 @@ impl Events {
             Err(SessionError::Refused(_)) => "refused",
             Err(SessionError::Server(_)) => "server",
             Err(SessionError::PoolRemoved) => "pool_removed",
+            Err(SessionError::ShuttingDown) => "shutdown",
         };
         let mut fields = vec![("peer", Value::Addr(peer)), ("reason", Value::Str(reason))];
         if let Some(pool) = pool {

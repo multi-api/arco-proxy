@@ -39,7 +39,7 @@ pub const EVENTS: &[&str] = &[
     "query_wait_timeout",
     "server_connect_failed",
     "server_lost",
-    "shutdown_done",
+    "shutdown",
     "shutdown_started",
     "startup_failed",
 ];

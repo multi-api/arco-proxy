@@ -105,6 +105,14 @@ pub struct WritePos {
     offset: usize,
 }
 
+impl WritePos {
+    /// Whether every byte of `out` is written.
+    fn is_at_end(&self, out: &Outgoing) -> bool {
+        let mut rest = out.parts().iter().skip(self.part);
+        rest.next().is_none_or(|p| self.offset == p.len()) && rest.all(Bytes::is_empty)
+    }
+}
+
 /// Amazon RDS / Aurora CA bundle. It and the optional extra CA are the only trusted roots; no public roots are
 /// loaded. See `NOTICE` for its source.
 static RDS_CA_BUNDLE: &[u8] = include_bytes!("../certs/rds-global-bundle.pem");
@@ -251,6 +259,8 @@ pub struct ServerConn {
     pub created_at: Instant,
     pub last_used: Instant,
     tx_status: u8,
+    /// A write was begun and not finished: what the server got may end in the middle of a message.
+    writing: bool,
     /// Prepared statements this connection has; they go away with it.
     statements: ServerStatements,
     /// Session parameters the proxy brought this connection to, and whether something unknown changed them.
@@ -338,6 +348,7 @@ impl ServerConn {
             created_at: now,
             last_used: now,
             tx_status: conn_info.tx_status,
+            writing: false,
             statements: ServerStatements::new(NodeConfig::default().prepared_cache_size),
             session: ServerSession::default(),
             cancel_target,
@@ -378,11 +389,14 @@ impl ServerConn {
 
     /// Writes `bytes` (already framed messages) to the server and flushes.
     pub async fn send(&mut self, bytes: &[u8]) -> Result<(), ServerError> {
+        self.writing = true;
         self.stream
             .write_all(bytes)
             .await
             .map_err(ServerError::Connect)?;
-        self.stream.flush().await.map_err(ServerError::Connect)
+        self.stream.flush().await.map_err(ServerError::Connect)?;
+        self.writing = false;
+        Ok(())
     }
 
     /// Reads the next message. Keeps `params` current on ParameterStatus and `tx_status` on ReadyForQuery; the message
@@ -414,12 +428,15 @@ impl ServerConn {
         out: &Outgoing,
         pos: &mut WritePos,
     ) -> Result<Option<Message>, ServerError> {
+        self.writing = true;
         loop {
             if let Some(msg) = self.take_message()? {
+                self.writing = !pos.is_at_end(out);
                 return Ok(Some(msg));
             }
             let want = self.read_size();
             if poll_fn(|cx| self.poll_write_or_read(cx, out.parts(), pos, want)).await? {
+                self.writing = false;
                 return Ok(None);
             }
         }
@@ -533,9 +550,12 @@ impl ServerConn {
     }
 
     /// Closes a healthy connection, telling the server so with `Terminate` if the socket takes it at once. Never
-    /// waits. A connection that is broken or in the middle of a message is dropped instead.
+    /// waits. One that was left in the middle of a write is dropped without a word: the server would take the bytes for
+    /// the rest of the message.
     pub fn close(mut self) {
-        self.stream.try_terminate();
+        if !self.writing {
+            self.stream.try_terminate();
+        }
     }
 
     /// The pool this connection was opened for.
@@ -1260,5 +1280,42 @@ mod tests {
         drop(server);
         assert!(becomes_unusable(&mut conn).await);
         conn.close();
+    }
+
+    /// After half a message, `Terminate` would be taken for its other half.
+    #[tokio::test]
+    async fn close_in_the_middle_of_a_write_says_nothing() {
+        let (mut conn, mut server) = connected().await;
+        // More than the socket takes.
+        let chunk = vec![0u8; 64 << 20];
+        let cut = tokio::time::timeout(Duration::from_millis(200), conn.send(&chunk)).await;
+        assert!(cut.is_err());
+        // Room for `Terminate`.
+        let mut got = vec![0u8; 1 << 20];
+        server.read_exact(&mut got).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn.close();
+        got.clear();
+        server.read_to_end(&mut got).await.unwrap();
+        assert!(got.iter().all(|b| *b == 0));
+    }
+
+    #[tokio::test]
+    async fn a_finished_batch_is_not_the_middle_of_a_write() {
+        let (mut conn, mut server) = connected().await;
+        let mut out = Outgoing::new();
+        out.message(b'S', &Bytes::new());
+        let out = out.finish();
+        let mut pos = WritePos::default();
+        // A message is there before anything is written.
+        conn.buf.extend_from_slice(&framed(b'Z', b"I"));
+        let first = conn.send_or_recv(&out, &mut pos).await.unwrap();
+        assert!(first.is_some() && conn.writing);
+        assert!(conn.send_or_recv(&out, &mut pos).await.unwrap().is_none());
+        assert!(!conn.writing);
+        conn.close();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, [b'S', 0, 0, 0, 4, b'X', 0, 0, 0, 4]);
     }
 }

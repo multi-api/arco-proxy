@@ -111,6 +111,8 @@ pub enum CheckoutError {
     Connect(ServerError),
     /// The pool was removed from the configuration.
     Removed,
+    /// The proxy is shutting down. The pool knows nothing of that: it is for a caller that stops waiting because of it.
+    ShuttingDown,
 }
 
 impl fmt::Display for CheckoutError {
@@ -119,6 +121,7 @@ impl fmt::Display for CheckoutError {
             Self::WaitTimeout => f.write_str("timed out waiting for a server connection"),
             Self::Connect(e) => write!(f, "{e}"),
             Self::Removed => f.write_str("the pool was removed"),
+            Self::ShuttingDown => f.write_str("the proxy is shutting down"),
         }
     }
 }
@@ -127,7 +130,7 @@ impl std::error::Error for CheckoutError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Connect(e) => Some(e),
-            Self::WaitTimeout | Self::Removed => None,
+            Self::WaitTimeout | Self::Removed | Self::ShuttingDown => None,
         }
     }
 }
@@ -573,6 +576,8 @@ impl<T> Unsettled<T> {
     }
 }
 
+pub(crate) const DERIVING_FAILED: &str = "deriving the SCRAM verifiers failed";
+
 type Verifiers = HashMap<PoolKey, Arc<ScramVerifier>>;
 
 /// Derives the SCRAM verifiers of the pools `wanted` picks (4096 PBKDF2 rounds each).
@@ -716,11 +721,19 @@ impl<C: Connector> Registry<C> {
                 derive_verifiers(&config, |key| asked.contains(key))
             })
             .await
-            .map_err(|_| ConfigError::Parse("deriving the SCRAM verifiers failed".into()))?;
+            .map_err(|_| ConfigError::Internal(DERIVING_FAILED))?;
         }
         // From here on nothing waits and nothing fails.
         self.put_in_force(config, diff, &changed, verifiers);
         Ok(())
+    }
+
+    /// Closes the idle connections of every pool. For the end of the process, when no client is left to return one.
+    pub fn close_idle(&self) {
+        for pool in self.pools() {
+            let idle = pool.with_books(|st, i, _| st.evict_all(i));
+            close_all::<C>(idle.into_iter().flatten());
+        }
     }
 
     fn put_in_force(
@@ -1705,6 +1718,14 @@ impl<C: Connector> Checkout<C> {
 
     /// Closes the connection and frees its slot and upstream budget.
     pub fn discard(self) {}
+
+    /// [`Self::discard`], but the server is told, as for a connection the pool closes.
+    pub(crate) fn close(mut self) {
+        if let Some(entry) = self.entry.take() {
+            C::close(entry.conn);
+            self.pool.free_slot(&self.seat);
+        }
+    }
 }
 
 impl<C: Connector> Drop for Checkout<C> {

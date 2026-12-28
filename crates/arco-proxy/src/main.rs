@@ -2,6 +2,8 @@
 //!
 //! Errors before the configuration is loaded are text on stderr. From then on stdout carries the log, one JSON object
 //! per line ([`arco_proxy_core::log`]), and nothing else is written. `ARCO_LOG` sets its level.
+//!
+//! SIGHUP reads the file again. SIGTERM or SIGINT drains and exits; a second one does not wait.
 #![forbid(unsafe_code)]
 
 mod config_file;
@@ -12,14 +14,17 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arco_proxy_core::config::{Config, ConfigError};
 use arco_proxy_core::connector::UpstreamConnector;
 use arco_proxy_core::log::{self, Level, Value};
-use arco_proxy_core::session::{Shared, serve_client};
+use arco_proxy_core::session::{Shared, log_config_rejected, serve_client};
 use tokio::net::TcpListener;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
-/// After SIGTERM/SIGINT, sessions get this long to finish their transaction before the process exits.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// Longest wait for the clients cut at the end of the grace time to be gone.
+const CUT_LIMIT: Duration = Duration::from_secs(1);
+/// Longest wait for the runtime's threads at exit.
+const RUNTIME_END: Duration = Duration::from_millis(200);
 /// Longest wait at exit for the log to be written out.
 const LOG_FLUSH: Duration = Duration::from_secs(1);
 
@@ -58,19 +63,19 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let config = match config_file::load(&path) {
-        Ok(c) => Arc::new(c),
+        Ok(c) => c,
         Err(e) => {
             eprintln!("arco-proxy: {e}");
             return ExitCode::FAILURE;
         }
     };
     log::init(level, Box::new(std::io::stdout()));
-    let code = start(config);
+    let code = start(config, path);
     log::flush(LOG_FLUSH);
     code
 }
 
-fn start(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
+fn start(config: Config, path: PathBuf) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -81,45 +86,66 @@ fn start(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run(config))
+    let ended = runtime.block_on(run(config, path));
+    // Not a plain drop, which would wait for a lookup or a file read that hangs.
+    runtime.shutdown_timeout(RUNTIME_END);
+    match ended {
+        Ok(cut) => {
+            // Nothing is left that could log after it.
+            let fields = [("cut", Value::U64(cut as u64))];
+            log::event(Level::Info, "shutdown", &fields);
+            ExitCode::SUCCESS
+        }
+        Err(Failed) => ExitCode::FAILURE,
+    }
 }
 
-async fn run(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
-    let shared = match Shared::new(config.clone(), UpstreamConnector).await {
+/// The process could not start; the log says why.
+struct Failed;
+
+struct Signals {
+    hangup: Signal,
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            hangup: signal(SignalKind::hangup())?,
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+}
+
+/// Serves until SIGTERM or SIGINT, then drains. Returns how many clients were cut at the end of the grace time.
+async fn run(config: Config, path: PathBuf) -> Result<usize, Failed> {
+    // First of all: until then a SIGHUP ends the process. One that arrives before the proxy listens reloads after that.
+    let Signals {
+        hangup,
+        mut terminate,
+        mut interrupt,
+    } = Signals::new().map_err(|e| {
+        startup_failed("signal", None, &e);
+        Failed
+    })?;
+    let listen = config.node.listen;
+    // From here on what is in force is `shared.config()`: nothing else may keep it, or replaced passwords would stay in
+    // memory.
+    let shared = match Shared::new(Arc::new(config), UpstreamConnector).await {
         Ok(shared) => Arc::new(shared),
         Err(e) => {
-            // The loader's and the validator's messages name settings and pools, never a value.
-            let message = e.to_string();
-            let fields = [("message", Value::Str(&message))];
-            log::event(Level::Error, "config_rejected", &fields);
-            return ExitCode::FAILURE;
+            log_config_rejected(&e);
+            return Err(Failed);
         }
     };
-    let loaded = [
-        ("pools", Value::U64(config.pools.len() as u64)),
-        ("upstreams", Value::U64(config.upstreams.len() as u64)),
-    ];
-    log::event(Level::Info, "config_loaded", &loaded);
-    let listen = config.node.listen;
-    // From here on what is in force is `shared.config()`: this one would keep replaced passwords in memory.
-    drop(config);
-    let listener = match TcpListener::bind(listen).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            startup_failed("listen", Some(listen), &e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let signals = signal(SignalKind::terminate())
-        .and_then(|term| Ok((term, signal(SignalKind::interrupt())?)));
-    let (mut sigterm, mut sigint) = match signals {
-        Ok(signals) => signals,
-        Err(e) => {
-            startup_failed("signal", None, &e);
-            return ExitCode::FAILURE;
-        }
-    };
+    let listener = TcpListener::bind(listen).await.map_err(|e| {
+        startup_failed("listen", Some(listen), &e);
+        Failed
+    })?;
     log::event(Level::Info, "listening", &[("listen", Value::Addr(listen))]);
+    let reloads = tokio::spawn(reload_on(hangup, path, shared.clone()));
     // For the counts that rate limits hold back.
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -141,13 +167,15 @@ async fn run(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
                 }
             },
             _ = tick.tick() => shared.report_held_events(false),
-            _ = sigterm.recv() => break,
-            _ = sigint.recv() => break,
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
         }
     }
 
+    // SIGHUP stays caught, and does nothing from now on. A reload at work changes nothing if it has not yet done so.
+    reloads.abort();
     drop(listener);
-    shared.begin_shutdown();
+    let grace = shared.config().node.shutdown_grace;
     let counts = [
         ("clients", Value::U64(shared.clients() as u64)),
         (
@@ -156,16 +184,41 @@ async fn run(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
         ),
     ];
     log::event(Level::Info, "shutdown_started", &counts);
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    shared.begin_shutdown();
+    tokio::select! {
+        _ = tokio::time::timeout(grace, all_gone(&shared)) => {}
+        // The operator does not want to wait.
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+    // Whoever is left is cut, which waits for nobody.
+    shared.end_shutdown();
+    let _ = tokio::time::timeout(CUT_LIMIT, all_gone(&shared)).await;
+    shared.registry.close_idle();
+    shared.report_held_events(true);
+    Ok(shared.clients_cut())
+}
+
+/// Reads the configuration file again at each SIGHUP and puts it in force. One at a time: a signal that arrives
+/// meanwhile, or several, lead to one more reload after it, so the last content of the file wins.
+async fn reload_on(mut hangup: Signal, path: PathBuf, shared: Arc<Shared<UpstreamConnector>>) {
+    while hangup.recv().await.is_some() {
+        let path = path.clone();
+        // Reading can wait for a disk or a network.
+        let read = tokio::task::spawn_blocking(move || config_file::load(&path)).await;
+        match read.unwrap_or(Err(ConfigError::Internal("reading the file failed"))) {
+            // It logs and records the outcome itself.
+            Ok(config) => drop(shared.reload(config).await),
+            Err(e) => shared.reject_config(&e),
+        }
+    }
+}
+
+/// Waits until no client is connected and the last line of each is in the log.
+async fn all_gone(shared: &Shared<UpstreamConnector>) {
     // A socket is counted as open until its session serves it, and as served until its last line is logged.
-    while (shared.open_sockets() > 0 || shared.serving() > 0)
-        && tokio::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    while shared.open_sockets() > 0 || shared.serving() > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
         shared.report_held_events(false);
     }
-    shared.report_held_events(true);
-    let left = [("open", Value::U64(shared.open_sockets() as u64))];
-    log::event(Level::Info, "shutdown_done", &left);
-    ExitCode::SUCCESS
 }

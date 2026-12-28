@@ -37,8 +37,9 @@
 //! relays in the direction the protocol dictates, one side at a time: after a `Query` it reads the server until
 //! ReadyForQuery, except during COPY FROM STDIN (after CopyInResponse), when it reads the client until CopyDone or
 //! CopyFail. During copy-out the client has nothing to send. The client side is read with [`FrontendReader`], whose
-//! buffer survives a cancelled read, so the only race (an idle client's next message against the shutdown signal)
-//! is cancel-safe by construction. A batch is written with `ServerConn::send_or_recv`, which reads the server's
+//! buffer survives a cancelled read, so the race of an idle client's next message against the shutdown signal is
+//! cancel-safe by construction; so is that of a wait for a connection. The end of a shutdown stops a session anywhere, and
+//! then its server connection is closed. A batch is written with `ServerConn::send_or_recv`, which reads the server's
 //! replies while the write is blocked, so a long pipeline cannot deadlock against the server.
 
 mod events;
@@ -49,18 +50,19 @@ mod startup;
 pub mod statements;
 mod stream;
 
+pub use events::config_rejected as log_config_rejected;
 pub use limiter::{AuthLimiter, LoginAttempt, Verdict};
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::BytesMut;
 use rand::TryRngCore;
 use rand::rngs::OsRng;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
@@ -71,9 +73,9 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use zeroize::Zeroizing;
 
 use crate::cancel::{CancelKey, CancelRegistry};
-use crate::config::{ClientTls, Config, ConfigError};
+use crate::config::{ClientTls, Config, ConfigDiff, ConfigError};
 use crate::memory::{Budget, OUT_OF_MEMORY, Reservation};
-use crate::pool::{Checkout, CheckoutError, Connector, Pool, Registry};
+use crate::pool::{Checkout, CheckoutError, Connector, DERIVING_FAILED, Pool, Registry};
 use crate::protocol::{
     CodecError, MAX_MESSAGE_LEN, Message, backend_key_data, command_complete, error_response,
     parameter_status, ready_for_query, write_message,
@@ -96,6 +98,10 @@ const FAREWELL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on flushing a reply to the client before its dirty connection is reset, unless `client_write_timeout` is
 /// shorter; past it the client is closed.
 const RESET_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest time a socket is read, and what comes thrown away, after a client was sent away in good order.
+const LINGER: Duration = Duration::from_secs(1);
+/// Bound on telling a client that is cut at the end of the shutdown.
+const CUT_TIMEOUT: Duration = Duration::from_millis(100);
 /// Relay output is flushed to the client at this size (and at ReadyForQuery, COPY starts, notices).
 const FLUSH_AT: usize = 64 * 1024;
 /// Bound on the extended-protocol messages buffered until `Sync` or `Flush`: one message of the largest size the
@@ -119,6 +125,7 @@ const IDLE_IN_TRANSACTION_TIMEOUT: &str = "idle_in_transaction_timeout";
 const CLIENT_IDLE_TIMEOUT: &str = "client_idle_timeout";
 const BATCH_TOO_LARGE: &str = "extended query batch exceeds 64 MiB before Sync or Flush";
 const COPY_BOTH_UNSUPPORTED: &str = "COPY BOTH mode (replication) is not supported";
+const NO_RANDOMNESS: &str = "the operating system's random number generator failed";
 const FUNCTION_CALL_UNSUPPORTED: &str = "function call protocol is not supported";
 const FUNCTION_CALL_IN_BATCH: &str =
     "function call protocol is not supported inside an extended query batch";
@@ -145,6 +152,8 @@ pub enum SessionError {
     Server(&'static str),
     /// The client's pool was removed from the configuration.
     PoolRemoved,
+    /// The proxy is shutting down.
+    ShuttingDown,
 }
 
 impl fmt::Display for SessionError {
@@ -161,6 +170,7 @@ impl fmt::Display for SessionError {
             Self::Refused(m) => write!(f, "client refused: {m}"),
             Self::Server(m) => write!(f, "server connection: {m}"),
             Self::PoolRemoved => f.write_str("the pool of the client was removed"),
+            Self::ShuttingDown => f.write_str("the proxy is shutting down"),
         }
     }
 }
@@ -181,6 +191,31 @@ impl From<CodecError> for SessionError {
             CodecError::Malformed(m) => Self::Protocol(m),
         }
     }
+}
+
+/// How far the shutdown is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Serving,
+    /// Clients are told to go once they are outside a transaction.
+    Draining,
+    /// Whoever is left is cut.
+    Ending,
+}
+
+/// Waits until the shutdown is in `phase` or past it. Safe to drop at any time.
+async fn reached(shutdown: &mut watch::Receiver<Phase>, phase: Phase) {
+    // An error means that `Shared` is gone, which sessions hold.
+    let _ = shutdown.wait_for(|now| *now >= phase).await;
+}
+
+/// What came of the configurations read so far.
+#[derive(Debug, Clone)]
+pub(crate) struct ConfigState {
+    /// 1 for the one read at the start, one more for each reload.
+    pub generation: u64,
+    /// Why the last one was rejected, if it was.
+    pub error: Option<String>,
 }
 
 /// State shared by every session of the node.
@@ -204,7 +239,12 @@ pub struct Shared<C: Connector> {
     events: Events,
     /// Connections being served, from their first step until their last line is in the log.
     serving: Arc<AtomicUsize>,
-    shutdown: watch::Sender<bool>,
+    shutdown: watch::Sender<Phase>,
+    /// Clients cut because the shutdown did not wait for them any longer.
+    cut: AtomicUsize,
+    /// Held by the one [`Self::reload`] at work.
+    reloading: tokio::sync::Mutex<()>,
+    config_state: Mutex<ConfigState>,
 }
 
 impl<C: Connector> Shared<C> {
@@ -219,17 +259,16 @@ impl<C: Connector> Shared<C> {
             .map(tls_acceptor)
             .transpose()?;
         let mut unknown_secret = Zeroizing::new([0u8; 32]);
-        OsRng.try_fill_bytes(&mut unknown_secret[..]).map_err(|_| {
-            ConfigError::Parse("the operating system's random number generator failed".into())
-        })?;
-        let statement_key = StatementKey::random().ok_or_else(|| {
-            ConfigError::Parse("the operating system's random number generator failed".into())
-        })?;
+        OsRng
+            .try_fill_bytes(&mut unknown_secret[..])
+            .map_err(|_| ConfigError::Internal(NO_RANDOMNESS))?;
+        let statement_key = StatementKey::random().ok_or(ConfigError::Internal(NO_RANDOMNESS))?;
         let stats = Arc::new(stats::Node::new());
         // Each verifier is derived once, so a pool's salt is stable for as long as its password is.
         let registry = tokio::task::spawn_blocking(move || Registry::new(&config, connector))
             .await
-            .map_err(|_| ConfigError::Parse("deriving the SCRAM verifiers failed".into()))??;
+            .map_err(|_| ConfigError::Internal(DERIVING_FAILED))??;
+        events::config_loaded(&registry.config());
         Ok(Self {
             registry,
             cancels: CancelRegistry::new(),
@@ -243,7 +282,13 @@ impl<C: Connector> Shared<C> {
             events: Events::new(stats.clone()),
             stats,
             serving: Arc::default(),
-            shutdown: watch::channel(false).0,
+            shutdown: watch::Sender::new(Phase::Serving),
+            cut: AtomicUsize::new(0),
+            reloading: tokio::sync::Mutex::default(),
+            config_state: Mutex::new(ConfigState {
+                generation: 1,
+                error: None,
+            }),
         })
     }
 
@@ -254,10 +299,70 @@ impl<C: Connector> Shared<C> {
         self.registry.config()
     }
 
-    /// Starts a graceful shutdown: sessions outside a transaction close with `FATAL 57P01`, the others when their
-    /// transaction ends.
+    /// Puts `new` in force (see [`Registry::apply`]) and returns what changed. If it is not valid, nothing changes and
+    /// the reason is kept for [`Self::snapshot`]. Either way the log says so. Reloads run one after the other, in the
+    /// order of the calls: the last one wins. Dropping the future before it is done changes nothing.
+    ///
+    /// Whoever reads configurations from a file has to do so in turns as well, or an older content may come last.
+    pub async fn reload(&self, new: Config) -> Result<ConfigDiff, ConfigError> {
+        let _one = self.reloading.lock().await;
+        let applied = self.apply(Arc::new(new)).await;
+        match &applied {
+            Ok(diff) => {
+                let generation = {
+                    let mut state = self.lock_config_state();
+                    state.generation += 1;
+                    state.error = None;
+                    state.generation
+                };
+                events::config_reloaded(generation, &self.config(), diff);
+            }
+            Err(e) => self.reject_config(e),
+        }
+        applied
+    }
+
+    async fn apply(&self, new: Arc<Config>) -> Result<ConfigDiff, ConfigError> {
+        new.validate()?;
+        let diff = self.config().diff(&new);
+        // The running certificate stays, but the file must be one the proxy can be restarted with.
+        if let Some(tls) = &new.node.client_tls {
+            tls_acceptor(tls)?;
+        }
+        self.registry.apply(new, &diff).await?;
+        Ok(diff)
+    }
+
+    /// Records and logs that a configuration was not even fit to be given to [`Self::reload`].
+    pub fn reject_config(&self, e: &ConfigError) {
+        self.lock_config_state().error = Some(e.to_string());
+        events::config_rejected(e);
+    }
+
+    fn lock_config_state(&self) -> std::sync::MutexGuard<'_, ConfigState> {
+        let state = self.config_state.lock();
+        state.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn config_state(&self) -> ConfigState {
+        self.lock_config_state().clone()
+    }
+
+    /// Starts a graceful shutdown. Clients outside a transaction, those waiting for a server connection included, get
+    /// `FATAL 57P01` now and the others when their transaction ends. A login in progress is let finish, within its
+    /// `startup_timeout`, and its client told then.
     pub fn begin_shutdown(&self) {
-        self.shutdown.send_replace(true);
+        self.shutdown.send_replace(Phase::Draining);
+    }
+
+    /// Ends it: the clients that are left are cut, and their server connections closed with `Terminate`.
+    pub fn end_shutdown(&self) {
+        self.shutdown.send_replace(Phase::Ending);
+    }
+
+    /// Clients cut by [`Self::end_shutdown`].
+    pub fn clients_cut(&self) -> usize {
+        self.cut.load(Ordering::SeqCst)
     }
 
     /// Counts the socket just accepted from `peer` against `max_unauthenticated` and starts its `startup_timeout`.
@@ -314,25 +419,26 @@ impl<C: Connector> Shared<C> {
     }
 }
 
+const CERT_FILE: &str = "node.tls.cert_file";
+
 fn tls_acceptor(t: &ClientTls) -> Result<TlsAcceptor, ConfigError> {
     let certs = CertificateDer::pem_slice_iter(&t.cert_pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ConfigError::Parse("node.tls.cert_file: not valid PEM".into()))?;
+        .map_err(|_| ConfigError::setting(CERT_FILE, "not valid PEM"))?;
     if certs.is_empty() {
-        return Err(ConfigError::Parse(
-            "node.tls.cert_file: contains no certificate".into(),
-        ));
+        return Err(ConfigError::setting(CERT_FILE, "contains no certificate"));
     }
     let key = PrivateKeyDer::from_pem_slice(t.key_pem.expose().as_bytes())
-        .map_err(|_| ConfigError::Parse("node.tls.key_file: no valid PEM private key".into()))?;
+        .map_err(|_| ConfigError::setting("node.tls.key_file", "no valid PEM private key"))?;
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
-        .map_err(|_| ConfigError::Parse("node.tls: TLS setup failed".into()))?
+        .map_err(|_| ConfigError::setting("node.tls", "TLS setup failed"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|_| {
-            ConfigError::Parse(
-                "node.tls: the certificate and key do not match or are unsupported".into(),
+            ConfigError::setting(
+                "node.tls",
+                "the certificate and key do not match or are unsupported",
             )
         })?;
     Ok(TlsAcceptor::from(Arc::new(config)))
@@ -393,9 +499,16 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
 ) -> Result<(), SessionError> {
     let accepted = admitted.since;
     let deadline = accepted + shared.config().node.startup_timeout;
-    let login = tokio::time::timeout_at(deadline, startup::login(stream, peer, shared, admitted))
-        .await
-        .map_err(|_| SessionError::StartupTimeout)??;
+    let mut shutdown = shared.shutdown.subscribe();
+    let login = startup::login(stream, peer, shared, admitted);
+    let login = tokio::select! {
+        biased;
+        login = tokio::time::timeout_at(deadline, login) => {
+            login.map_err(|_| SessionError::StartupTimeout)??
+        }
+        // Until then a login goes on, and once it is done the client is told.
+        () = reached(&mut shutdown, Phase::Ending) => return Err(SessionError::ShuttingDown),
+    };
     let Some(login) = login else {
         return Ok(());
     };
@@ -427,35 +540,37 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         cancel_pid: cancel.pid(),
         client,
         peer,
+        shutdown: shared.shutdown.subscribe(),
     };
-    if let Err(message) = startup_params {
-        shared.events.refused(Refusal::Protocol, peer);
-        session.farewell("0A000", message).await;
-        return Err(SessionError::Refused(message));
-    }
-    let params = if session.params.has_startup() {
-        session.login_params().await?
-    } else {
-        match session.pool_params().await {
-            Ok(p) => p,
-            Err(e) => return Err(session.login_checkout_failed(e).await),
+    let result = tokio::select! {
+        biased;
+        result = session.greet_and_run(startup_params.err(), &cancel) => result,
+        () = reached(&mut shutdown, Phase::Ending) => {
+            shared.cut.fetch_add(1, Ordering::SeqCst);
+            session.cut().await;
+            return Err(SessionError::ShuttingDown);
         }
     };
-    session.params.told_at_login(&params);
-    for (name, value) in &params {
-        session
-            .out
-            .extend_from_slice(&parameter_status(name, value));
-    }
-    session
-        .out
-        .extend_from_slice(&backend_key_data(cancel.pid(), cancel.key()));
-    session.out.extend_from_slice(&ready_for_query(b'I'));
-    session.flush().await?;
-    let result = session.run().await;
     drop(cancel);
-    drop(place);
+    if let Err(SessionError::PoolRemoved | SessionError::ShuttingDown) = result {
+        let stream = session.into_stream();
+        // Neither a client in the counts nor one to wait for.
+        drop(place);
+        tokio::select! {
+            () = linger(stream) => {}
+            () = reached(&mut shutdown, Phase::Ending) => {}
+        }
+    }
     result
+}
+
+/// Reads and drops what a client that was sent away still sends, until it closes the connection or for [`LINGER`]. A
+/// socket closed with unread bytes is reset, and then the client may never get the end of what it was sent: the reply to
+/// its last transaction.
+async fn linger<S: AsyncRead + AsyncWrite + Unpin>(mut stream: Counted<S>) {
+    let mut sink = [0; 4096];
+    let gone = async { while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {} };
+    let _ = tokio::time::timeout(LINGER, gone).await;
 }
 
 struct Session<S, C: Connector> {
@@ -490,6 +605,7 @@ struct Session<S, C: Connector> {
     /// What snapshots show of the client.
     client: Arc<stats::Client>,
     peer: SocketAddr,
+    shutdown: watch::Receiver<Phase>,
 }
 
 /// A batch that was sent and may be sent once more: nothing of it has run yet as far as the replies tell, and none of
@@ -533,6 +649,54 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     C: Connector<Conn = ServerConn>,
 {
+    /// Everything after authentication. `refused`: what is wrong with the startup parameters.
+    async fn greet_and_run(
+        &mut self,
+        refused: Option<&'static str>,
+        cancel: &CancelKey,
+    ) -> Result<(), SessionError> {
+        if let Some(message) = refused {
+            self.shared.events.refused(Refusal::Protocol, self.peer);
+            self.farewell("0A000", message).await;
+            return Err(SessionError::Refused(message));
+        }
+        let params = if self.params.has_startup() {
+            self.login_params().await?
+        } else {
+            match self.pool_params().await {
+                Ok(p) => p,
+                Err(e) => return Err(self.login_checkout_failed(e).await),
+            }
+        };
+        self.params.told_at_login(&params);
+        for (name, value) in &params {
+            self.out.extend_from_slice(&parameter_status(name, value));
+        }
+        self.out
+            .extend_from_slice(&backend_key_data(cancel.pid(), cancel.key()));
+        self.out.extend_from_slice(&ready_for_query(b'I'));
+        self.flush().await?;
+        self.run().await
+    }
+
+    /// The end of the shutdown came first: whatever the session was doing was dropped, and may have been anything. The
+    /// server connection is closed. The client is told if nothing was being written to it.
+    async fn cut(&mut self) {
+        if let Some(conn) = self.end_transaction() {
+            drop(self.shared.cancels.unlink(self.cancel_pid));
+            conn.close();
+        }
+        if self.out.is_empty() {
+            let told = self.farewell("57P01", SHUTTING_DOWN);
+            let _ = tokio::time::timeout(CUT_TIMEOUT, told).await;
+        }
+    }
+
+    /// Drops everything but the client's stream.
+    fn into_stream(self) -> Counted<S> {
+        self.stream
+    }
+
     async fn run(&mut self) -> Result<(), SessionError> {
         let result = self.serve().await;
         self.end().await;
@@ -540,7 +704,6 @@ where
     }
 
     async fn serve(&mut self) -> Result<(), SessionError> {
-        let mut shutdown = self.shared.shutdown.subscribe();
         let shared = self.shared.clone();
         loop {
             if self.checkout.is_none() && self.pool.is_retired() {
@@ -551,7 +714,7 @@ where
                 let limit = shared.config().node.client_idle_timeout;
                 tokio::select! {
                     biased;
-                    _ = shutdown.wait_for(|stop| *stop) => Ok(Next::Shutdown),
+                    () = reached(&mut self.shutdown, Phase::Draining) => Ok(Next::Shutdown),
                     m = self.reader.read_within(&mut self.stream, MAX_MESSAGE_LEN, limit) => m.map(Next::Message),
                 }
             } else {
@@ -566,10 +729,7 @@ where
                 return self.client_silent().await;
             };
             let msg = match next {
-                Next::Shutdown => {
-                    self.farewell("57P01", SHUTTING_DOWN).await;
-                    return Ok(());
-                }
+                Next::Shutdown => return self.shutting_down().await,
                 Next::Message(Ok(Some(m))) => m,
                 Next::Message(Ok(None)) => return Ok(()),
                 Next::Message(Err(e)) => {
@@ -626,6 +786,12 @@ where
     async fn pool_removed(&mut self) -> Result<(), SessionError> {
         self.farewell("57P01", POOL_REMOVED).await;
         Err(SessionError::PoolRemoved)
+    }
+
+    /// The proxy is shutting down, and the client is outside a transaction: FATAL, then the session ends.
+    async fn shutting_down(&mut self) -> Result<(), SessionError> {
+        self.farewell("57P01", SHUTTING_DOWN).await;
+        Err(SessionError::ShuttingDown)
     }
 
     fn tx_status(&self) -> u8 {
@@ -707,12 +873,16 @@ where
     }
 
     /// Takes a connection from the pool. The client is shown as waiting meanwhile, and then as holding it: whoever
-    /// gives it back says when the client is idle again.
+    /// gives it back says when the client is idle again. A shutdown ends the wait.
     async fn take_connection(&mut self) -> Result<Checkout<C>, CheckoutError> {
         let limit = self.shared.config().node.query_wait_timeout;
         let start = Instant::now();
         self.client.waiting(start);
-        let taken = self.pool.checkout_from(start, limit).await;
+        let taken = tokio::select! {
+            biased;
+            taken = self.pool.checkout_from(start, limit) => taken,
+            () = reached(&mut self.shutdown, Phase::Draining) => Err(CheckoutError::ShuttingDown),
+        };
         match &taken {
             Ok(conn) => self.client.active(conn.since()),
             Err(_) => self.client.idle(Instant::now()),
@@ -765,6 +935,7 @@ where
                 Err(SessionError::Server("could not open a server connection"))
             }
             Err(CheckoutError::Removed) => self.pool_removed().await.map(|()| false),
+            Err(CheckoutError::ShuttingDown) => self.shutting_down().await.map(|()| false),
         }
     }
 
@@ -822,6 +993,10 @@ where
             CheckoutError::Removed => {
                 self.farewell("57P01", POOL_REMOVED).await;
                 SessionError::PoolRemoved
+            }
+            CheckoutError::ShuttingDown => {
+                self.farewell("57P01", SHUTTING_DOWN).await;
+                SessionError::ShuttingDown
             }
         }
     }
@@ -3715,5 +3890,179 @@ mod tests {
         assert_eq!(pool.config().password.expose(), "");
         assert_eq!(answer(&mut busy, b"COMMIT\0").await.1, b'I');
         expect_removed(&mut busy).await;
+    }
+    #[tokio::test]
+    async fn a_reload_counts_and_an_invalid_one_only_says_why() {
+        let (shared, _) = named_setup("one").await;
+        let state = || {
+            let node = shared.snapshot().node;
+            (node.config_generation, node.config_error)
+        };
+        let old = shared.config();
+        let mut new = Config::clone(&old);
+        new.pools.push(new.pools[0].clone());
+        new.node.max_clients = 7;
+        assert!(matches!(
+            shared.reload(new.clone()).await,
+            Err(ConfigError::DuplicatePool(_))
+        ));
+        assert_eq!(state(), (1, Some("duplicate pool d/u".into())));
+        assert!(Arc::ptr_eq(&old, &shared.config()), "nothing changed");
+
+        // The proxy could not be started with it.
+        new.pools.pop();
+        new.node.client_tls = Some(ClientTls {
+            cert_pem: b"marker".to_vec(),
+            key_pem: Secret::new("marker".into()),
+            required: false,
+        });
+        let refused = shared.reload(new.clone()).await.unwrap_err();
+        assert_eq!(refused.field(), Some("node.tls.cert_file"));
+        assert!(!state().1.unwrap().contains("marker"));
+        assert_eq!(shared.config().node.max_clients, 5000);
+
+        new.node.client_tls = None;
+        new.node.listen.set_port(1);
+        let diff = shared.reload(new.clone()).await.unwrap();
+        assert_eq!(diff.node.settings, ["max_clients"]);
+        assert_eq!(diff.restart_required, ["node.listen"]);
+        assert_eq!(state(), (2, None));
+        assert_eq!(shared.config().node.max_clients, 7);
+        // What needs a restart is reported as long as it differs.
+        let diff = shared.reload(new).await.unwrap();
+        assert_eq!(diff.restart_required, ["node.listen"]);
+        assert!(diff.node.settings.is_empty());
+        assert_eq!(state().0, 3);
+    }
+
+    /// Neither the replaced configuration nor one that was refused stays in memory with its passwords.
+    #[tokio::test]
+    async fn a_reload_leaves_no_old_configuration() {
+        let (shared, _) = named_setup("one").await;
+        let (mut idle, _) = login_with(&shared, "pw").await.unwrap();
+        let old = Arc::downgrade(&shared.config());
+        let mut new = Config::clone(&shared.config());
+        new.pools[0].password = Secret::new("new".into());
+        new.node.listen.set_port(1);
+        shared.reload(new).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while old.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the old configuration is dropped");
+        assert_eq!(Arc::strong_count(&shared.config()), 2, "in force, and here");
+        assert_eq!(answer(&mut idle, b"SELECT\0").await.1, b'I');
+    }
+
+    /// The first is still deriving verifiers when the second is asked for.
+    #[tokio::test]
+    async fn the_last_of_concurrent_reloads_wins() {
+        let (shared, _) = named_setup("one").await;
+        let mut first = Config::clone(&shared.config());
+        for i in 0..20 {
+            let mut pool = first.pools[0].clone();
+            pool.key.user = format!("u{i}");
+            first.pools.push(pool);
+        }
+        let mut last = Config::clone(&shared.config());
+        last.node.max_clients = 7;
+        let (a, b) = tokio::join!(shared.reload(first), shared.reload(last));
+        assert_eq!(a.unwrap().added.len(), 20);
+        assert_eq!(b.unwrap().removed.len(), 20);
+        let config = shared.config();
+        assert_eq!((config.pools.len(), config.node.max_clients), (1, 7));
+        assert_eq!(shared.snapshot().node.config_generation, 3);
+    }
+
+    async fn expect_shutdown(c: &mut DuplexStream) {
+        let m = recv(c).await;
+        assert_eq!(error_of(&m), ("FATAL".into(), "57P01".into()));
+        let text = String::from_utf8_lossy(&m.payload).into_owned();
+        assert!(text.contains(SHUTTING_DOWN), "{text}");
+        assert!(read_message(c, &mut BytesMut::new()).await.is_err());
+    }
+
+    /// One client in a transaction, one idle, one waiting for the only connection, and one that is logging in.
+    #[tokio::test]
+    async fn a_shutdown_waits_only_for_transactions() {
+        let (shared, _) = named_setup("one").await;
+        let (mut busy, busy_session) = logged_in(&shared).await;
+        let (mut idle, idle_session) = logged_in(&shared).await;
+        let (mut waiting, waiting_session) = logged_in(&shared).await;
+        let (mut halfway, halfway_session) = connect(&shared);
+        let proof = login_until_proof(&mut halfway).await;
+        assert_eq!(answer(&mut busy, b"BEGIN\0").await.1, b'T');
+        send(&mut waiting, b'Q', b"SELECT\0").await;
+        becomes(&shared, "waiting", |s| s.pools[0].clients_waiting == 1).await;
+
+        shared.begin_shutdown();
+        expect_shutdown(&mut idle).await;
+        expect_shutdown(&mut waiting).await;
+        finish_login(&mut halfway, &proof).await.unwrap();
+        expect_shutdown(&mut halfway).await;
+        drop((idle, waiting, halfway));
+        for session in [idle_session, waiting_session, halfway_session] {
+            let ended = session.await.unwrap();
+            assert!(matches!(ended, Err(SessionError::ShuttingDown)));
+        }
+        assert_eq!(shared.open_sockets(), 1);
+        assert_eq!(answer(&mut busy, b"BEGIN again\0").await.1, b'T');
+        assert_eq!(answer(&mut busy, b"COMMIT\0").await.1, b'I');
+        expect_shutdown(&mut busy).await;
+        drop(busy);
+        assert!(busy_session.await.unwrap().is_err());
+        assert_eq!((shared.open_sockets(), shared.clients_cut()), (0, 0));
+        assert_eq!(pool_now(&shared).servers_idle, 1);
+        shared.registry.close_idle();
+        assert_eq!(pool_now(&shared).servers_idle, 0);
+    }
+
+    /// The server is told, and the client too unless it was in the middle of a message.
+    #[tokio::test]
+    async fn the_end_of_the_shutdown_cuts_who_is_left() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            read_startup(&mut s).await.unwrap();
+            let mut out = BytesMut::new();
+            write_message(&mut out, b'R', &0i32.to_be_bytes());
+            out.extend_from_slice(&backend_key_data(1, &[0; 4]));
+            out.extend_from_slice(&ready_for_query(b'I'));
+            s.write_all(&out).await.unwrap();
+            let (mut buf, mut tags) = (BytesMut::new(), String::new());
+            while let Ok(m) = read_message(&mut s, &mut buf).await {
+                tags.push(m.tag as char);
+                // Never answered to the end.
+                if m.payload.starts_with(b"SLOW") {
+                    continue;
+                }
+                if m.tag == b'Q' {
+                    let mut r = command_complete("BEGIN").to_vec();
+                    r.extend_from_slice(&ready_for_query(b'T'));
+                    s.write_all(&r).await.unwrap();
+                }
+            }
+            tags
+        });
+        let shared = Shared::new(Arc::new(config(port)), UpstreamConnector);
+        let shared = Arc::new(shared.await.unwrap());
+        let (mut busy, session) = logged_in(&shared).await;
+        send(&mut busy, b'Q', b"BEGIN\0").await;
+        assert_eq!(until_ready(&mut busy).await, "CZT");
+        send(&mut busy, b'Q', b"SLOW\0").await;
+        becomes(&shared, "sent", |s| s.pools[0].queries_total == 2).await;
+        shared.begin_shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(shared.clients(), 1);
+        shared.end_shutdown();
+        expect_shutdown(&mut busy).await;
+        assert!(session.await.unwrap().is_err());
+        assert_eq!((shared.clients(), shared.clients_cut()), (0, 1));
+        let server = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert_eq!(server.unwrap().unwrap(), "QQX");
+        assert_eq!(shared.snapshot().node.upstreams[0].servers, 0);
     }
 }
