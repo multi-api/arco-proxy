@@ -507,14 +507,27 @@ async fn settings_come_back_as_they_were() {
         skipped("ARCO_TEST_PG is not set");
         return;
     };
-    let mut conn = tenant_conn(&pg, "t11_back").await;
+    let pw = create_tenant(&pg, "t11_back").await;
+    let (up, pool) = (chosen(&pg), pool("t11_back", "t11_back", &pw));
+    let connect = || ServerConn::connect(&up, &pool, &[], TIMEOUT);
+    // So that the server's own default, one of the values below, is not what a RESET gives.
+    let mut conn = connect().await.expect("connect");
+    conn.simple("ALTER ROLE t11_back SET search_path = elsewhere")
+        .await
+        .expect("alter role");
+    let mut conn = connect().await.expect("connect");
     for (sets, asked) in [
         ("SET search_path = ''", &["search_path"][..]),
         (
             r#"SET search_path = "a,b", "c""d", public"#,
             &["search_path"],
         ),
+        (r#"SET search_path = "$user", public"#, &["search_path"]),
         ("SET DateStyle = 'German, DMY'", &["datestyle"]),
+        ("SET TimeZone = '<-08>+08'", &["timezone"]),
+        ("SET seq_page_cost = 1.10", &["seq_page_cost"]),
+        ("SET app.tenant = 'two\nlines'", &["app.tenant"]),
+        ("SET app.tenant = 'a\\b\\\\c'", &["app.tenant"]),
         ("SET statement_timeout = '90s'", &["statement_timeout"]),
         (
             "SET app.tenant = U&'\\00D1u\\00F1oa'; SET client_encoding = LATIN1",
@@ -528,6 +541,163 @@ async fn settings_come_back_as_they_were() {
         .await
         .expect("set");
     assert_eq!(show(&mut conn, "app.tenant").await, &b"\xD1u\xF1oa"[..]);
+}
+
+/// A function can give a list that no `SET` would write. What is replayed means the same, but `SHOW` spells it as a `SET`
+/// does.
+#[tokio::test]
+async fn a_raw_list_comes_back_in_effect() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t11_raw").await;
+    let schemas = "SELECT pg_catalog.current_schemas(false)";
+    conn.simple(
+        "CREATE SCHEMA app; CREATE SCHEMA b; SELECT set_config('search_path', 'App,b', false)",
+    )
+    .await
+    .expect("set");
+    assert_eq!(show(&mut conn, "search_path").await, "App,b");
+    assert_eq!(
+        conn.rows(schemas, 1000).await.unwrap(),
+        [row(&[Some("{app,b}")])]
+    );
+    let none = ParamState::default();
+    let answer = ask(&mut conn, &["search_path"], &none).await;
+    let replay = answer.expect("an answer").diff_sql(&none);
+    conn.simple("RESET ALL").await.expect("reset");
+    conn.simple(&replay.expect("something to replay"))
+        .await
+        .expect("replay");
+    assert_eq!(
+        conn.rows(schemas, 1000).await.unwrap(),
+        [row(&[Some("{app,b}")])]
+    );
+    assert_eq!(show(&mut conn, "search_path").await, "app, b");
+}
+
+/// `SET` still takes a few names of settings that were renamed long ago, but `pg_settings` has only the new ones.
+#[tokio::test]
+async fn an_old_name_is_no_answer() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t11_old").await;
+    let none = ParamState::default();
+    for (old, new) in [
+        ("sort_mem", "work_mem"),
+        ("vacuum_mem", "maintenance_work_mem"),
+    ] {
+        conn.simple(&format!("SET {old} = '77MB'"))
+            .await
+            .expect(old);
+        assert_eq!(show(&mut conn, new).await, "77MB");
+        assert!(ask(&mut conn, &[old], &none).await.is_none(), "{old}");
+        // By its own name it is found.
+        let answer = ask(&mut conn, &[new], &none).await.expect("an answer");
+        assert_eq!(answer.get(new), Some("E'77MB'"));
+    }
+}
+
+/// Such a database takes any bytes, but no escape for a character outside ASCII, which is how a record holds one.
+#[tokio::test]
+async fn what_sql_ascii_cannot_replay_is_no_answer() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let pw = create_tenant(&pg, "t11_ascii").await;
+    let admin = admin_client(&pg, "postgres").await;
+    for sql in [
+        "DROP DATABASE t11_ascii WITH (FORCE)",
+        "CREATE DATABASE t11_ascii OWNER t11_ascii TEMPLATE template0 \
+         ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'",
+    ] {
+        admin.batch_execute(sql).await.expect("a database");
+    }
+    let pool = pool("t11_ascii", "t11_ascii", &pw);
+    let mut conn = ServerConn::connect(&chosen(&pg), &pool, &[], TIMEOUT)
+        .await
+        .expect("connect");
+    comes_back(&mut conn, "SET app.tenant = 'plain'", &["app.tenant"]).await;
+    conn.simple("SET app.tenant = 'a'; SELECT set_config('app.tenant', '\u{d1}', false)")
+        .await
+        .expect("set");
+    assert_eq!(show(&mut conn, "app.tenant").await, "\u{d1}");
+    let none = ParamState::default();
+    assert!(ask(&mut conn, &["app.tenant"], &none).await.is_none());
+    // Why: the server refuses the replay.
+    let err = conn.simple("SET app.tenant = E'\\u00D1'").await;
+    assert!(
+        matches!(&err, Err(ServerError::Fatal { sqlstate }) if sqlstate == "0A000"),
+        "{err:?}"
+    );
+}
+
+/// A custom name may have a default of the role, so an empty value is not the same as none.
+#[tokio::test]
+async fn an_empty_custom_value_hides_a_default() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let pw = create_tenant(&pg, "t11_empty").await;
+    let (up, pool) = (chosen(&pg), pool("t11_empty", "t11_empty", &pw));
+    let connect = || ServerConn::connect(&up, &pool, &[], TIMEOUT);
+    // Only a superuser may for a name that no extension defines.
+    admin_client(&pg, "postgres")
+        .await
+        .batch_execute("ALTER ROLE t11_empty SET app.tenant = 'acme'")
+        .await
+        .expect("alter role");
+    let mut conn = connect().await.expect("connect");
+    assert_eq!(show(&mut conn, "app.tenant").await, "acme");
+    let none = ParamState::default();
+    let asked = ["app.none", "app.tenant", "app.x"];
+    // On a name without a default, a RESET leaves the empty value in a session of its own too.
+    for (sql, tenant) in [
+        ("SET app.x = ''; RESET app.x; SET app.tenant = ''", ""),
+        ("RESET app.tenant", "acme"),
+    ] {
+        conn.simple(sql).await.expect(sql);
+        let answer = ask(&mut conn, &asked, &none).await.expect("an answer");
+        assert_eq!(answer.get("app.none"), None, "it has no value");
+        let mut next = connect().await.expect("connect");
+        let replay = answer.diff_sql(&none).expect("something to replay");
+        next.simple(&replay).await.expect("replay");
+        for (name, value) in [("app.tenant", tenant), ("app.x", "")] {
+            assert_eq!(show(&mut conn, name).await, value, "{name} after {sql}");
+            assert_eq!(show(&mut next, name).await, value, "{name} after {sql}");
+        }
+    }
+}
+
+/// The proxy would have to hold all of it before it could refuse it.
+#[tokio::test]
+async fn a_huge_value_is_not_sent() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t11_huge").await;
+    let asked = names(&["app.tenant"]);
+    let question = settings_question(&asked).expect("a question");
+    let none = ParamState::default();
+    for (len, sent) in [(65_536, true), (65_537, false), (5_000_000, false)] {
+        conn.simple(&format!(
+            "SELECT count(set_config('app.tenant', repeat('x', {len}), false))"
+        ))
+        .await
+        .expect("set");
+        let rows = conn.rows(&question, 1_000_000).await.expect("rows");
+        let bytes: usize = rows.iter().flatten().flatten().map(Bytes::len).sum();
+        assert_eq!(bytes > 2 * 65_536, sent, "{len}: {bytes}");
+        assert!(sent || bytes < 100, "{len}: {bytes}");
+        // With its name, the first is too long for a record too.
+        assert!(settings_answer(&asked, rows, &none).is_none(), "{len}");
+    }
 }
 
 /// PostgreSQL cuts each identifier of the name in a `SET`, but not what `current_setting` is given.
@@ -564,11 +734,14 @@ async fn the_question_uses_nothing_of_the_client() {
         "encode(bytea, text) RETURNS text",
         "convert_to(text, name) RETURNS bytea",
         "current_setting(text, boolean) RETURNS text",
+        "octet_length(text) RETURNS integer",
+        "gt(integer, integer) RETURNS boolean",
         "boom() RETURNS text",
     ] {
         sql += &raises(head);
     }
     sql += "CREATE OPERATOR mine.= (LEFTARG = text, RIGHTARG = text, FUNCTION = mine.eq); \
+            CREATE OPERATOR mine.> (LEFTARG = integer, RIGHTARG = integer, FUNCTION = mine.gt); \
             CREATE COLLATION mine.\"C\" (provider = icu, locale = 'tr'); \
             CREATE VIEW mine.pg_settings AS SELECT mine.boom() AS name, mine.boom() AS source; \
             CREATE TEMP VIEW pg_settings AS SELECT mine.boom() AS name, mine.boom() AS source; \
@@ -602,7 +775,9 @@ async fn the_question_uses_nothing_of_the_client() {
         ("pg_catalog.convert_to(", "convert_to("),
         ("pg_catalog.current_setting(", "current_setting("),
         ("pg_catalog.lower(", "lower("),
+        ("pg_catalog.octet_length(", "octet_length("),
         ("OPERATOR(pg_catalog.=)", "="),
+        ("OPERATOR(pg_catalog.>)", ">"),
         ("pg_catalog.pg_settings", "pg_settings"),
     ] {
         assert!(question.contains(qualified), "{qualified}");
@@ -618,8 +793,8 @@ async fn the_question_uses_nothing_of_the_client() {
     let turkish = question.replace("pg_catalog.\"C\"", "\"C\"");
     assert_ne!(turkish, question);
     let rows = conn.rows(&turkish, SETTINGS_ANSWER_BYTES).await;
-    let answer = settings_answer(&asked, rows.expect("rows"), &none).expect("an answer");
-    assert_eq!(answer.get("intervalstyle"), None, "not found in Turkish");
+    let answer = settings_answer(&asked, rows.expect("rows"), &none);
+    assert!(answer.is_none(), "IntervalStyle is not found in Turkish");
     // And the view itself is not theirs to replace, although the database is.
     let err = conn
         .simple("CREATE OR REPLACE VIEW pg_catalog.pg_settings AS SELECT 1")
@@ -659,7 +834,7 @@ async fn the_language_of_the_database_does_not_matter() {
     let mut conn = ServerConn::connect(&chosen(&pg), &pool, &[], TIMEOUT)
         .await
         .expect("connect");
-    // Not found, a default would pass for a custom name with a value.
+    // Not found, it would be a setting with a value that the catalogue does not list.
     let none = ParamState::default();
     assert!(ask(&mut conn, &["intervalstyle"], &none).await == Some(none));
     comes_back(
@@ -685,15 +860,11 @@ async fn a_default_is_not_recorded() {
         .expect("alter role");
     let mut conn = connect().await.expect("connect");
     assert_eq!(show(&mut conn, "lock_timeout").await, "7s");
-    conn.simple(
-        "SET statement_timeout = '90s'; RESET statement_timeout; \
-         SET app.tenant = 'x'; RESET app.tenant",
-    )
-    .await
-    .expect("set and reset");
+    conn.simple("SET statement_timeout = '90s'; RESET statement_timeout")
+        .await
+        .expect("set and reset");
     let asked = [
         "app.never",
-        "app.tenant",
         "lock_timeout",
         "no_such_setting",
         "statement_timeout",
