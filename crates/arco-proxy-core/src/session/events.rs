@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use super::limiter;
 use super::startup::{MAX_SHOWN_NAME, truncate};
-use super::{CLIENT_IDLE_TIMEOUT, CLIENT_WRITE_TIMEOUT, IDLE_IN_TRANSACTION_TIMEOUT, SessionError};
+use super::{
+    CLIENT_IDLE_TIMEOUT, CLIENT_WRITE_TIMEOUT, IDLE_IN_TRANSACTION_TIMEOUT, MESSAGE_ARRIVAL,
+    SessionError,
+};
 use crate::config::{Config, ConfigDiff, ConfigError, PoolKey};
 use crate::log::{self, Level, Throttle, Value};
 use crate::server::ServerError;
@@ -472,6 +475,7 @@ impl Events {
                     }
                     // Routine for persistent connections: nothing per connection at the default level.
                     CLIENT_IDLE_TIMEOUT => timeout(Level::Debug, TimeoutKind::IdleSession),
+                    MESSAGE_ARRIVAL => timeout(Level::Warn, TimeoutKind::Message),
                     // The settings above are all there are.
                     _ => {}
                 }

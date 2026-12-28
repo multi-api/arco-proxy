@@ -905,6 +905,7 @@ const POOLS: Columns = {
         ("sv_active", Int8),
         ("sv_idle", Int8),
         ("maxwait_us", Int8),
+        ("memory_bytes", Int8),
     ]
 };
 
@@ -921,6 +922,7 @@ fn pool_row(p: &PoolSnapshot) -> Vec<Cell> {
         number(p.servers_active),
         number(p.servers_idle),
         micros(p.oldest_wait_seconds),
+        number(p.pool_memory_bytes),
     ]
 }
 
@@ -1015,6 +1017,7 @@ const STATS: Columns = {
         ("client_timeouts_write_total", Int8),
         ("client_timeouts_idle_in_transaction_total", Int8),
         ("client_timeouts_idle_session_total", Int8),
+        ("client_timeouts_message_total", Int8),
         ("stale_statements_total", Int8),
         ("reprepared_total", Int8),
         ("cancels_total", Int8),
@@ -1029,11 +1032,11 @@ const STATS: Columns = {
     ]
 };
 const SHARED_STATS: usize = 4;
-const POOL_STATS: usize = 16;
+const POOL_STATS: usize = 17;
 const NODE_STATS: usize = STATS.len() - SHARED_STATS - POOL_STATS;
 
 fn pool_stats(p: &PoolSnapshot) -> Vec<Cell> {
-    let [write, in_transaction, session] = p.client_timeouts_total.map(|(_, n)| number(n));
+    let [write, in_transaction, session, message] = p.client_timeouts_total.map(|(_, n)| number(n));
     let own: [Cell; POOL_STATS] = [
         number(p.transactions_total),
         number(p.queries_total),
@@ -1048,6 +1051,7 @@ fn pool_stats(p: &PoolSnapshot) -> Vec<Cell> {
         write,
         in_transaction,
         session,
+        message,
         number(p.stale_statements_total),
         number(p.reprepared_total),
         number(p.cancels_total),

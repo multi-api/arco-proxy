@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arco_proxy_core::fuzzing::{self, Transaction};
-use arco_proxy_core::protocol::Message;
+use arco_proxy_core::protocol::{Message, write_message};
 
 /// Each classifier reads all texts nine times twice over, which takes a build without optimization a minute for 16 MiB. The
 /// bound on memory does not depend on the length, so a shorter text serves as well.
@@ -342,25 +342,73 @@ fn what_a_transaction_keeps_of_its_sets_is_bounded() {
 }
 
 /// Batches of messages that take far more than their bytes.
-const BATCHES: [&str; 5] = [
+const BATCHES: [&str; 11] = [
     "Executes",
     "statements",
     "unnamed statements",
     "Closes",
+    "Binds of no statement",
     "statements the connection lacks",
+    "statements of the same batch",
+    "statements closed and parsed again",
+    "short statements of the same batch",
+    "rows of one statement",
+    "rows of one statement, in 24,000 pairs",
 ];
 
-fn many_messages(kind: &str, i: usize) -> Message {
-    let parse = |name: String| message(b'P', [name.as_bytes(), &[0; 3]].concat());
-    match kind {
-        "Executes" => message(b'E', vec![0; 5]),
-        "statements" => parse(format!("s{i}\0{i}")),
-        "unnamed statements" => parse(format!("\0{i}")),
-        "Closes" => message(b'C', format!("Ss{i}\0").into_bytes()),
-        _ => {
-            let name = format!("\0big{}", i % 300);
-            message(b'B', [name.as_bytes(), &[0; 7]].concat())
+fn parse_named(name: &str, sql: &str) -> Message {
+    message(
+        b'P',
+        [name.as_bytes(), b"\0", sql.as_bytes(), &[0; 3]].concat(),
+    )
+}
+
+fn bind_named(name: &str) -> Message {
+    message(b'B', [b"\0", name.as_bytes(), &[0; 7]].concat())
+}
+
+fn long_text(i: usize) -> String {
+    format!("select {i}, '{}'", "x".repeat(8100))
+}
+
+/// The messages of one batch, of statements `big0` to `big299` that the client has already.
+fn one_batch_of(kind: &str) -> Vec<Message> {
+    const MANY: usize = 5000;
+    let each = |f: &dyn Fn(usize) -> Message| (0..MANY).map(f).collect::<Vec<_>>();
+    let execute = || message(b'E', vec![0; 5]);
+    // Goes round one statement more than the connection keeps, right after they came.
+    let round = |text: &dyn Fn(usize) -> String, close: bool| {
+        let name = |i: usize| format!("{}{}", if close { "big" } else { "new" }, i % 201);
+        let mut batch = Vec::new();
+        for i in 0..201 {
+            if close {
+                let old = format!("S{}\0", name(i));
+                batch.push(message(b'C', old.into_bytes()));
+            }
+            batch.push(parse_named(&name(i), &text(i + 1000)));
         }
+        batch.extend((0..4 * MANY).map(|i| bind_named(&name(i))));
+        batch
+    };
+    let rows = |rows: usize| {
+        let mut batch = vec![parse_named("row", &long_text(1000))];
+        for _ in 0..rows {
+            batch.extend([bind_named("row"), execute()]);
+        }
+        batch
+    };
+    match kind {
+        "Executes" => each(&|_| execute()),
+        "statements" => each(&|i| parse_named(&format!("s{i}"), &i.to_string())),
+        "unnamed statements" => each(&|i| parse_named("", &i.to_string())),
+        "Closes" => each(&|i| message(b'C', format!("Ss{i}\0").into_bytes())),
+        "Binds of no statement" => each(&|i| bind_named(&format!("none{i}"))),
+        "statements the connection lacks" => each(&|i| bind_named(&format!("big{}", i % 300))),
+        "statements of the same batch" => round(&long_text, false),
+        "statements closed and parsed again" => round(&long_text, true),
+        "short statements of the same batch" => round(&|i| format!("select {i}"), false),
+        "rows of one statement" => rows(MANY),
+        _ => rows(24_000),
     }
 }
 
@@ -368,40 +416,56 @@ fn many_messages(kind: &str, i: usize) -> Message {
 #[ignore = "run by a_batch_takes_no_more_than_is_counted"]
 fn one_batch() {
     let kind = std::env::var(TEXT).expect(TEXT);
-    let mut t = Transaction::new();
-    for i in 0..300 {
-        let text = format!("select {i}, '{}'", "x".repeat(8000));
-        t.batch(vec![message(
-            b'P',
-            [format!("big{i}\0{text}").as_bytes(), &[0; 3]].concat(),
-        )]);
-    }
-    let messages = || (0..5000).map(|i| many_messages(&kind, i));
-    let mut batch = Vec::with_capacity(5000);
-    batch.extend(messages());
+    // Has the statements `big0` to `big299`, of which the connection keeps 200.
+    let fresh = || {
+        let mut t = Transaction::new();
+        for i in 0..300 {
+            t.batch(vec![parse_named(&format!("big{i}"), &long_text(i))]);
+        }
+        t
+    };
+    let mut t = fresh();
+    // Each message comes in a segment of its own, as from a client that writes them one by one.
+    let segments = |batch: Vec<Message>| {
+        let mut segments = Vec::with_capacity(batch.len());
+        for m in batch {
+            let mut framed = bytes::BytesMut::with_capacity(5 + m.payload.len());
+            write_message(&mut framed, m.tag, &m.payload);
+            segments.push(framed.freeze());
+        }
+        segments
+    };
+    let sent = segments(one_batch_of(&kind));
+    let messages = sent.len();
     let grown = growth(|| {
+        let batch = fuzzing::received(&sent);
+        assert_eq!(batch.len(), messages);
         t.batch(batch);
     });
     // Afterwards, or its own copies would hide the growth.
-    let counted = t.counted(messages().collect());
-    let held = counted / 5000;
-    println!("\nresult: {grown} {counted} {held}");
+    let counted = fresh().counted(one_batch_of(&kind));
+    println!("\nresult: {grown} {counted} {messages}");
 }
 
 /// The proxy's records of a small message, and of a statement it keeps, count toward `memory_limit` by an estimate. It
-/// is no smaller than what they take.
+/// is no smaller than what they take, from the segments they come in to the plan of what is sent.
 #[test]
 fn a_batch_takes_no_more_than_is_counted() {
     if peak().is_none() {
         return println!("skipped: no /proc/self/status");
     }
+    let mut wrong = Vec::new();
     for kind in BATCHES {
-        let [grown, counted, each] = alone("one_batch", &[(TEXT, kind)])[..] else {
+        let [grown, counted, messages] = alone("one_batch", &[(TEXT, kind)])[..] else {
             panic!("three numbers");
         };
-        println!("5000 {kind}: {grown} bytes, counted {counted} ({each} each)");
-        assert!(grown > 0 && grown <= counted, "{kind}: {grown}, {counted}");
+        let each = counted / messages;
+        println!("{messages} messages, {kind}: {grown} bytes, counted {counted} ({each} each)");
+        if grown == 0 || grown > counted {
+            wrong.push(kind);
+        }
     }
+    assert!(wrong.is_empty(), "not covered: {wrong:?}");
 }
 
 /// Not a check: what the classifiers add to an ordinary simple query.

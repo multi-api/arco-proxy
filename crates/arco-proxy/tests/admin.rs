@@ -199,14 +199,15 @@ async fn show_pools_lists_every_pool() {
             "cl_idle",
             "sv_active",
             "sv_idle",
-            "maxwait_us"
+            "maxwait_us",
+            "memory_bytes"
         ]
     );
     assert_eq!(
         rows,
         [
-            [a, a, "main", "2", "f", "1", "0", "1", "1", "1", "0"],
-            [b, b, "main", "2", "f", "0", "0", "0", "0", "0", "0"],
+            [a, a, "main", "2", "f", "1", "0", "1", "1", "1", "0", "0"],
+            [b, b, "main", "2", "f", "0", "0", "0", "0", "0", "0", "0"],
         ]
     );
 

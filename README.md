@@ -185,8 +185,8 @@ sets the level of the log.
 - At most 16 cancel requests are on their way to servers at once, and at most `cancel_permits_per_pool` for one pool;
   further ones are dropped. A cancel request reaches the server connection the client holds at that moment, and nothing
   at any other time.
-- `memory_limit` is one budget for all pools. What does not fit gets `53200`, so the large data of one tenant can make
-  another get it. See [Memory](#memory).
+- `memory_limit` is one budget for all pools, of which each pool can have at most half. What does not fit gets `53200`. See
+  [Memory](#memory).
 - Each client may keep at most 10,000 named statements and 64 MiB of statement text.
 - A message larger than 64 MiB is refused in either direction.
 - **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user); an IPv6 source
@@ -205,15 +205,27 @@ sets the level of the log.
   announces, before its body is read and until it has been written to the server (while it waits for a connection too).
   The proxy holds such a message once
 - **the extended-protocol messages of a batch** until the batch has been written: their bytes, again if they are copied for
-  the server (messages under 8 KiB), and about 400 bytes of the proxy's own records for each
-- **stored prepared statements**: name, text and parameter types, and 400 bytes each
+  the server (messages under 8 KiB, except the text of named statements), and about 440 bytes of the proxy's own records for
+  each. A batch of more than 256 messages also counts about 1.3 KB for each statement it uses, or, if it uses more than the
+  `prepared_cache_size` statements a server connection keeps, for each message that uses one
+- **stored prepared statements**: name, text and parameter types, and 400 bytes each, until they are closed
 
 A message or batch that does not fit is refused with `53200`: its body is read and thrown away, a transaction is aborted as
 by any error, and the session goes on. The data of a `COPY ... FROM STDIN` is passed on in pieces of 64 KiB as it arrives and
-needs none of the budget. `arco_proxy_memory_used` shows what is in use.
+needs none of the budget. `arco_proxy_memory_used` shows what is in use, and `arco_proxy_pool_memory_bytes`,
+`pool_memory_bytes` in `/status` and `memory_bytes` in `SHOW POOLS` which pool has it.
 
-The budget is reserved by announced length, so a client that announces a long message and sends it slowly, or not at all,
-keeps that much of it until `client_idle_timeout` (or `idle_in_transaction_timeout`) ends its silence.
+**One pool can have at most half of `memory_limit`**, messages, batches and stored statements together. Beyond it, its clients
+get `53200` as if the node had no more, and the other pools have the other half. The share is not a setting. A message has to
+fit in it: with a `memory_limit` below 128 MiB, the longest ones (64 MiB) never do. Two pools that both use their share do fill
+the node. **When the node's budget is full, every extended-protocol batch of every pool is refused**, however small, and so is
+every message longer than 64 KiB; short simple queries, and a `Sync` alone, still go through. `53200` in the log
+(`memory_limit`) or a pool that stays near its half are the sign to raise the limit.
+
+**A message longer than 64 KiB has a time to arrive in**: 30 s, and 1 s more for each 256 KiB of its announced length (64 MiB:
+286 s), because the announced bytes are taken from the others meanwhile. It counts from the header on, also while a refused
+message is thrown away. After it the client gets `FATAL 57P05` (`25P03` if it holds a server connection) and is closed. The two
+idle timeouts end its silence as well, if they are shorter. `COPY` data has no such time.
 
 It is still not a ceiling on the memory of the process. Not counted, but bounded:
 
@@ -221,9 +233,9 @@ It is still not a ceiling on the memory of the process. Not counted, but bounded
 |---|---|
 | each client: messages up to 64 KiB, the buffers to read from it and write to it, its session settings and what its open transaction does to them, TLS | about 1 MiB if it makes the most of all of them; an idle client takes a few KB |
 | each server connection: one message of a reply, which the proxy holds twice while it passes it on | 128 MiB, for a single row or value of 64 MiB; otherwise twice the longest row, and 64 KiB |
-| each batch of up to 256 messages that needs statements prepared again | 2 MiB |
+| each server connection: a batch of up to 256 messages that needs statements prepared again | 1 MiB |
 
-So the worst case for a node is `memory_limit` + `max_clients` x 1 MiB + the sum of `upstream_max` x 130 MiB, which takes
+So the worst case for a node is `memory_limit` + `max_clients` x 1 MiB + the sum of `upstream_max` x 129 MiB, which takes
 clients that all do their worst at once. For sizing, use `memory_limit`, a few KB for each idle client, and for each server
 connection twice the longest row your applications read.
 
@@ -235,6 +247,7 @@ connection twice the longest row your applications read.
 | `client_write_timeout` | the time a client that holds a server connection gets to accept each chunk of up to 64 KiB of its result | the connection is closed without a message, and the server connection with it |
 | `idle_in_transaction_timeout` | silence of a client while the proxy waits for it and it holds a server connection, a `COPY ... FROM STDIN` included. It does not count while a statement runs | `FATAL 25P03`. With `0`, a silent client keeps its server connection for as long as its socket lasts |
 | `client_idle_timeout` | silence of a client that holds no server connection, and its not reading what it is sent | `FATAL 57P05`; closed without a message if it does not read |
+| no setting | the arrival of a message longer than 64 KiB: 30 s and 1 s for each 256 KiB ([Memory](#memory)) | `FATAL 57P05`, or `25P03` if the client holds a server connection |
 | `startup_timeout` | accept to the end of authentication | the connection is closed |
 | `connect_timeout` | opening a server connection | `FATAL 08006`. A client's wait for that connection ends at `query_wait_timeout`, with `53300`, if that comes first: at the defaults (30 s and 120 s) a client never sees `08006` for a slow connect |
 
@@ -287,9 +300,9 @@ Errors the proxy itself sends (PostgreSQL's own errors are passed on unchanged, 
 | `26000` | a statement the client did not prepare, such as `DEALLOCATE` of an unknown name outside a transaction |
 | `28000` | TLS is required and the client does not use it; the startup packet has no user name |
 | `28P01` | wrong password, or no pool for this database and user (the two look the same) |
-| `42939` | SQL that prepares or deallocates a name of the proxy's form `ARCO_...`, or that contains `ARCO_` and has a literal or comment without end |
+| `42939` | SQL that prepares or deallocates a name of the proxy's form `ARCO_...`, or that has a literal or comment without end and contains `ARCO_`, or a `U&"` with `PREPARE` or `DEALLOCATE` |
 | `42P05` | a `Parse` with a name the client already has |
-| `53200` | `memory_limit` is reached |
+| `53200` | `memory_limit`, or the pool's half of it, is reached |
 | `53300` | `max_clients`; too many failed logins; no server connection within `query_wait_timeout` |
 | `53400` | too many named statements, or too much statement text, for one client |
 | `54000` | an extended-protocol batch of more than 64 MiB before `Sync` or `Flush` |
@@ -413,7 +426,7 @@ psql -h /run/arco-proxy -p 6432 -U arco arco -c 'SHOW POOLS'
 
 | Command | What it does |
 |---|---|
-| `SHOW POOLS` | One row per pool: `database`, `user`, `upstream`, `pool_size`, `paused`; clients that hold a server connection, wait for one, or neither (`cl_active`, `cl_waiting`, `cl_idle`); server connections in use or being opened, and free (`sv_active`, `sv_idle`); `maxwait_us`, how long the client that waits longest has waited, in microseconds |
+| `SHOW POOLS` | One row per pool: `database`, `user`, `upstream`, `pool_size`, `paused`; clients that hold a server connection, wait for one, or neither (`cl_active`, `cl_waiting`, `cl_idle`); server connections in use or being opened, and free (`sv_active`, `sv_idle`); `maxwait_us`, how long the client that waits longest has waited, in microseconds; `memory_bytes`, what its clients have of `memory_limit` |
 | `SHOW CLIENTS` | One row per logged-in client: `pid` (the one it was given for cancel requests; no process has it), `database`, `user`, `source`, `state` (`idle`, `active`, `waiting`, `in_transaction`), `connected_seconds`, `state_seconds`, `tls` |
 | `SHOW SERVERS` | One row per open server connection: `database`, `user`, `backend_pid`, `state` (`idle`, `active`), `age_seconds`, `idle_seconds`, `statements` (prepared ones the proxy keeps on it) |
 | `SHOW STATS` | Counters since the start, one row per pool and a last one for the node, whose `database` and `user` are empty. See below |
@@ -434,6 +447,7 @@ The columns of `SHOW STATS`:
   `waits_total` and `wait_us_total` (how often a server connection was asked for, and the time that took in all),
   `wait_timeouts_total`, `server_connects_total`, `server_connect_errors_total`, `server_lost_total`,
   `client_timeouts_write_total`, `client_timeouts_idle_in_transaction_total`, `client_timeouts_idle_session_total`,
+  `client_timeouts_message_total`,
   `stale_statements_total`, `reprepared_total`, `cancels_total`.
 - the node only: connections refused by reason (`refused_max_clients_total`, `refused_max_unauthenticated_total`,
   `refused_tls_required_total`, `refused_protocol_total`), `startup_timeouts_total`, `memory_refusals_total`,
@@ -529,6 +543,7 @@ Metrics of each pool, with the labels `database`, `user` and `upstream`:
 | `arco_proxy_oldest_wait_seconds` | How long the client that has waited longest for a server connection has waited so far; 0 if none waits. The first thing to look at in a spike |
 | `arco_proxy_servers_active`, `arco_proxy_servers_idle` | Server connections in use or being opened, and free |
 | `arco_proxy_oldest_transaction_seconds` | How long the client that has held a server connection longest has had it; 0 if none is held |
+| `arco_proxy_pool_memory_bytes` | Bytes the pool's clients have reserved against `memory_limit`; at most half of it (see [Memory](#memory)) |
 | `arco_proxy_transactions_total`, `arco_proxy_queries_total` | Transactions ended, and queries forwarded to a server |
 | `arco_proxy_bytes_received_total`, `arco_proxy_bytes_sent_total` | Bytes from and to clients after their login, not counting TLS |
 | `arco_proxy_wait_seconds` | Histogram (`_bucket{le}`, `_sum`, `_count`) of the whole wait for a server connection: the queue, a pause and the opening of a connection, whether it ended well or not. The buckets end at 0.001, 0.005, 0.025, 0.1, 0.5, 2, 10 and 30 seconds |
@@ -537,7 +552,7 @@ Metrics of each pool, with the labels `database`, `user` and `upstream`:
 | `arco_proxy_server_connect_errors_total` | Attempts to open one that failed. **Not by itself proof that the upstream is down**: an attempt given up at `query_wait_timeout` counts too, and when a pool is saturated that can be a client that got its turn with almost no time left. The log has no `server_connect_failed` for such an attempt, only the client's `query_wait_timeout` |
 | `arco_proxy_server_lost_total` | Server connections closed because they broke, or could no longer be trusted, while a client was using them |
 | `arco_proxy_login_failures_total`, `arco_proxy_login_limited_total` | Wrong passwords, and logins refused after too many of them |
-| `arco_proxy_client_timeouts_total{kind}` | Clients closed by a timeout: `write`, `idle_in_transaction`, `idle_session` |
+| `arco_proxy_client_timeouts_total{kind}` | Clients closed by a timeout: `write`, `idle_in_transaction`, `idle_session`, `message` (a long message took too long to arrive) |
 | `arco_proxy_stale_statements_total`, `arco_proxy_reprepared_total` | Prepared statements a server refused after a schema change, and batches repeated because of it unseen by the client |
 | `arco_proxy_cancels_total` | Cancel requests accepted for forwarding |
 
@@ -600,7 +615,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `client_connected` | debug | `peer`, `database`, `user` |
 | `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`, `pool_removed`, `shutdown`), `database` and `user` once logged in |
 | `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer` |
-| `client_timeout` | warn; debug for `idle_session` | `kind` (`write`, `idle_in_transaction`, `idle_session`, `startup`); `source`, `database` and `user`; for `startup`, `peer` and `count` instead. A client that stops reading while it holds no server connection counts as `idle_session` |
+| `client_timeout` | warn; debug for `idle_session` | `kind` (`write`, `idle_in_transaction`, `idle_session`, `message`, `startup`); `source`, `database` and `user`; for `startup`, `peer` and `count` instead. A client that stops reading while it holds no server connection counts as `idle_session` |
 | `login_failed` | warn | `database`, `user`, `source`, `reason` (`wrong_password`, `unknown_pool`), `count` |
 | `login_limited` | warn | `database`, `user`, `source` (an IPv6 source is its /64), `reason` (`too_many_failures`), `count` |
 | `server_connect_failed` | error | `database`, `user`, `upstream`, `reason` (`resolve` when the host name cannot be resolved, `io`, `tls`, `tls_unknown_issuer`, `tls_name_mismatch`, `tls_expired`, `tls_not_supported`, `auth`, `auth_rejected`, `protocol`, `server_error`, `timeout`), `count`; `kind` (I/O), `errno` (I/O, and a failed lookup that has one), `sqlstate`, `message` or `detail` when there is one |
@@ -687,7 +702,8 @@ Other limits that are easy to miss, each described where the link goes:
   `statement_timeout` ([Timeouts](#timeouts-and-what-a-client-sees))
 - sharing of `upstream_max` takes nothing from a running transaction, and `max_clients` has no limit per pool
   ([Pools and limits](#pools-and-limits))
-- `memory_limit` is one budget for all pools and not a ceiling on the memory of the process ([Memory](#memory))
+- `memory_limit` is one budget for all pools: one can have half of it, so two can fill it and make the others get `53200`. It
+  is not a ceiling on the memory of the process ([Memory](#memory))
 - a client that reads a large result slowly can be cut by the write timeout
   ([Timeouts](#timeouts-and-what-a-client-sees))
 - a login cut after the server's first SCRAM message, by `startup_timeout` or a lost connection, counts as a failed

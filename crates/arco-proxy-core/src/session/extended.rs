@@ -39,7 +39,7 @@
 //! first reply to an `Execute` (sent in order, so none has run before it) and at every other error.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -47,14 +47,14 @@ use bytes::{Bytes, BytesMut};
 use super::params::SetStmt;
 use super::statements::{
     ClientStatements, MAX_CLIENT_STATEMENTS, MAX_NAME_BYTES, ParseBody, STATEMENT_OVERHEAD,
-    ServerStatements, StatementId, StatementKey, Stored, is_transaction_exit, part_of,
-    rewrite_bind_parts, rewrite_describe, split_cstr, stored_cost, touches_server_names,
+    ServerStatements, StatementId, StatementKey, Stored, is_transaction_exit, rewrite_bind_parts,
+    rewrite_describe, split_cstr, stored_cost, touches_server_names,
 };
 use crate::memory::Reservation;
 use crate::protocol::{
     Message, close_complete, error_response, parse_complete, ready_for_query, write_message,
 };
-use crate::server::{BY_REFERENCE, Outgoing};
+use crate::server::{BY_REFERENCE, Outgoing, SHARED_TEXT};
 
 /// The portal the proxy executes to make the server fail at a given position. Nothing creates it.
 const PROBE_PORTAL: &str = "ARCO_PROBE";
@@ -122,6 +122,15 @@ impl Request {
     }
 }
 
+/// `msg` in a buffer of its own. Read with others it shares theirs, and one that came alone would keep a whole read buffer:
+/// a batch holds what is counted for it and no more.
+pub(crate) fn detached(msg: Message) -> Message {
+    Message {
+        tag: msg.tag,
+        payload: Bytes::copy_from_slice(&msg.payload),
+    }
+}
+
 /// What a message takes of `memory_limit` from when it is buffered until its batch is written: its bytes, once more if they
 /// are copied for the server ([`Outgoing::message`]), and the proxy's records of it, in vectors that may have twice the
 /// room they need. For a small message the records are most of it. What a named `Parse` leaves behind comes on top.
@@ -129,16 +138,14 @@ pub(crate) fn memory_cost(msg: &Message) -> usize {
     const RECORDS: usize = 2 * (size_of::<Message>() + size_of::<Bytes>())
         + size_of::<Request>()
         + size_of::<Option<Arc<SetStmt>>>()
+        + ALLOCATION
         + REPLY_COST;
     let len = msg.payload.len();
-    let copy = copied(len);
-    let named = msg.tag == b'P' && msg.payload.first().is_some_and(|&b| b != 0);
-    let stored = if named {
-        STATEMENT_OVERHEAD + UNDO_COST
-    } else {
-        0
-    };
-    5 + len + copy + RECORDS + stored
+    if msg.tag == b'P' && msg.payload.first().is_some_and(|&b| b != 0) {
+        // Its text is sent from where it is stored.
+        return 5 + len + copied(len.min(SHARED_TEXT)) + RECORDS + STATEMENT_OVERHEAD + UNDO_COST;
+    }
+    5 + len + copied(len) + RECORDS
 }
 
 /// What the server's copy of `len` bytes takes, with what is left empty in its buffer. None is made of long ones.
@@ -146,31 +153,71 @@ fn copied(len: usize) -> usize {
     if len < BY_REFERENCE { len + len / 7 } else { 0 }
 }
 
+/// What the allocator and `Bytes` add to a small buffer.
+const ALLOCATION: usize = 48;
 /// The part of [`memory_cost`] that is held until the message is answered: a reply slot.
 pub(crate) const REPLY_COST: usize = size_of::<Slot>();
 /// How to take back what a `Parse` did: a vector of more than one record.
 const UNDO_COST: usize = 4 * size_of::<Undo>();
 
-/// What planning may make of a `Bind` or `Describe` of a named statement beyond its [`memory_cost`]: if the connection
-/// lacks the statement, its text is sent again, copied if it is short, after the `Close` of another. A connection keeps
-/// `prepared_cache_size` statements, so a long batch that goes round more of them can have that at every message.
-pub(crate) fn repreparing_cost(reqs: &[Request], client: &ClientStatements) -> usize {
-    let cost = |name: &Bytes| {
-        let text = client.get(name).map_or(0, |(_, body)| body.query().len());
-        copied(text) + 2 * (REPLY_COST + size_of::<Bytes>() + UNDO_COST)
+/// Preparing a statement once more, its text being sent by reference: the slots and buffers of a `Close` and a `Parse`, in
+/// vectors that double, how to undo them, and what is copied.
+const PREPARE_COST: usize = 2 * (3 * (REPLY_COST + size_of::<Bytes>()) + size_of::<Undo>())
+    + 3 * ALLOCATION
+    + 2 * SHARED_TEXT;
+/// The error for a statement there is not.
+const UNKNOWN_COST: usize = 512;
+
+/// What planning may make of the `Parse`s, `Bind`s and `Describe`s of named statements beyond their [`memory_cost`]. If the
+/// connection lacks the statement, it is prepared first, and another closed for it. A connection keeps the `cache`
+/// statements it used last, so one batch prepares each of its statements at most once, unless there are more: then it can
+/// happen at every message.
+pub(crate) fn repreparing_cost(reqs: &[Request], client: &ClientStatements, cache: usize) -> usize {
+    // The names this batch changes.
+    let mut names: HashMap<&[u8], Option<StatementId>> = HashMap::new();
+    let mut used: HashSet<StatementId> = HashSet::new();
+    let (mut uses, mut unknown) = (0, 0);
+    for r in reqs {
+        match r {
+            Request::Parse { name, body, .. } if !name.is_empty() => {
+                used.insert(body.id());
+                uses += 1;
+                let known = names.get(&name[..]).copied();
+                // A name in use keeps its statement: the `Parse` fails.
+                if known.unwrap_or_else(|| client.id(name)).is_none() {
+                    names.insert(name, Some(body.id()));
+                }
+            }
+            Request::Close {
+                kind: b'S', name, ..
+            } => {
+                names.insert(name, None);
+            }
+            Request::Bind { stmt: name, .. }
+            | Request::Describe {
+                kind: b'S', name, ..
+            } if !name.is_empty() => {
+                let known = names.get(&name[..]).copied();
+                if let Some(id) = known.unwrap_or_else(|| client.id(name)) {
+                    used.insert(id);
+                    uses += 1;
+                } else {
+                    unknown += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let prepared = if used.len() <= cache {
+        used.len()
+    } else {
+        uses
     };
-    let named = reqs.iter().filter_map(|r| match r {
-        Request::Bind { stmt: name, .. }
-        | Request::Describe {
-            kind: b'S', name, ..
-        } => Some(name),
-        _ => None,
-    });
-    named.filter(|n| !n.is_empty()).map(cost).sum()
+    prepared * PREPARE_COST + unknown * UNKNOWN_COST
 }
 
 /// Decodes a message of a batch. Messages whose names the proxy reads are checked in full. Names stay bytes, as
-/// PostgreSQL compares them. `search_path`: the client's value in force, part of a statement's identity.
+/// PostgreSQL compares them, and are slices of the message, which has a buffer of its own ([`detached`]). `search_path`: the client's value in force, part of a statement's identity.
 pub(crate) fn decode(
     msg: Message,
     key: &StatementKey,
@@ -192,7 +239,7 @@ pub(crate) fn decode(
             let (_, rest) = split_cstr(&msg.payload).ok_or("malformed Bind")?;
             let (stmt, _) = split_cstr(rest).ok_or("malformed Bind")?;
             Request::Bind {
-                stmt: part_of(&msg.payload, stmt),
+                stmt: msg.payload.slice_ref(stmt),
                 msg,
             }
         }
@@ -205,7 +252,7 @@ pub(crate) fn decode(
             if !matches!(kind, b'S' | b'P') || !after.is_empty() {
                 return Err("malformed Describe/Close");
             }
-            let target = part_of(&msg.payload, target);
+            let target = msg.payload.slice_ref(target);
             if msg.tag == b'D' {
                 Request::Describe {
                     kind,
@@ -731,10 +778,11 @@ impl<'a> Planner<'a> {
                 }],
             );
         }
+        undo.reserve_exact(1);
         undo.push(Undo::ServerAdded { id, generation });
-        for part in parse {
-            self.out.bytes(part);
-        }
+        let [head, text] = parse;
+        self.out.bytes(head);
+        self.out.text(text);
         self.shared_slot(kind, undo, None);
     }
 }

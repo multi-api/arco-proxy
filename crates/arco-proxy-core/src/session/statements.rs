@@ -23,7 +23,6 @@ use zeroize::Zeroizing;
 use crate::memory::Reservation;
 use crate::protocol::{Message, write_message};
 use crate::server::BY_REFERENCE;
-use crate::session::stream::is_large;
 
 /// Named statements one client may hold at once. A `Parse` beyond it fails with `53400`.
 pub const MAX_CLIENT_STATEMENTS: usize = 10_000;
@@ -109,8 +108,7 @@ impl fmt::Debug for StatementId {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ParseBody {
     id: StatementId,
-    /// The payload after the name: query, NUL, parameter count, OIDs. Shared with the message or copied, see
-    /// [`ParseBody::decode`].
+    /// The payload after the name: query, NUL, parameter count, OIDs.
     tail: Bytes,
 }
 
@@ -118,9 +116,7 @@ impl ParseBody {
     /// Splits a `Parse` payload into the statement name (raw bytes, as on the wire) and the body; `None` if it is
     /// malformed. `search_path`: the client's value in force (as SQL text), `None` if it never set one.
     ///
-    /// The parts of a named statement are copies, so that what is stored pins no read buffer with other messages in it,
-    /// unless the message was large and has a buffer of its own. Those of the unnamed one, which is not stored but kept
-    /// with its message, are never copied.
+    /// The parts are slices of `payload`, so what is stored keeps its whole buffer: it must hold nothing else.
     pub fn decode(
         payload: &Bytes,
         key: &StatementKey,
@@ -141,13 +137,9 @@ impl ParseBody {
             .collect();
         let body = ParseBody {
             id: StatementId::of(key, query, &oids, search_path),
-            tail: if name.is_empty() {
-                payload.slice_ref(rest)
-            } else {
-                part_of(payload, rest)
-            },
+            tail: payload.slice_ref(rest),
         };
-        Some((part_of(payload, name), body))
+        Some((payload.slice_ref(name), body))
     }
 
     pub fn id(&self) -> StatementId {
@@ -190,16 +182,6 @@ impl fmt::Debug for ParseBody {
             .field("id", &self.id)
             .field("len", &self.tail.len())
             .finish()
-    }
-}
-
-/// `part` of a client's `payload`: a copy, unless the message was large. Then its buffer holds nothing else, and no byte of
-/// it is there twice.
-pub(crate) fn part_of(payload: &Bytes, part: &[u8]) -> Bytes {
-    if is_large(payload) {
-        payload.slice_ref(part)
-    } else {
-        Bytes::copy_from_slice(part)
     }
 }
 
@@ -268,6 +250,11 @@ impl ClientStatements {
 
     pub fn get(&self, client_name: &[u8]) -> Option<Entry> {
         self.map.get(client_name).cloned()
+    }
+
+    /// The statement `client_name` stands for.
+    pub(crate) fn id(&self, client_name: &[u8]) -> Option<StatementId> {
+        self.map.get(client_name).map(|(id, _)| *id)
     }
 
     pub fn contains(&self, client_name: &[u8]) -> bool {
@@ -537,7 +524,9 @@ fn is_ident_char(c: u8) -> bool {
 /// Splits SQL text into tokens the way PostgreSQL's scanner delimits them: comments (nested `/* */` and `--`), string
 /// literals (`'...'`, `E'...'`, `U&'...'`, dollar-quoted), quoted identifiers. As in its rule `quotecontinue`, a `'...'`
 /// that follows such a literal with nothing between them but white space and `--` comments, a newline among them, belongs
-/// to it and is read as it is.
+/// to it and is read as it is. `B'...'` and `X'...'` have no escapes and end at the first quote. A number ends where
+/// PostgreSQL 14 ends it, before a letter that is no exponent: `1e'...'` is a number and an `E'...'` there, and an error in
+/// later versions. `N'...'` is a word and an ordinary literal.
 ///
 /// It yields one token at a time and allocates nothing: a client may send 64 MiB of them, and one process serves the
 /// clients of many pools. After an error it ends. `tests/classifier_cost.rs` holds its users to that.
@@ -580,15 +569,23 @@ impl<'a> Lexer<'a> {
             }
             b'/' if next == Some(b'*') => (Tok::Comment, skip_comment(sql, start)?),
             b'\'' => {
-                let escapes = self.backslash_quotes || self.e_end == Some(start);
-                (Tok::Other, skip_literal(sql, start, escapes)?)
+                let how = if self.backslash_quotes || self.e_end == Some(start) {
+                    Quotes::Escaped
+                } else {
+                    Quotes::Plain
+                };
+                (Tok::Other, skip_literal(sql, start, how)?)
             }
-            b'"' => (Tok::Quoted, skip_quoted(sql, start, b'"', false)?),
-            b'u' | b'U' if next == Some(b'&') && sql.get(start + 2) == Some(&b'"') => {
-                (Tok::Unicode, skip_quoted(sql, start + 2, b'"', false)?)
+            b'b' | b'B' | b'x' | b'X' if next == Some(b'\'') => {
+                (Tok::Other, skip_literal(sql, start + 1, Quotes::Bits)?)
             }
+            b'"' => (Tok::Quoted, skip_quoted(sql, start, b'"', Quotes::Plain)?),
+            b'u' | b'U' if next == Some(b'&') && sql.get(start + 2) == Some(&b'"') => (
+                Tok::Unicode,
+                skip_quoted(sql, start + 2, b'"', Quotes::Plain)?,
+            ),
             b'u' | b'U' if next == Some(b'&') && sql.get(start + 2) == Some(&b'\'') => {
-                (Tok::Other, skip_literal(sql, start + 2, false)?)
+                (Tok::Other, skip_literal(sql, start + 2, Quotes::Plain)?)
             }
             b'$' => {
                 // `$tag$...$tag$` or `$$...$$`; otherwise a parameter such as `$1`.
@@ -603,12 +600,16 @@ impl<'a> Lexer<'a> {
                 (Tok::Other, end)
             }
             _ if is_ident_start(c) => (Tok::Word, after(start, is_ident_char)),
-            b'0'..=b'9' => (
-                Tok::Other,
-                after(start, |b| {
-                    b.is_ascii_alphanumeric() || b == b'.' || b == b'_'
-                }),
-            ),
+            b'0'..=b'9' => {
+                let digits = |from| after(from, |b| b.is_ascii_digit() || b == b'.');
+                let end = digits(start);
+                let exponent = match sql.get(end..) {
+                    Some([b'e' | b'E', b'+' | b'-', b'0'..=b'9', ..]) => Some(end + 2),
+                    Some([b'e' | b'E', b'0'..=b'9', ..]) => Some(end + 1),
+                    _ => None,
+                };
+                (Tok::Other, exponent.map_or(end, digits))
+            }
             _ => (Tok::Other, start + 1),
         })
     }
@@ -671,18 +672,29 @@ fn skip_dollar_quoted(sql: &[u8], from: usize, tag: &[u8]) -> Option<usize> {
     }
 }
 
+/// How a quoted piece of text ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quotes {
+    /// At a quote that is not doubled.
+    Plain,
+    /// The same, and a backslash takes the next byte along: `E'...'`.
+    Escaped,
+    /// At the first quote: `B'...'` and `X'...'` know neither, whatever the server's settings are.
+    Bits,
+}
+
 /// The index after the string literal whose first quote is at `start`, with all that continues it.
-fn skip_literal(sql: &[u8], start: usize, escapes: bool) -> Option<usize> {
-    let mut end = skip_quoted(sql, start, b'\'', escapes)?;
+fn skip_literal(sql: &[u8], start: usize, how: Quotes) -> Option<usize> {
+    let mut end = skip_quoted(sql, start, b'\'', how)?;
     while let Some(next) = continuation(sql, end) {
-        end = skip_quoted(sql, next, b'\'', escapes)?;
+        end = skip_quoted(sql, next, b'\'', how)?;
     }
     Some(end)
 }
 
 /// Whether `text` is an ordinary string literal that is not continued.
 pub(crate) fn is_one_piece(text: &[u8]) -> bool {
-    text.first() == Some(&b'\'') && skip_quoted(text, 0, b'\'', false) == Some(text.len())
+    text.first() == Some(&b'\'') && skip_quoted(text, 0, b'\'', Quotes::Plain) == Some(text.len())
 }
 
 /// Where the string literal that ended before `at` goes on, if it does.
@@ -703,15 +715,15 @@ fn continuation(sql: &[u8], at: usize) -> Option<usize> {
     }
 }
 
-/// The index after the literal quoted by `q` that starts at `start`; `''` (doubled) continues it.
-fn skip_quoted(sql: &[u8], start: usize, q: u8, escapes: bool) -> Option<usize> {
+/// The index after the literal quoted by `q` that starts at `start`.
+fn skip_quoted(sql: &[u8], start: usize, q: u8, how: Quotes) -> Option<usize> {
     let mut i = start + 1;
     loop {
         let c = *sql.get(i)?;
-        if escapes && c == b'\\' {
+        if how == Quotes::Escaped && c == b'\\' {
             i += 2;
         } else if c == q {
-            if sql.get(i + 1) == Some(&q) {
+            if how != Quotes::Bits && sql.get(i + 1) == Some(&q) {
                 i += 2;
             } else {
                 return Some(i + 1);
@@ -852,7 +864,8 @@ pub fn is_server_name(name: &[u8]) -> bool {
 /// counts as a match. The server rejects text with a literal or comment that does not end; should it be the proxy that
 /// misread it, a name may be hidden in what it took for a literal, so such text counts as a match if it contains `arco_`
 /// in any case. If it ends in the reading without backslash escapes, which is the usual one, only a name of the full shape
-/// counts: `'C:\'` is a common literal, and a table may well be called `arco_users`.
+/// counts: `'C:\'` is a common literal, and a table may well be called `arco_users`. In either reading such text counts if
+/// it has a `U&"` and a `PREPARE` or `DEALLOCATE`: the name may be spelled with escapes.
 ///
 /// Residual gap: SQL the server builds and runs itself — `EXECUTE` in PL/pgSQL (`DO` blocks, functions), and
 /// statements a function runs through SPI — is not visible here. A statement dropped that way makes the proxy's
@@ -864,8 +877,22 @@ pub fn touches_server_names(sql: &[u8]) -> bool {
     if !plausible {
         return false;
     }
-    scan_server_names(sql, false).unwrap_or_else(|_| names_server(sql, false))
-        || scan_server_names(sql, true).unwrap_or_else(|_| names_server(sql, true))
+    let hidden = |whole| names_server(sql, whole) || may_name_by_escapes(sql);
+    scan_server_names(sql, false).unwrap_or_else(|_| hidden(false))
+        || scan_server_names(sql, true).unwrap_or_else(|_| hidden(true))
+}
+
+/// Whether the text has a `U&"` and one of the words without which the name after it does no harm, wherever they stand.
+fn may_name_by_escapes(sql: &[u8]) -> bool {
+    let has = |word: &[u8]| {
+        let first = [word[0], word[0].to_ascii_uppercase()];
+        let starts = sql.iter().enumerate().filter(|(_, b)| first.contains(b));
+        starts.into_iter().any(|(at, _)| {
+            sql.get(at..at + word.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(word))
+        })
+    };
+    has(b"u&\"") && (has(b"prepare") || has(b"deallocate"))
 }
 
 /// Whether `arco_` stands anywhere in the text: `whole`, as the start of a name of the proxy.
@@ -1467,5 +1494,83 @@ mod tests {
         }
         let sql = r#"select 'C:\', "ARCO_0123456789abcdef""#;
         assert!(touches_server_names(sql.as_bytes()));
+    }
+
+    /// Bit and hex strings have no escapes, not even a doubled quote, whatever `standard_conforming_strings` says.
+    #[test]
+    fn bit_strings_have_no_escapes() {
+        const NAME: &str = "deallocate \"ARCO_0123456789abcdef\"";
+        for b in ["b", "B", "x", "X"] {
+            for sql in [
+                // The one ends where the server sees it end only if `\` is an ordinary byte in it.
+                format!(r"select '\''; alter table a set default {b}'\'; {NAME}; select '--'"),
+                // Two literals: the second is an ordinary one.
+                format!(r"select '\'', {b}'0''\''; {NAME}; select '--'"),
+                // Goes on after a newline, as a bit string.
+                format!("select '\\'', {b}'0'\n'\\'; {NAME}; select '--'"),
+                // After a number, which PostgreSQL 14 ends where the letter begins.
+                format!(r"select '\'', 1{b}'\'; {NAME}; select '--'"),
+            ] {
+                assert!(touches_server_names(sql.as_bytes()), "{sql}");
+            }
+        }
+        // `n'...'` is an ordinary literal after a key word, and so is one after a longer word.
+        for word in ["n", "N", "ab", "_x"] {
+            let sql = format!(r"select {word}'\''; {NAME}; select '--'");
+            assert!(touches_server_names(sql.as_bytes()), "{sql}");
+            let hidden = format!("select {word}' {NAME} '");
+            assert!(!touches_server_names(hidden.as_bytes()), "{hidden}");
+        }
+        assert!(!touches_server_names(
+            format!("select x' {NAME} '").as_bytes()
+        ));
+    }
+
+    /// PostgreSQL 14 reads `1e'...'` as a number and an escape string.
+    #[test]
+    fn a_number_ends_before_a_letter() {
+        let tokens = |sql: &'static str| -> Vec<&'static str> {
+            let text =
+                |t: Result<Token<'static>, Unterminated>| std::str::from_utf8(t.unwrap().text);
+            Lexer::new(sql.as_bytes(), false)
+                .map(|t| text(t).unwrap())
+                .collect()
+        };
+        for number in ["1", "1.", "1.5", "1e5", "1E+5", "1.5e-10"] {
+            for (literal, pieces) in [
+                (r"e'\''", vec!["e", r"'\''"]),
+                (r"b'\'", vec![r"b'\'"]),
+                (r"X'\'", vec![r"X'\'"]),
+                (r"ee'\'", vec!["ee", r"'\'"]),
+            ] {
+                let sql: &'static str = format!("{number}{literal} x").leak();
+                let expected = [&[number][..], &pieces, &["x"]].concat();
+                assert_eq!(tokens(sql), expected, "{sql}");
+            }
+        }
+        assert_eq!(tokens("1e 2e+ 0x1F"), ["1", "e", "2", "e", "+", "0", "x1F"]);
+    }
+
+    /// Text the proxy cannot read to its end is suspect also if a name in it may be spelled with escapes.
+    #[test]
+    fn an_escaped_name_in_text_that_does_not_end_is_suspect() {
+        for (sql, suspect) in [
+            (
+                r#"deallocate U&"\0041RCO_0123456789abcdef"; select '"#,
+                true,
+            ),
+            (
+                r#"select 'C:\'; deallocate u&"!0041RCO_0123456789abcdef" uescape '!'"#,
+                true,
+            ),
+            (
+                r#"select '; PREPARE U&"\+000041RCO_0123456789abcdef" as select 1"#,
+                true,
+            ),
+            (r#"select 'C:\', U&"\0041" from t"#, false),
+            (r#"select 'C:\'; deallocate a & b"#, false),
+        ] {
+            assert_eq!(touches_server_names(sql.as_bytes()), suspect, "{sql}");
+        }
     }
 }

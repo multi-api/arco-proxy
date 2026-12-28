@@ -116,6 +116,7 @@ object!(PoolSnapshot {
     reprepared_total,
     cancels_total,
     oldest_transaction_seconds,
+    pool_memory_bytes,
 });
 object!(HistogramSnapshot {
     buckets,
@@ -348,7 +349,7 @@ pub fn metrics(snapshot: &Snapshot) -> String {
     m.node(
         "memory_refusals_total",
         "counter",
-        "Batches refused with 53200 because memory_limit was reached.",
+        "Messages and batches refused with 53200 because of memory_limit.",
         node.memory_refusals_total,
     );
     m.node(
@@ -432,6 +433,12 @@ pub fn metrics(snapshot: &Snapshot) -> String {
         "gauge",
         "How long the client that has held a server connection longest has had it; 0 if none is held.",
         |p| p.oldest_transaction_seconds,
+    );
+    m.pools(
+        "pool_memory_bytes",
+        "gauge",
+        "Bytes the clients of the pool have reserved against memory_limit; at most half of it.",
+        |p| p.pool_memory_bytes,
     );
     m.pools(
         "transactions_total",

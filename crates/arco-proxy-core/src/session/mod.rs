@@ -14,12 +14,14 @@
 //!
 //! # Memory
 //!
-//! What a client makes the proxy hold is reserved in the node's `memory_limit` ([`crate::memory`]):
+//! What a client makes the proxy hold is reserved in the node's `memory_limit`, of which its pool has at most half
+//! ([`crate::memory`]):
 //! - a message longer than [`stream::LARGE_MESSAGE`], with its announced length as soon as its header is read. It has a
 //!   buffer of its own, which every later use shares, and the reservation goes where the buffer goes: with a simple Query
-//!   until it is written to the server, with a message of a batch into the batch's;
-//! - the messages of a batch, until it is written and will not be sent again ([`extended::memory_cost`]); the reply slots
-//!   until they are answered;
+//!   until it is written to the server, with a message of a batch into the batch's. It has to arrive in a time that follows
+//!   from its length ([`stream::Late`]);
+//! - the messages of a batch, each in a buffer of its own, until it is written and will not be sent again
+//!   ([`extended::memory_cost`]); the reply slots until they are answered;
 //! - named statements, until they are closed.
 //!
 //! What does not fit is dropped and answered `ERROR 53200`, and the rest up to `Sync` is skipped, as after any error. A large
@@ -109,7 +111,7 @@ use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams, SetStmt};
 use statements::{
     ClientStatements, Deallocate, StatementId, StatementKey, parse_deallocate, touches_server_names,
 };
-use stream::{Admission, Counted, Incoming};
+use stream::{Admission, Counted, Incoming, Late};
 
 /// Bound on the ROLLBACK sent for a client that left inside a transaction; past it the connection is closed.
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -140,10 +142,13 @@ const POOL_REMOVED: &str =
     "terminating connection because the proxy no longer serves this database";
 const IDLE_IN_TRANSACTION: &str = "terminating connection due to idle-in-transaction timeout";
 const IDLE_SESSION: &str = "terminating connection due to idle-session timeout";
+const MESSAGE_LATE: &str = "terminating connection because a message took too long to arrive";
 /// The settings named by [`SessionError::ClientTimeout`].
 const CLIENT_WRITE_TIMEOUT: &str = "client_write_timeout";
 const IDLE_IN_TRANSACTION_TIMEOUT: &str = "idle_in_transaction_timeout";
 const CLIENT_IDLE_TIMEOUT: &str = "client_idle_timeout";
+/// No setting: a time that follows from the length of the message ([`stream`]).
+const MESSAGE_ARRIVAL: &str = "the time for a message to arrive";
 const COPY_END_TOO_LONG: &str = "the message that ends the COPY is too long";
 /// Batches of more messages than this are looked through for statements that may have to be prepared again and again.
 const LONG_BATCH: usize = 256;
@@ -164,7 +169,7 @@ pub enum SessionError {
     /// Startup and authentication took longer than `startup_timeout`.
     StartupTimeout,
     /// The client did not accept a whole chunk of output (at most 64 KiB), or sent nothing, within the time the named
-    /// setting allows.
+    /// setting allows, or a long message did not arrive in time.
     ClientTimeout(&'static str),
     /// The TLS handshake with the client failed.
     Tls,
@@ -257,8 +262,10 @@ pub struct Shared<C: Connector> {
     /// moves it is in both, never in neither.
     unauthenticated: Arc<AtomicUsize>,
     clients: Arc<AtomicUsize>,
-    /// `memory_limit`: unsynced batches and stored statements of every client.
+    /// `memory_limit`: what the clients of all pools make the node hold.
     memory: Budget,
+    /// The smallest `prepared_cache_size` there has been. A server connection keeps the size it was opened with.
+    smallest_cache: AtomicUsize,
     pub(crate) stats: Arc<stats::Node>,
     events: Events,
     /// Connections being served, from their first step until their last line is in the log.
@@ -293,6 +300,7 @@ impl<C: Connector> Shared<C> {
         let registry = tokio::task::spawn_blocking(move || Registry::new(&config, connector))
             .await
             .map_err(|_| ConfigError::Internal(DERIVING_FAILED))??;
+        let cache = registry.config().node.prepared_cache_size;
         events::config_loaded(&registry.config());
         Ok(Self {
             registry,
@@ -304,6 +312,7 @@ impl<C: Connector> Shared<C> {
             unauthenticated: Arc::default(),
             clients: Arc::default(),
             memory: Budget::new(),
+            smallest_cache: AtomicUsize::new(cache),
             events: Events::new(stats.clone()),
             stats,
             serving: Arc::default(),
@@ -318,9 +327,10 @@ impl<C: Connector> Shared<C> {
         })
     }
 
-    /// Reserves `bytes` for the data of a client in the node's budget, if they fit in `memory_limit`.
-    fn reserve(&self, bytes: usize) -> Option<Reservation> {
-        self.memory.reserve(bytes, self.config().node.memory_limit)
+    /// Reserves `bytes` for the data of a client of `pool`, if they fit in `memory_limit` and in the pool's share of it.
+    fn reserve(&self, pool: &stats::Pool, bytes: usize) -> Option<Reservation> {
+        let limit = self.config().node.memory_limit;
+        self.memory.reserve(&pool.memory, bytes, limit)
     }
 
     /// The configuration in force. A limit or timeout is read here each time it is needed: it may have changed
@@ -360,6 +370,9 @@ impl<C: Connector> Shared<C> {
         if let Some(tls) = &new.node.client_tls {
             tls_acceptor(tls)?;
         }
+        // Before any connection has it.
+        let cache = new.node.prepared_cache_size;
+        self.smallest_cache.fetch_min(cache, Ordering::Relaxed);
         self.registry.apply(new, &diff).await?;
         Ok(diff)
     }
@@ -762,6 +775,7 @@ where
     /// Serves the client until it goes or is told to. [`Self::end`] is to follow.
     async fn serve(&mut self) -> Result<(), SessionError> {
         let shared = self.shared.clone();
+        let counters = self.pool.counters().clone();
         let mut retired = std::pin::pin!(self.pool.until_retired());
         loop {
             // What is ignored anyway is not counted, nor kept.
@@ -772,7 +786,11 @@ where
                     b'd' | b'c' | b'f' => skipping || idle,
                     _ => skipping,
                 };
-                let memory = if ignored { None } else { shared.reserve(size) };
+                let memory = if ignored {
+                    None
+                } else {
+                    shared.reserve(&counters, size)
+                };
                 memory.map_or(Admission::Drop, Admission::Keep)
             };
             // Each read has its own clock: time in the pool's queue or waiting for the server is not client silence.
@@ -794,8 +812,9 @@ where
                     .await
                     .map(Next::Message)
             };
-            let Ok(next) = read else {
-                return self.client_silent().await;
+            let next = match read {
+                Ok(next) => next,
+                Err(late) => return self.client_late(late).await,
             };
             let incoming = match next {
                 Next::Shutdown => return self.shutting_down().await,
@@ -913,12 +932,13 @@ where
     }
 
     /// The client sent nothing for as long as it may: FATAL, then the session ends.
-    async fn client_silent(&mut self) -> Result<(), SessionError> {
+    async fn client_late(&mut self, late: Late) -> Result<(), SessionError> {
         let (sqlstate, message, setting) = if self.checkout.is_some() {
             ("25P03", IDLE_IN_TRANSACTION, IDLE_IN_TRANSACTION_TIMEOUT)
         } else {
             ("57P05", IDLE_SESSION, CLIENT_IDLE_TIMEOUT)
         };
+        let (message, setting) = why_late(late, (message, setting));
         self.farewell(sqlstate, message).await;
         Err(SessionError::ClientTimeout(setting))
     }
@@ -1238,7 +1258,7 @@ where
     /// everything up to `Sync` is skipped, and only the `Sync` is kept.
     async fn buffer(&mut self, incoming: Incoming) -> Result<(), SessionError> {
         let Incoming {
-            msg,
+            mut msg,
             memory,
             dropped,
         } = incoming;
@@ -1259,13 +1279,20 @@ where
         if !(matches!(msg.tag, b'S' | b'H') && msg.payload.is_empty()) {
             // What was reserved to read it counts.
             let read = memory.as_ref().map_or(0, Reservation::bytes);
-            let Some(more) = self.shared.reserve(memory_cost(&msg) - read) else {
+            let large = memory.is_some();
+            let Some(more) = self
+                .shared
+                .reserve(self.pool.counters(), memory_cost(&msg) - read)
+            else {
                 let tag = msg.tag;
                 drop((msg, memory));
                 return self.refuse_for_memory(tag).await;
             };
             for memory in memory.into_iter().chain([more]) {
                 Reservation::add(&mut self.batch_memory, memory);
+            }
+            if !large {
+                msg = extended::detached(msg);
             }
         }
         self.batch.push(msg);
@@ -1328,8 +1355,9 @@ where
             }
         }
         if reqs.len() > LONG_BATCH {
-            let more = extended::repreparing_cost(&reqs, &self.statements);
-            let Some(more) = self.shared.reserve(more) else {
+            let cache = self.shared.smallest_cache.load(Ordering::Relaxed);
+            let more = extended::repreparing_cost(&reqs, &self.statements, cache);
+            let Some(more) = self.shared.reserve(self.pool.counters(), more) else {
                 drop((reqs, statements, memory));
                 return self.refuse_for_memory(last).await;
             };
@@ -1699,11 +1727,16 @@ where
                 .reader
                 .read_within(&mut self.stream, MAX_MESSAGE_LEN, silence, admit)
                 .await;
-            let Ok(read) = read else {
-                // In the middle of a COPY the connection cannot be reused: closed, which also aborts the COPY.
-                self.drop_connection();
-                self.farewell("25P03", IDLE_IN_TRANSACTION).await;
-                return Err(SessionError::ClientTimeout(IDLE_IN_TRANSACTION_TIMEOUT));
+            let read = match read {
+                Ok(read) => read,
+                Err(late) => {
+                    // In the middle of a COPY the connection cannot be reused: closed, which also aborts the COPY.
+                    self.drop_connection();
+                    let silent = (IDLE_IN_TRANSACTION, IDLE_IN_TRANSACTION_TIMEOUT);
+                    let (message, setting) = why_late(late, silent);
+                    self.farewell("25P03", message).await;
+                    return Err(SessionError::ClientTimeout(setting));
+                }
             };
             let first = match read {
                 Ok(Some(m)) => m,
@@ -1971,6 +2004,14 @@ async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) -> Ins
         conn.pool().note_standby(target, at, &value);
     }
     conn.release()
+}
+
+/// What the client is told and the setting that ended its session: `silent` if it was that.
+fn why_late(late: Late, silent: (&'static str, &'static str)) -> (&'static str, &'static str) {
+    match late {
+        Late::Silent => silent,
+        Late::Message => (MESSAGE_LATE, MESSAGE_ARRIVAL),
+    }
 }
 
 /// What a buffered extended-protocol message counts against [`MAX_BATCH_BYTES`]: its size on the wire plus
@@ -2301,7 +2342,9 @@ mod tests {
     }
 
     /// The budget of the memory tests: far below the validated minimum, so that a few KiB fill it.
-    const LIMIT: usize = 16 * 1024;
+    const LIMIT: usize = 2 * SHARE;
+    /// What one pool may have of it.
+    const SHARE: usize = 16 * 1024;
 
     async fn memory_setup() -> Arc<Shared<UpstreamConnector>> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2425,8 +2468,8 @@ mod tests {
     async fn a_batch_over_the_limit_is_refused_and_the_client_goes_on() {
         let shared = memory_setup().await;
         let (mut other, _o) = logged_in(&shared).await;
-        send(&mut other, b'P', &parse_payload("", 5000)).await;
-        used_becomes(&shared, |n| n > 5000).await;
+        send(&mut other, b'P', &parse_payload("", 6000)).await;
+        used_becomes(&shared, |n| n > 6000).await;
         let held = shared.memory_used();
 
         let (mut c, _session) = logged_in(&shared).await;
@@ -2501,7 +2544,7 @@ mod tests {
     async fn a_statement_is_counted_once() {
         let shared = memory_setup().await;
         let (mut c, _session) = logged_in(&shared).await;
-        const LEN: usize = LIMIT - 1200;
+        const LEN: usize = SHARE - 1300;
         send(&mut c, b'P', &parse_payload("big", LEN)).await;
         send(&mut c, b'S', b"").await;
         assert_eq!(until_ready(&mut c).await, "1ZI");
@@ -2530,7 +2573,7 @@ mod tests {
     async fn a_large_message_is_reserved_from_its_header() {
         const LEN: usize = 100_000;
         let shared = memory_setup().await;
-        let more = |c: &mut Config| c.node.memory_limit = LEN + 1500;
+        let more = |c: &mut Config| c.node.memory_limit = 2 * (LEN + 1500);
         shared.registry.force_config(more);
         let (mut c, _session) = logged_in(&shared).await;
         send_header(&mut c, b'Q', LEN).await;
@@ -2616,12 +2659,17 @@ mod tests {
     async fn a_batch_that_may_prepare_statements_over_and_over_is_counted() {
         const BINDS: usize = LONG_BATCH + 1;
         let shared = memory_setup().await;
+        // Enough for the messages, not for a statement prepared at each.
         let some = |c: &mut Config| c.node.memory_limit = 1000 * BINDS;
         shared.registry.force_config(some);
+        shared.smallest_cache.store(1, Ordering::Relaxed);
         let (mut c, _session) = logged_in(&shared).await;
-        send(&mut c, b'P', &parse_payload("s", 4000)).await;
+        // Two texts, or it would be one statement.
+        for (name, len) in [("0", 1000), ("1", 1001)] {
+            send(&mut c, b'P', &parse_payload(name, len)).await;
+        }
         send(&mut c, b'S', b"").await;
-        assert_eq!(until_ready(&mut c).await, "1ZI");
+        assert_eq!(until_ready(&mut c).await, "11ZI");
         let stored = shared.memory_used();
         let statuses = [(false, b'S'), (false, b'H'), (true, b'S'), (true, b'H')];
         for (in_transaction, last) in statuses {
@@ -2629,8 +2677,9 @@ mod tests {
                 send(&mut c, b'Q', b"BEGIN\0").await;
                 assert_eq!(until_ready(&mut c).await, "CZT");
             }
-            for _ in 0..BINDS {
-                send(&mut c, b'B', b"\0s\0\0\0\0\0\0\0").await;
+            for i in 0..BINDS {
+                let bind = [&b"\0"[..], &[b'0' + (i % 2) as u8], &[0; 7]].concat();
+                send(&mut c, b'B', &bind).await;
             }
             send(&mut c, last, b"").await;
             expect_refusal(&mut c).await;
@@ -2644,6 +2693,66 @@ mod tests {
                 assert_eq!(until_ready(&mut c).await, "CZI");
             }
             assert_eq!(shared.memory_used(), stored);
+        }
+    }
+
+    /// Connections opened before a reload keep their size, so the smallest there has been counts.
+    #[tokio::test]
+    async fn the_smallest_statement_cache_is_remembered() {
+        let shared = memory_setup().await;
+        let smallest = || shared.smallest_cache.load(Ordering::Relaxed);
+        assert_eq!(smallest(), NodeConfig::default().prepared_cache_size);
+        for size in [5, 300] {
+            let mut new = (*shared.config()).clone();
+            new.node.memory_limit = 64 * 1024 * 1024;
+            new.node.prepared_cache_size = size;
+            shared.reload(new).await.unwrap();
+            assert_eq!(smallest(), 5);
+        }
+    }
+
+    /// A client that announces a long message and does not send it is cut, and what it had is given back, whether the
+    /// message was admitted or refused, and however long it may be silent.
+    #[tokio::test]
+    async fn a_client_that_does_not_send_what_it_announced_is_cut() {
+        const LEN: usize = 100_000;
+        for (in_transaction, fits) in [(false, true), (false, false), (true, true)] {
+            let shared = memory_setup().await;
+            shared.registry.force_config(|c| {
+                c.node.client_idle_timeout = None;
+                c.node.idle_in_transaction_timeout = None;
+                if fits {
+                    c.node.memory_limit = 3 * LEN;
+                }
+            });
+            let (mut c, session) = logged_in(&shared).await;
+            if in_transaction {
+                send(&mut c, b'Q', b"BEGIN\0").await;
+                assert_eq!(until_ready(&mut c).await, "CZT");
+            }
+            send_header(&mut c, b'Q', LEN).await;
+            c.write_all(b"select").await.unwrap();
+            if fits {
+                used_becomes(&shared, |n| n == LEN + 5).await;
+                assert_eq!(pool_now(&shared).pool_memory_bytes, LEN + 5);
+            }
+            tokio::time::pause();
+            let start = Instant::now();
+            let told = error_of(&recv(&mut c).await);
+            let code = if in_transaction { "25P03" } else { "57P05" };
+            assert_eq!(told, ("FATAL".into(), code.into()));
+            let waited = start.elapsed();
+            assert!((29..=31).contains(&waited.as_secs()), "{waited:?}");
+            tokio::time::resume();
+            let ended = session.await.unwrap();
+            assert!(matches!(
+                ended,
+                Err(SessionError::ClientTimeout(MESSAGE_ARRIVAL))
+            ));
+            assert_eq!(shared.memory_used(), 0);
+            let pool = pool_now(&shared);
+            assert_eq!(pool.pool_memory_bytes, 0);
+            assert_eq!(pool.client_timeouts_total[3], ("message", 1));
         }
     }
 
@@ -3649,7 +3758,8 @@ mod tests {
             [
                 ("write", 0),
                 ("idle_in_transaction", 1),
-                ("idle_session", 0)
+                ("idle_session", 0),
+                ("message", 0)
             ]
         );
         assert_eq!(p.transactions_total, 1, "rolled back");

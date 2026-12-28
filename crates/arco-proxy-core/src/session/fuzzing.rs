@@ -1,12 +1,18 @@
 //! The session's part of [`crate::fuzzing`].
 
 use std::hint::black_box;
+use std::io;
+use std::pin::{Pin, pin};
+use std::task::{Context, Poll, Waker};
+
+use bytes::Bytes;
+use tokio::io::{AsyncRead, ReadBuf};
 
 use super::extended::{self, Request};
 use super::params::{self, ServerSession, SessionParams};
 use super::statements::{self, ClientStatements, ServerStatements, StatementKey};
 use super::stream::FrontendReader;
-use crate::protocol::{CodecError, Message};
+use crate::protocol::{CodecError, MAX_MESSAGE_LEN, Message};
 
 pub(crate) fn frontend_messages(bytes: &[u8], max: usize) -> (Vec<Message>, Option<CodecError>) {
     let mut reader = FrontendReader::holding(bytes);
@@ -18,6 +24,39 @@ pub(crate) fn frontend_messages(bytes: &[u8], max: usize) -> (Vec<Message>, Opti
             Err(e) => return (messages, Some(e)),
         }
     }
+}
+
+/// A stream on which no read gives bytes of more than one segment.
+struct Segments<'a>(std::slice::Iter<'a, Bytes>, &'a [u8]);
+
+impl AsyncRead for Segments<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.1.is_empty() {
+            self.1 = self.0.next().map_or(&[], |segment| &segment[..]);
+        }
+        let (now, later) = self.1.split_at(self.1.len().min(buf.remaining()));
+        buf.put_slice(now);
+        self.1 = later;
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// See [`crate::fuzzing::received`].
+pub(crate) fn received(segments: &[Bytes]) -> Vec<Message> {
+    let mut stream = Segments(segments.iter(), &[]);
+    let mut reader = FrontendReader::new();
+    let mut messages = Vec::with_capacity(segments.len());
+    let mut cx = Context::from_waker(Waker::noop());
+    while let Poll::Ready(Ok(Some(m))) =
+        pin!(reader.read(&mut stream, MAX_MESSAGE_LEN)).poll(&mut cx)
+    {
+        messages.push(extended::detached(m));
+    }
+    messages
 }
 
 pub(crate) fn client_message(msg: &Message) {
@@ -84,7 +123,7 @@ impl Transaction {
     /// What a batch would count against `memory_limit`.
     pub(crate) fn counted(&self, messages: Vec<Message>) -> usize {
         let held: usize = messages.iter().map(extended::memory_cost).sum();
-        held + extended::repreparing_cost(&Self::decode(messages), &self.client)
+        held + extended::repreparing_cost(&Self::decode(messages), &self.client, 200)
     }
 
     /// Plans a batch as the session does, up to where it would be sent. Returns the number of replies awaited.

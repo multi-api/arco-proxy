@@ -23,6 +23,7 @@ use tokio::time::Instant;
 
 use crate::config::PoolKey;
 use crate::log;
+use crate::memory::Budget;
 use crate::pool::Connector;
 use crate::session::Shared;
 
@@ -83,16 +84,24 @@ pub(crate) enum TimeoutKind {
     Write,
     IdleInTransaction,
     IdleSession,
+    /// The body of a long message took too long to arrive.
+    Message,
 }
 
 impl TimeoutKind {
-    const ALL: [Self; 3] = [Self::Write, Self::IdleInTransaction, Self::IdleSession];
+    const ALL: [Self; 4] = [
+        Self::Write,
+        Self::IdleInTransaction,
+        Self::IdleSession,
+        Self::Message,
+    ];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Write => "write",
             Self::IdleInTransaction => "idle_in_transaction",
             Self::IdleSession => "idle_session",
+            Self::Message => "message",
         }
     }
 }
@@ -164,6 +173,8 @@ impl Node {
 /// The counters of one pool. See [`PoolSnapshot`] for what each means.
 pub struct Pool {
     pub(crate) key: PoolKey,
+    /// What its clients hold of the node's budget.
+    pub(crate) memory: Budget,
     pub(crate) transactions: Counter,
     pub(crate) queries: Counter,
     pub(crate) bytes_received: Counter,
@@ -185,6 +196,7 @@ impl Pool {
     pub(crate) fn new(key: PoolKey) -> Self {
         Self {
             key,
+            memory: Budget::new(),
             transactions: Counter::default(),
             queries: Counter::default(),
             bytes_received: Counter::default(),
@@ -480,8 +492,9 @@ pub struct PoolSnapshot {
     /// Logins refused because their address had too many failures for this database and user.
     pub login_limited_total: u64,
     /// Clients closed by a timeout, by kind: `write` (`client_write_timeout`), `idle_in_transaction`
-    /// (`idle_in_transaction_timeout`), `idle_session` (`client_idle_timeout`).
-    pub client_timeouts_total: Labelled<3>,
+    /// (`idle_in_transaction_timeout`), `idle_session` (`client_idle_timeout`), `message` (a message longer than 64 KiB
+    /// did not arrive in the time its length allows).
+    pub client_timeouts_total: Labelled<4>,
     /// Times a server refused a shared prepared statement with `0A000`, as after a schema change.
     pub stale_statements_total: u64,
     /// Batches sent again with their stale statement prepared anew, unseen by the client.
@@ -491,6 +504,8 @@ pub struct PoolSnapshot {
     /// Age of the longest-held checkout: how long the client that has held a server connection longest has had it. 0
     /// if none is held.
     pub oldest_transaction_seconds: f64,
+    /// Bytes its clients have reserved against `memory_limit`; at most half of that.
+    pub pool_memory_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -627,6 +642,7 @@ impl<C: Connector> Shared<C> {
                 reprepared_total: counters.reprepared.get(),
                 cancels_total: counters.cancels.get(),
                 oldest_transaction_seconds: tally.oldest_transaction,
+                pool_memory_bytes: counters.memory.used(),
             });
         }
 

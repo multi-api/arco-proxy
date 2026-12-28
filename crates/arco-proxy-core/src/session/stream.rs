@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::time::error::Elapsed;
+use tokio::time::Instant;
 use tokio_rustls::server::TlsStream;
 
 use crate::memory::Reservation;
@@ -131,9 +131,19 @@ const BODY_READ: usize = 64 * 1024;
 /// is read. Up to it a message costs a client no more than its share of the read buffer.
 pub(crate) const LARGE_MESSAGE: usize = 64 * 1024;
 
-/// Whether the message with this payload was a large one, which has a buffer of its own that holds nothing else.
-pub(crate) fn is_large(payload: &Bytes) -> bool {
-    payload.len() + 4 > LARGE_MESSAGE
+/// The time a large message of `size` bytes has to arrive in, from its header on: 30 s and one more for each 256 KiB. The
+/// bytes announced are taken from others meanwhile, and a client that sends one now and then is never silent.
+fn arrival_time(size: usize) -> Duration {
+    Duration::from_secs(30) + Duration::from_millis(size as u64 * 1000 / (256 * 1024))
+}
+
+/// Why waiting for a message ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// The peer sent nothing for as long as it may be silent.
+    Silent,
+    /// A large message did not arrive within its [`arrival_time`].
+    Message,
 }
 
 /// What is to become of a message longer than [`LARGE_MESSAGE`].
@@ -183,6 +193,8 @@ pub(crate) struct FrontendReader {
     buf: BytesMut,
     /// `buf` holds what follows it.
     large: Option<Large>,
+    /// When the large message, kept or dropped, must be there. One that is handed on in pieces holds nothing.
+    due: Option<Instant>,
 }
 
 impl FrontendReader {
@@ -195,6 +207,7 @@ impl FrontendReader {
         Self {
             buf: bytes.into(),
             large: None,
+            due: None,
         }
     }
 
@@ -215,8 +228,8 @@ impl FrontendReader {
         }
     }
 
-    /// As [`Self::read`], but `Err(Elapsed)` once the peer has sent no byte at all for `silence` (`None`: no limit).
-    /// A long message that keeps arriving is not silence. `admit` decides, once for each, about a message longer than
+    /// As [`Self::read`], but [`Late`] once the peer has sent no byte at all for `silence` (`None`: no limit), or a large
+    /// message takes longer than its [`arrival_time`]. `admit` decides, once for each, about a message longer than
     /// [`LARGE_MESSAGE`], from its tag and its size with the header.
     pub(crate) async fn read_within<R: AsyncRead + Unpin>(
         &mut self,
@@ -224,14 +237,24 @@ impl FrontendReader {
         max: usize,
         silence: Option<Duration>,
         admit: impl Fn(u8, usize) -> Admission,
-    ) -> Result<Result<Option<Incoming>, CodecError>, Elapsed> {
+    ) -> Result<Result<Option<Incoming>, CodecError>, Late> {
         loop {
             match self.try_incoming(max, &admit) {
                 Ok(None) => {}
                 done => return Ok(done),
             }
-            let filled = match silence {
-                Some(silence) => tokio::time::timeout(silence, self.fill(r)).await?,
+            let now = Instant::now();
+            let due = self.due;
+            if due.is_some_and(|due| due <= now) {
+                return Err(Late::Message);
+            }
+            let silent = silence.map(|silence| now + silence);
+            let filled = match silent.into_iter().chain(due).min() {
+                Some(end) => match tokio::time::timeout_at(end, self.fill(r)).await {
+                    Ok(filled) => filled,
+                    Err(_) if due == Some(end) => return Err(Late::Message),
+                    Err(_) => return Err(Late::Silent),
+                },
                 None => self.fill(r).await,
             };
             match filled {
@@ -298,7 +321,11 @@ impl FrontendReader {
                 return Ok(self.try_next(max)?.map(whole));
             };
             let (tag, size) = (self.buf[0], 1 + len);
-            self.large = Some(match admit(tag, size) {
+            let admission = admit(tag, size);
+            if !matches!(admission, Admission::Pieces) {
+                self.due = Some(Instant::now() + arrival_time(size));
+            }
+            self.large = Some(match admission {
                 Admission::Keep(memory) => {
                     let mut frame = BytesMut::with_capacity(size);
                     let here = self.buf.split_to(size.min(self.buf.len()));
@@ -381,6 +408,7 @@ impl FrontendReader {
         };
         self.large = rest;
         if self.large.is_none() {
+            self.due = None;
             self.shrink();
         }
         taken
@@ -580,7 +608,9 @@ mod tests {
                     assert_eq!((tag, size), (b'd', 200_005));
                     asked.set(asked.get() + 1);
                     match how {
-                        "keep" => Admission::Keep(budget.reserve(size, 2 * MAX).unwrap()),
+                        "keep" => {
+                            Admission::Keep(budget.reserve(&Budget::new(), size, 4 * MAX).unwrap())
+                        }
                         "drop" => Admission::Drop,
                         _ => Admission::Pieces,
                     }
@@ -633,7 +663,7 @@ mod tests {
             let mut data = &bytes[..90_000];
             let mut r = FrontendReader::new();
             let admit = |_, size| match keep {
-                true => Admission::Keep(budget.reserve(size, usize::MAX).unwrap()),
+                true => Admission::Keep(budget.reserve(&Budget::new(), size, usize::MAX).unwrap()),
                 false => Admission::Drop,
             };
             let end = r.read_within(&mut data, 1 << 20, None, admit).await;
@@ -651,5 +681,85 @@ mod tests {
         let mut r = FrontendReader::holding(&header);
         let taken = r.try_incoming(1_000_000, |_, _| panic!("asked"));
         assert!(matches!(taken, Err(CodecError::TooLarge { .. })));
+    }
+
+    /// A large message has a time to arrive in, whether it is kept or thrown away, and whatever silence is allowed.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_message_has_to_arrive_in_time() {
+        const SIZE: usize = 10 * 1024 * 1024;
+        let allowed = Duration::from_secs(30 + 40);
+        let body = vec![b'x'; SIZE - 5];
+        // A hundredth of it each `pause`, up to `parts` of them.
+        for (keep, pause, parts, arrives) in [
+            (true, 690, 100, true),
+            (false, 690, 100, true),
+            (true, 710, 100, false),
+            (false, 710, 100, false),
+            (true, 0, 0, false),
+            (false, 0, 1, false),
+        ] {
+            let budget = Budget::new();
+            let (mut tx, mut rx) = tokio::io::duplex(SIZE);
+            let sent = frame(b'Q', &body);
+            let start = Instant::now();
+            let sender = tokio::spawn(async move {
+                tx.write_all(&sent[..5]).await.unwrap();
+                for part in sent[5..].chunks(SIZE / 100 + 1).take(parts) {
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                    if tx.write_all(part).await.is_err() {
+                        break;
+                    }
+                }
+                tx
+            });
+            let mut r = FrontendReader::new();
+            for silence in [Some(Duration::from_secs(3600)), None] {
+                if r.large.is_none() && silence.is_none() {
+                    continue;
+                }
+                let admit = |_, size| match keep {
+                    true => Admission::Keep(budget.reserve(&Budget::new(), size, 1 << 30).unwrap()),
+                    false => Admission::Drop,
+                };
+                let read = r.read_within(&mut rx, 1 << 26, silence, admit).await;
+                if arrives {
+                    let msg = read.unwrap().unwrap().unwrap();
+                    assert_eq!(msg.dropped, !keep);
+                    assert!(start.elapsed() < allowed);
+                } else {
+                    // Asked again, it does not get more time.
+                    assert_eq!(read.err(), Some(Late::Message));
+                    assert_eq!(start.elapsed(), allowed);
+                }
+            }
+            drop((r, rx));
+            assert_eq!(budget.used(), 0);
+            drop(sender.await.unwrap());
+        }
+    }
+
+    /// Silence ends the wait for a large message as well, if it is the shorter of the two. One handed on in pieces has
+    /// no time of its own.
+    #[tokio::test(start_paused = true)]
+    async fn silence_counts_inside_a_large_message() {
+        for pieces in [false, true] {
+            let (mut tx, mut rx) = tokio::io::duplex(1024);
+            tx.write_all(&frame(b'd', &[0; 100_000])[..5])
+                .await
+                .unwrap();
+            let mut r = FrontendReader::new();
+            let admit = |_, _| match pieces {
+                true => Admission::Pieces,
+                false => Admission::Drop,
+            };
+            for (silence, late) in [
+                (10, Late::Silent),
+                (25, if pieces { Late::Silent } else { Late::Message }),
+            ] {
+                let limit = Some(Duration::from_secs(silence));
+                let read = r.read_within(&mut rx, 1 << 20, limit, admit).await;
+                assert_eq!(read.err(), Some(late), "{silence} s, in pieces: {pieces}");
+            }
+        }
     }
 }

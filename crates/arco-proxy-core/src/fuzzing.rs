@@ -39,6 +39,11 @@ pub fn console_command(sql: &str) {
     admin::parse_any(sql);
 }
 
+/// The messages of a batch as a session holds them, each read from a segment of its own.
+pub fn received(segments: &[bytes::Bytes]) -> Vec<Message> {
+    session::received(segments)
+}
+
 /// What a session keeps of the statements of a transaction that stays open, to measure it.
 pub struct Transaction(session::Transaction);
 

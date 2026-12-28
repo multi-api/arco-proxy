@@ -7,12 +7,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
-use std::io::{self, Write as _};
+use std::io::{self, IoSlice, Write as _};
 use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -41,6 +41,10 @@ use crate::session::statements::ServerStatements;
 pub(crate) const BY_REFERENCE: usize = 8 * 1024;
 /// The most bytes copied into one buffer.
 const PART: usize = 64 * 1024;
+/// The text of a statement is sent by reference from this length on: a batch can have it sent at every message.
+pub(crate) const SHARED_TEXT: usize = 128;
+/// Buffers written with one call to the operating system or to TLS.
+const SLICES: usize = 32;
 
 /// Frontend messages to send to a server, as a list of buffers: small messages are framed into a shared buffer,
 /// large payloads are kept by reference (a `Bytes` clone), so a batch is not copied a second time.
@@ -70,7 +74,16 @@ impl Outgoing {
 
     /// Appends already framed bytes.
     pub fn bytes(&mut self, b: Bytes) {
-        if b.len() < BY_REFERENCE {
+        self.append(b, BY_REFERENCE);
+    }
+
+    /// Appends the text of a stored statement: as [`Self::bytes`], but copied only if it is very short.
+    pub(crate) fn text(&mut self, b: Bytes) {
+        self.append(b, SHARED_TEXT);
+    }
+
+    fn append(&mut self, b: Bytes, by_reference: usize) {
+        if b.len() < by_reference {
             self.make_room(b.len());
             self.cur.extend_from_slice(&b);
             return;
@@ -118,6 +131,15 @@ pub struct WritePos {
 }
 
 impl WritePos {
+    /// `written` more bytes of `parts` are.
+    fn advance(&mut self, parts: &[Bytes], written: usize) {
+        self.offset += written;
+        while let Some(part) = parts.get(self.part).filter(|p| self.offset >= p.len()) {
+            self.offset -= part.len();
+            self.part += 1;
+        }
+    }
+
     /// Whether every byte of `out` is written.
     fn is_at_end(&self, out: &Outgoing) -> bool {
         let mut rest = out.parts().iter().skip(self.part);
@@ -421,13 +443,8 @@ impl ServerConn {
     /// Writes `out` to the server and flushes.
     pub(crate) async fn send_out(&mut self, out: &Outgoing) -> Result<(), ServerError> {
         self.writing = true;
-        for part in out.parts() {
-            self.stream
-                .write_all(part)
-                .await
-                .map_err(ServerError::Connect)?;
-        }
-        self.stream.flush().await.map_err(ServerError::Connect)?;
+        let mut pos = WritePos::default();
+        poll_fn(|cx| self.poll_write(cx, out.parts(), &mut pos)).await?;
         self.writing = false;
         Ok(())
     }
@@ -487,6 +504,37 @@ impl ServerConn {
         }
     }
 
+    /// Writes and flushes what is left of `parts`. Many small ones go in one call.
+    fn poll_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        parts: &[Bytes],
+        pos: &mut WritePos,
+    ) -> Poll<Result<(), ServerError>> {
+        loop {
+            let mut slices = [IoSlice::new(&[]); SLICES];
+            let mut count = 0;
+            let left = parts.iter().skip(pos.part).enumerate();
+            let left = left.map(|(i, p)| if i == 0 { &p[pos.offset..] } else { &p[..] });
+            for (slice, part) in slices.iter_mut().zip(left.filter(|p| !p.is_empty())) {
+                *slice = IoSlice::new(part);
+                count += 1;
+            }
+            let mut stream = Pin::new(&mut self.stream);
+            if count == 0 {
+                return stream.poll_flush(cx).map_err(ServerError::Connect);
+            }
+            let written = ready!(stream.as_mut().poll_write_vectored(cx, &slices[..count]));
+            match written.map_err(ServerError::Connect)? {
+                0 => {
+                    let none = io::ErrorKind::WriteZero.into();
+                    return Poll::Ready(Err(ServerError::Connect(none)));
+                }
+                n => pos.advance(parts, n),
+            }
+        }
+    }
+
     /// `Ready(true)`: all written and flushed. `Ready(false)`: bytes arrived. `Pending`: both directions wait.
     fn poll_write_or_read(
         &mut self,
@@ -495,25 +543,8 @@ impl ServerConn {
         pos: &mut WritePos,
         want: usize,
     ) -> Poll<Result<bool, ServerError>> {
-        loop {
-            while pos.part < parts.len() && pos.offset == parts[pos.part].len() {
-                pos.part += 1;
-                pos.offset = 0;
-            }
-            let pending = parts.get(pos.part).map(|p| &p[pos.offset..]);
-            let step = match pending {
-                Some(rest) => Pin::new(&mut self.stream).poll_write(cx, rest),
-                None => Pin::new(&mut self.stream).poll_flush(cx).map_ok(|()| 0),
-            };
-            match step {
-                Poll::Ready(Ok(0)) if pending.is_some() => {
-                    return Poll::Ready(Err(ServerError::Connect(io::ErrorKind::WriteZero.into())));
-                }
-                Poll::Ready(Ok(n)) if pending.is_some() => pos.offset += n,
-                Poll::Ready(Ok(_)) => return Poll::Ready(Ok(true)),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(ServerError::Connect(e))),
-                Poll::Pending => break,
-            }
+        if let Poll::Ready(written) = self.poll_write(cx, parts, pos) {
+            return Poll::Ready(written.map(|()| true));
         }
         self.buf.reserve(want);
         let read = pin!(self.stream.read_buf(&mut self.buf)).poll(cx);

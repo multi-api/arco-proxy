@@ -34,6 +34,8 @@ struct Env {
     /// The role and the database share the name.
     name: String,
     pw: String,
+    /// The second pool, of [`setup_two`], and its password.
+    other: Option<(String, String)>,
     _permit: SemaphorePermit<'static>,
     _certs: TempDir,
 }
@@ -45,6 +47,13 @@ impl Env {
 
     async fn client(&self) -> RawClient {
         self.login().await.expect("log in through the proxy")
+    }
+
+    /// A client of the second pool.
+    async fn other(&self) -> RawClient {
+        let (name, pw) = self.other.as_ref().expect("a second pool");
+        let login = RawClient::connect(self.proxy.port, name, name, pw).await;
+        login.expect("log in through the proxy")
     }
 
     async fn socket(&self) -> TcpStream {
@@ -66,6 +75,15 @@ impl Env {
 /// Creates tenant `li_<test>` and starts a proxy with the `[node]` settings `node`, with client TLS if
 /// `client_tls`, and one pool of size 1 for it.
 async fn setup(test: &str, node: &str, client_tls: bool) -> Option<Env> {
+    setup_pools(test, node, client_tls, false).await
+}
+
+/// [`setup`] with a second tenant and its pool.
+async fn setup_two(test: &str, node: &str) -> Option<Env> {
+    setup_pools(test, node, false, true).await
+}
+
+async fn setup_pools(test: &str, node: &str, client_tls: bool, two: bool) -> Option<Env> {
     let Some(pg) = test_pg() else {
         skipped("ARCO_TEST_PG is not set");
         return None;
@@ -80,16 +98,27 @@ async fn setup(test: &str, node: &str, client_tls: bool) -> Option<Env> {
         String::new()
     };
     let upstream = pg.upstream("main", 10);
-    let toml = format!(
-        "[node]\n{node}\n{tls}\n{upstream}\n\
-         [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
-         pool_size = 1\n"
-    );
+    let pool = |name: &str, pw: &str| {
+        format!(
+            "[[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\n\
+             password = {{ value = \"{pw}\" }}\npool_size = 1\n"
+        )
+    };
+    let mut pools = pool(&name, &pw);
+    let mut other = None;
+    if two {
+        let name = format!("{name}_b");
+        let pw = create_tenant(&pg, &name).await;
+        pools += &pool(&name, &pw);
+        other = Some((name, pw));
+    }
+    let toml = format!("[node]\n{node}\n{tls}\n{upstream}\n{pools}");
     let proxy = spawn_proxy(Path::new(BIN), &toml).await;
     Some(Env {
         proxy,
         name,
         pw,
+        other,
         _permit: permit,
         _certs: certs,
     })
@@ -381,11 +410,11 @@ fn refusal(m: &Message) {
     assert_eq!(error_fields(m), ("53200".into(), OUT_OF_MEMORY.into()));
 }
 
-/// Four clients each buffer 20 MiB without a Sync under a 64 MiB limit: exactly one is refused, the others
+/// Four clients each buffer 20 MiB without a Sync under a limit whose half, their pool's share, is 64 MiB: exactly one is refused, the others
 /// complete, and everything is given back (one batch of 60 MiB fits afterwards).
 #[tokio::test]
 async fn memory_limit_refuses_with_53200() {
-    let Some(env) = setup("memory", "memory_limit = \"64MiB\"", false).await else {
+    let Some(env) = setup("memory", "memory_limit = \"128MiB\"", false).await else {
         return;
     };
     let frame = [big_parse("", 20)];
@@ -422,8 +451,8 @@ async fn memory_limit_refuses_with_53200() {
 
 /// While it is planned a statement is counted once, not in its batch and again in the store.
 #[tokio::test]
-async fn a_statement_of_most_of_the_limit_is_accepted() {
-    let Some(env) = setup("onestatement", "memory_limit = \"64MiB\"", false).await else {
+async fn a_statement_of_most_of_the_share_is_accepted() {
+    let Some(env) = setup("onestatement", "memory_limit = \"128MiB\"", false).await else {
         return;
     };
     let mut c = env.client().await;
@@ -452,11 +481,11 @@ async fn memory_used(http: u16) -> usize {
     line.expect("the metric").parse().expect("a number")
 }
 
-/// What `memory_limit` is for: whatever 50 clients of one pool send at once, the process grows by no more than the limit
-/// and a little for each. Those that do not fit are told so and go on.
+/// What `memory_limit` is for: whatever 50 clients of one pool send at once, the process grows by no more than the pool's
+/// share, half the limit, and a little for each. Those that do not fit are told so and go on.
 async fn crowd(test: &str, frames: Vec<Frame>, expected: &str) {
     const CLIENTS: usize = 50;
-    const LIMIT: usize = 64 * MIB;
+    const SHARE: usize = 64 * MIB;
     /// For the clients' small buffers, one reply buffer each, and what the allocator does not give back at once.
     const MARGIN: usize = 32 * MIB;
     if !Path::new("/proc/self/status").exists() {
@@ -464,7 +493,7 @@ async fn crowd(test: &str, frames: Vec<Frame>, expected: &str) {
     }
     let http = free_port();
     let node = format!(
-        "memory_limit = \"64MiB\"\nquery_wait_timeout = \"5m\"\n[http]\nlisten = \"127.0.0.1:{http}\""
+        "memory_limit = \"128MiB\"\nquery_wait_timeout = \"5m\"\n[http]\nlisten = \"127.0.0.1:{http}\""
     );
     let Some(env) = setup(test, &node, false).await else {
         return;
@@ -512,7 +541,7 @@ async fn crowd(test: &str, frames: Vec<Frame>, expected: &str) {
     );
     assert!(admitted > 0 && refused > 0, "{admitted} and {refused}");
     assert_eq!(memory_used(http).await, 0);
-    assert!(grown <= LIMIT + MARGIN, "grown by {grown} bytes");
+    assert!(grown <= SHARE + MARGIN, "grown by {grown} bytes");
 }
 
 #[tokio::test]
@@ -564,7 +593,7 @@ async fn copy_data_is_not_held() {
 
 #[tokio::test]
 async fn stored_statements_count_toward_the_limit() {
-    let Some(env) = setup("stored", "memory_limit = \"64MiB\"", false).await else {
+    let Some(env) = setup("stored", "memory_limit = \"128MiB\"", false).await else {
         return;
     };
     let frames = [big_parse("s", 20), sync()];
@@ -592,4 +621,71 @@ async fn stored_statements_count_toward_the_limit() {
         assert!(Instant::now() < deadline, "the bytes never came back");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// The tag and the length word of a message of 60 MiB, and nothing of its body.
+fn announcement(tag: u8) -> Vec<u8> {
+    [&[tag][..], &(60 * MIB as u32).to_be_bytes()].concat()
+}
+
+/// Whatever the clients of one pool announce, send or store, those of another pool get their queries, batches and large
+/// messages through.
+#[tokio::test]
+async fn one_pool_cannot_take_the_memory_of_the_others() {
+    let http = free_port();
+    let node = format!("memory_limit = \"256MiB\"\n[http]\nlisten = \"127.0.0.1:{http}\"");
+    let Some(env) = setup_two("share", &node).await else {
+        return;
+    };
+    let (mut a, mut b) = (env.client().await, env.other().await);
+    // The first two say they will send 60 MiB each, so they take their pool's share; the others are refused.
+    let mut silent = Vec::new();
+    for tag in *b"QPBQ" {
+        let mut c = env.client().await;
+        c.send_raw(&announcement(tag)).await;
+        silent.push(c);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while memory_used(http).await < 64 * MIB {
+        assert!(Instant::now() < deadline, "nothing was announced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let batch = [
+        parse("", "select 1", &[]),
+        bind("", "", &[]),
+        execute("", 0),
+        sync(),
+    ];
+    let large = [big_parse("s", 60), sync(), close(b'S', "s"), sync()];
+    let long_query = format!("select 1 /*{}*/", "x".repeat(60 * MIB));
+    assert_eq!(told(&b.exchange(&batch).await), "12DCZ []");
+    assert_eq!(told(&b.exchange(&large[..2]).await), "1Z []");
+    assert_eq!(told(&b.exchange(&large[2..]).await), "3Z []");
+    assert_eq!(told(&b.query(&long_query).await), "TDCZ []");
+    // The pool that has its share is refused what the others get.
+    let reply = a.exchange(&large[..2]).await;
+    assert_eq!(tags(&reply), "EZ");
+    refusal(&reply[0]);
+    drop(silent);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while memory_used(http).await != 0 {
+        assert!(Instant::now() < deadline, "the bytes never came back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Stored statements, which stay for as long as their clients like.
+    let mut holders = Vec::new();
+    for _ in 0..4 {
+        let mut c = env.client().await;
+        let reply = c.exchange(&[big_parse("s", 60), sync()]).await;
+        holders.push((tags(&reply), c));
+    }
+    assert_eq!(told(&b.exchange(&batch).await), "12DCZ []");
+    assert_eq!(told(&b.exchange(&large[..2]).await), "1Z []");
+    let stored = holders
+        .iter()
+        .map(|(tags, _)| &tags[..])
+        .collect::<Vec<_>>();
+    assert_eq!(stored, ["1Z", "1Z", "EZ", "EZ"]);
 }
