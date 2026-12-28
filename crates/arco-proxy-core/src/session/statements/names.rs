@@ -252,9 +252,48 @@ pub fn is_transaction_exit(sql: &[u8]) -> Option<bool> {
     Some(exit)
 }
 
+/// Whether statement text is a `ROLLBACK TO [SAVEPOINT]`.
+pub(crate) fn rolls_back_to(sql: &[u8]) -> bool {
+    let mut toks = statement(sql);
+    let mut next = || toks.next()?.ok();
+    if !next().is_some_and(|t| t.is("rollback")) {
+        return false;
+    }
+    let to = match next() {
+        Some(t) if t.is("work") || t.is("transaction") => next(),
+        t => t,
+    };
+    to.is_some_and(|t| t.is("to")) && toks.all(|t| t.is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_to_a_savepoint() {
+        for sql in [
+            "rollback to s",
+            "ROLLBACK TO SAVEPOINT \"S\";",
+            "rollback work to s",
+            "/* c */ Rollback Transaction To Savepoint s",
+        ] {
+            assert!(rolls_back_to(sql.as_bytes()), "{sql}");
+        }
+        for sql in [
+            "rollback",
+            "rollback work",
+            "abort",
+            "rollback and chain",
+            "commit",
+            "rollback; select 1 to",
+            "rollback /* to s */",
+            "rollback to s /* unterminated",
+            "",
+        ] {
+            assert!(!rolls_back_to(sql.as_bytes()), "{sql}");
+        }
+    }
 
     #[test]
     fn parse_deallocate_forms() {

@@ -36,7 +36,7 @@
 //! its record is never handed out, so what the session has is the client's, and becomes its record. Only what a `RESET`
 //! gave is the login value: the server names another source than the session, or it is the default, a `RESET` was the
 //! client's last statement of it that the proxy could read, and a `SET LOCAL` or a function that ran since hides it. A
-//! `ROLLBACK` goes back to what was last at the latest savepoint, or when the transaction began.
+//! `ROLLBACK` goes back to what was last when the transaction began, a `ROLLBACK TO` to what was at the latest savepoint.
 //! Any other may have a value that a function left there for another client, without a word. Of these the answer is
 //! evidence, not authority:
 //! - a name that the transaction did not touch keeps the value it had before;

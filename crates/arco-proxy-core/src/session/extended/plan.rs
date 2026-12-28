@@ -62,6 +62,8 @@ pub(crate) struct Slot {
     pub(super) set: Option<Arc<SetStmt>>,
     /// An `Execute` that was planned to leave no prepared statements: those in the maps came after it.
     pub(super) clears: bool,
+    /// For an `Execute`: what its statement does, as far as it was read.
+    pub(super) act: Act,
 }
 
 /// How to take back a change to the statement maps made while planning. Records taken before a `clear` that was not
@@ -239,6 +241,7 @@ pub(crate) fn refuse_batch(sqlstate: &str, message: &str) -> Plan {
         uses: None,
         set: None,
         clears: false,
+        act: Act::Other,
     });
     Plan {
         out: out.finish(),
@@ -260,6 +263,7 @@ fn probe(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &st
         uses: None,
         set: None,
         clears: false,
+        act: Act::Other,
     });
 }
 
@@ -274,6 +278,7 @@ fn refusal(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &
         uses: None,
         set: None,
         clears: false,
+        act: Act::Other,
     });
 }
 
@@ -396,11 +401,15 @@ impl<'a> Planner<'a> {
 
     /// The `Execute` just planned changes what the rest of the batch finds. Should it fail, that is undone with it.
     fn act(&mut self) {
-        match self.acts.next() {
-            Some(Act::ClearsStatements) => self.clear(),
+        let act = self.acts.next().copied().unwrap_or_default();
+        if let Some(slot) = self.slots.last_mut() {
+            slot.act = act;
+        }
+        match act {
+            Act::ClearsStatements => self.clear(),
             // Nothing to undo: if it fails, the rest is skipped.
-            Some(Act::EndsFailedBlock) => self.failed_tx = false,
-            Some(Act::Other) | None => {}
+            Act::EndsFailedBlock | Act::RollsBackTo => self.failed_tx = false,
+            Act::Other => {}
         }
     }
 
@@ -492,6 +501,7 @@ impl<'a> Planner<'a> {
             uses: None,
             set: None,
             clears: false,
+            act: Act::Other,
         });
     }
 
@@ -503,6 +513,7 @@ impl<'a> Planner<'a> {
             uses,
             set: None,
             clears: false,
+            act: Act::Other,
         });
     }
 

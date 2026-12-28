@@ -704,7 +704,8 @@ clients of the same (database, user) pool.
   or 64 KiB) runs, but the server connection is reset after that transaction, so the client loses
   the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and changed settings,
   and with a `SET` run through a cursor (portal) whose name is longer than 63 bytes, or that was opened while the
-  transaction had more than 1,024 portals of `SET`s, or 64 KiB of them with their names
+  transaction had more than 1,024 portals of `SET`s, or 64 KiB of them with their names. A `RESET` it cannot read, of a
+  parameter the client gave at login, followed by a `SET LOCAL` of it can leave the client with the server's default
 - **more than 1,024 `SET`s, or 64 KiB of them, in one transaction**: none of what it set is kept, and the server connection
   is reset after it. The client is told of the parameters that PostgreSQL reports. The same goes for a pipeline, up to its
   `Sync`: if it has more of them, nothing is kept of what is set by the transaction that passes the limit, or by a later

@@ -1873,11 +1873,77 @@ async fn a_set_to_an_unreported_default_after_a_reset_is_kept() {
     }
 }
 
+/// A `ROLLBACK` of the whole transaction undoes a `RESET` that came before a savepoint too, however it is sent; a
+/// `ROLLBACK TO` that savepoint does not.
+#[tokio::test]
+async fn a_rollback_undoes_a_reset_before_a_savepoint() {
+    let Some(env) = setup("rollbackall").await else {
+        return;
+    };
+    let mut wrong = Vec::new();
+    for (name, login, own, shown) in [
+        ("TimeZone", "Asia/Tokyo", "'UTC'", ["UTC", "Asia/Tokyo"]),
+        ("statement_timeout", "70001", "0", ["0", "70001ms"]),
+        ("app.tenant", "login", "''", ["", "login"]),
+    ] {
+        for reset in ["reset all".to_string(), format!("reset {name}")] {
+            let hidden = format!("set local {name} = {own}");
+            for (end, stands) in [
+                (&["savepoint s", "rollback"][..], false),
+                (&["savepoint s", "select 1/0", "rollback"], false),
+                (&["savepoint s", "select 1/0", "commit"], false),
+                (&["savepoint s", "rollback and chain", "commit"], false),
+                (&["savepoint s", "batch", "rollback", "select 1"], false),
+                (&["savepoint s", "rollback; select 1"], false),
+                (&["savepoint s", "rollback to s", "commit"], true),
+                (&["savepoint s", "batch", "rollback to s", "commit"], true),
+            ] {
+                let mut a = env.raw_with(&[(name, login)]).await.expect("log in");
+                a.query(&format!("set {name} = {own}")).await;
+                for sql in ["begin", &reset, &hidden, "select 1"] {
+                    a.query(sql).await;
+                }
+                let mut queries = end.split(|s| *s == "batch");
+                for sql in queries.next().unwrap() {
+                    a.query(sql).await;
+                }
+                if let Some(batch) = queries.next() {
+                    let mut frames: Vec<Frame> = Vec::new();
+                    for sql in batch {
+                        frames.extend([parse("", sql, &[]), bind("", "", &[]), execute("", 0)]);
+                    }
+                    frames.push(sync());
+                    a.exchange(&frames).await;
+                }
+                let seen = shown_value(&mut a, &format!("show {name}")).await;
+                if seen != shown[usize::from(stands)] {
+                    wrong.push(format!("{name}, {reset}, {end:?}: {seen:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// What the answer of the server leaves open is excused only if the server was seen to be asked, and in that order.
 #[test]
 fn nothing_is_excused_for_a_question_that_was_not_asked() {
-    use Event::{Local, Other, Reset, Savepoint, Set, Undo, UnreadReset};
-    let of = |p: usize, events: &[Event], asked: u32, shown: [&str; 2]| {
+    use Event::{Default, Local, Other, Reset, Savepoint, Set, Undo, UnreadReset};
+    let forms = Forms {
+        set: std::default::Default::default(),
+        called: std::default::Default::default(),
+    };
+    let reply = |tag: u8, payload: &'static [u8]| Message {
+        tag,
+        payload: payload.into(),
+    };
+    // `end`: the transaction ends with it, and what follows is another one, about nothing or about the parameter again.
+    let ended = |p: usize,
+                 events: &[Event],
+                 asked: u32,
+                 shown: [&str; 2],
+                 end: &'static [u8],
+                 again: bool| {
         let mut history = History {
             reported: [true, false, false, false],
             login: [true; 4],
@@ -1888,21 +1954,41 @@ fn nothing_is_excused_for_a_question_that_was_not_asked() {
         };
         history.start = history.base.clone();
         history.events[p] = events.to_vec();
-        history.over(false);
+        let replies = [reply(b'C', end), reply(b'Z', b"I")];
+        history.ran([&stmt("", Does::Nothing)], false, &replies, &forms);
+        if again {
+            history.tried[p].push(shown[1].into());
+            history.over(false);
+        }
         history.shown = shown.map(String::from);
         accepted(NAMES[p], &history)
+    };
+    let of = |p: usize, events: &[Event], asked: u32, shown: [&str; 2]| {
+        assert_eq!(ended(p, events, asked, shown, b"ROLLBACK\0", false), None);
+        assert_eq!(ended(p, events, asked, shown, b"COMMIT\0", true), None);
+        ended(p, events, asked, shown, b"COMMIT\0", false)
     };
     let (zone, timeout) = (["UTC", "Asia/Kolkata"], ["70001ms", "0"]);
     // The `SET` was dropped.
     for asked in [0, 1] {
         assert_eq!(of(1, &[Reset, Set(true)], asked, timeout), None);
     }
-    let undone = [Set(true), Reset, Savepoint, Other, Undo];
+    let undone = [Set(true), Savepoint, Reset, Savepoint, Other, Undo];
     assert_eq!(of(1, &undone, 0, timeout), None);
     assert!(of(1, &undone, 1, timeout).is_some());
     // The savepoint was before the `RESET`.
     let known = [Set(true), Savepoint, Reset, Other, Undo];
     assert_eq!(of(1, &known, 1, timeout), None);
+    // It was before the only one.
+    let stands = [Set(true), Reset, Savepoint, Other, Undo];
+    assert_eq!(of(1, &stands, 1, timeout), None);
+    let zone_kept = ["Asia/Kolkata", "UTC"];
+    assert!(of(0, &[Reset, Default], 0, zone_kept).is_some());
+    assert_eq!(
+        of(0, &[Savepoint, Reset, Default, Undo], 0, zone_kept),
+        None
+    );
+    assert_eq!(of(0, &[Default, Reset], 0, zone_kept), None);
     assert_eq!(of(0, &[UnreadReset, Local], 0, zone), None);
     assert!(of(0, &[UnreadReset, Local], 1, zone).is_some());
     assert_eq!(of(0, &[Local, UnreadReset], 1, zone), None);
@@ -2045,11 +2131,16 @@ struct History {
     questions: Arc<AtomicU32>,
     asked: u32,
     /// Of this transaction: the values that its `SET`s and `RESET`s give, run or not, and what ran, in order.
+    /// What a `ROLLBACK` of the whole transaction undoes is not among it: `settled` is how many of `events` it leaves.
     tried: [Vec<String>; 4],
     events: [Vec<Event>; 4],
-    /// Of the transactions the server was asked about: what cannot be told apart by its answer.
+    settled: [usize; 4],
+    /// Something was rolled back, or may have been.
+    undone: bool,
+    /// Of the last transaction that named the parameter, if the server was asked about it: what cannot be told apart by its
+    /// answer. The value it left stays until the next one that does.
     alike: [Alike; 4],
-    /// Of the transactions that were not rolled back: see [`default_by_function`].
+    /// The same, whether the server was asked or not: see [`default_by_function`].
     by_function: [bool; 4],
 }
 
@@ -2067,7 +2158,7 @@ enum Event {
     /// Anything else that can run a function.
     Other,
     Savepoint,
-    /// Statements before it are undone.
+    /// A `ROLLBACK TO`: statements before it are undone.
     Undo,
     /// They may be, by a procedure.
     Ended,
@@ -2086,14 +2177,20 @@ struct Alike {
     unread_reset: bool,
 }
 
-/// Whether a function gave the server's default after the client's last word, a `RESET`. PostgreSQL reports no change then:
-/// the proxy need not even ask.
+/// Whether a function gave the server's default after the client's last word, a `RESET`, and neither was rolled back.
+/// PostgreSQL reports no change then: the proxy need not even ask.
 fn default_by_function(events: &[Event]) -> bool {
     let word = |e: &Event| matches!(e, Event::Reset | Event::Set(_));
-    events
-        .iter()
-        .rposition(word)
-        .is_some_and(|i| events[i] == Event::Reset && events[i + 1..].contains(&Event::Default))
+    events.iter().rposition(word).is_some_and(|i| {
+        let mut after = events[i + 1..].iter().rev();
+        let undone = |e: &&Event| matches!(e, Event::Undo | Event::Ended);
+        // Of what is before the last of these nobody knows.
+        events[i] == Event::Reset
+            && after
+                .by_ref()
+                .take_while(|e| !undone(e))
+                .any(|e| *e == Event::Default)
+    })
 }
 
 impl Alike {
@@ -2106,9 +2203,10 @@ impl Alike {
         let hides = |e: &Event| matches!(e, Local | Other | Default);
         // The proxy cannot see it: a procedure did, or it takes a `ROLLBACK TO` to go back to a later savepoint than it did.
         let undone = |i: usize| {
+            let outer = events[..i].contains(&Savepoint);
             let savepoint = events[i + 1..].iter().position(|e| *e == Savepoint);
             after(i, &|e| *e == Ended)
-                || savepoint.is_some_and(|s| after(i + 1 + s, &|e| *e == Undo))
+                || (outer && savepoint.is_some_and(|s| after(i + 1 + s, &|e| *e == Undo)))
         };
         for (i, e) in events.iter().enumerate() {
             match e {
@@ -2228,6 +2326,13 @@ impl History {
         }
         for (s, tag) in statements.into_iter().zip(done(replies)) {
             self.event(s.does, tag, joined, forms);
+            self.undone |= tag == b"ROLLBACK" || s.does == Does::Ends;
+            match tag {
+                b"ROLLBACK" if s.does != Does::RollbackTo => self.undo_all(),
+                b"COMMIT" | b"DISCARD ALL" => self.settle(),
+                _ if s.does == Does::Ends => self.settle(),
+                _ => {}
+            }
             match tag {
                 // Also of a `COMMIT` after an error.
                 b"ROLLBACK" if s.does != Does::RollbackTo => {
@@ -2261,7 +2366,7 @@ impl History {
             Does::RollbackTo => (&all[..], Event::Undo),
             Does::Ends => (&all[..], Event::Ended),
             Does::Savepoint => (&all[..], Event::Savepoint),
-            _ if tag == b"ROLLBACK" => (&all[..], Event::Undo),
+            _ if tag == b"ROLLBACK" => return,
             Does::Set(p, v) if joined => match default(p, v) {
                 true => (&all[p..=p], Event::Default),
                 false => return,
@@ -2288,11 +2393,27 @@ impl History {
         }
     }
 
+    /// What ran is committed, or may be.
+    fn settle(&mut self) {
+        self.settled = self.events.each_ref().map(Vec::len);
+    }
+
+    fn undo_all(&mut self) {
+        for (events, settled) in self.events.iter_mut().zip(self.settled) {
+            events.truncate(settled);
+        }
+    }
+
     /// The server is outside a transaction, and the connection goes back. An implicit transaction with an error in it is
     /// rolled back.
     fn over(&mut self, failed: bool) {
         if failed {
             self.given = self.begun.clone();
+            self.undo_all();
+        }
+        for p in (0..4).filter(|p| !self.tried[*p].is_empty()) {
+            self.alike[p] = Alike::default();
+            self.by_function[p] = false;
         }
         self.asks |= self.resets && self.touched.contains(&true);
         let questions = self.questions.load(Ordering::SeqCst);
@@ -2305,17 +2426,17 @@ impl History {
                         .any(|v| same(p, v, &self.default[p]));
                 self.alike[p].note(&self.events[p], default, p == TENANT, self.reported[p]);
                 let tried = |v: &&String| self.tried[p].iter().any(|t| same(p, t, v));
-                let undone = |e: &Event| matches!(e, Event::Undo | Event::Ended);
-                if failed || self.events[p].iter().any(undone) {
+                if failed || self.undone {
                     let left = self.given.left[p].iter().filter(tried).cloned();
                     self.alike[p].left.extend(left);
                 }
             }
         }
         for p in 0..4 {
-            self.by_function[p] |= !failed && default_by_function(&self.events[p]);
+            self.by_function[p] |= default_by_function(&self.events[p]);
         }
-        (self.tried, self.events) = Default::default();
+        (self.tried, self.events, self.settled) = Default::default();
+        self.undone = false;
         if self.asks {
             // Whatever gave it, the client has the value that a reported parameter it named has.
             for p in (0..4).filter(|p| self.touched[*p] && self.reported[*p]) {

@@ -7,7 +7,7 @@ use bytes::{Bytes, BytesMut};
 use super::plan::Plan;
 use super::plan::{Expect, Kind, Slot, Undo, undo};
 use crate::protocol::{Message, write_message};
-use crate::session::params::SetStmt;
+use crate::session::params::{Act, SetStmt};
 use crate::session::startup::{MAX_SHOWN_NAME, truncate};
 use crate::session::statements::{ClientStatements, ServerStatements, StatementId, split_cstr};
 
@@ -235,6 +235,11 @@ impl Replies {
     /// What the statement of the `Execute` whose replies come next does to session parameters.
     pub(crate) fn head_set(&self) -> Option<&Arc<SetStmt>> {
         self.slots.front().and_then(|s| s.set.as_ref())
+    }
+
+    /// What that statement does, as far as it was read.
+    pub(crate) fn head_act(&self) -> Act {
+        self.slots.front().map_or(Act::Other, |s| s.act)
     }
 
     /// The statement whose replies come next completed; `cleared`: and left no prepared statements. To be called before

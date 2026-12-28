@@ -42,6 +42,10 @@ pub(crate) struct SessionParams {
     failed: bool,
     /// A savepoint was created in the current transaction block.
     savepoint: bool,
+    /// What the simple Query in hand does, up to its first CommandComplete: its first statement does it.
+    query_act: Act,
+    /// The last word of the transaction so far was a `ROLLBACK` that was not read: it was taken for one to a savepoint.
+    unread_rollback: bool,
     /// The simple Query being relayed.
     query: Option<Arc<SetStmt>>,
     /// The unnamed prepared statement of this transaction, classified. The next one may find another client's: a `SET` run
@@ -107,6 +111,8 @@ impl SessionParams {
             too_many: false,
             failed: false,
             savepoint: false,
+            query_act: Act::Other,
+            unread_rollback: false,
             query: None,
             unnamed: None,
             unnamed_ours: false,
@@ -370,6 +376,10 @@ impl SessionParams {
     /// A simple Query is about to be relayed.
     pub(crate) fn start_query(&mut self, sql: &[u8]) {
         self.query = classify_bytes(sql).map(Arc::new);
+        self.query_act = match self.query {
+            Some(_) => Act::Other,
+            None => Act::of(sql),
+        };
         if let Some(stmt) = &self.query {
             self.touched.add(stmt);
         }
@@ -380,7 +390,11 @@ impl SessionParams {
         // Of a query of several statements none is known, nor any name.
         let unread = || SetStmt::Unreadable.record();
         let stmt = sets(msg).then(|| self.query.clone().unwrap_or_else(unread));
-        self.on_reply(msg, server, stmt);
+        let act = match msg.tag {
+            b'C' => std::mem::take(&mut self.query_act),
+            _ => Act::Other,
+        };
+        self.on_reply(msg, server, stmt, act);
     }
 
     /// A server message of an extended-protocol batch; call before `replies` takes it.
@@ -395,7 +409,7 @@ impl SessionParams {
         } else {
             None
         };
-        self.on_reply(msg, server, stmt);
+        self.on_reply(msg, server, stmt, replies.head_act());
     }
 
     /// Classifies what each `Execute` of `reqs` runs, in order, from the `Parse` behind its portal. Notes whether anything
@@ -608,8 +622,14 @@ impl SessionParams {
     }
 
     /// `stmt`: what the statement that a CommandComplete `SET`/`RESET` answers does; `None` if it ran through a portal
-    /// that is not remembered.
-    fn on_reply(&mut self, msg: &Message, server: &mut ServerSession, stmt: Option<Arc<SetStmt>>) {
+    /// that is not remembered. `act`: what the statement does, as far as its text was read.
+    fn on_reply(
+        &mut self,
+        msg: &Message,
+        server: &mut ServerSession,
+        stmt: Option<Arc<SetStmt>>,
+        act: Act,
+    ) {
         match msg.tag {
             b'C' => {
                 match command_tag(msg) {
@@ -626,6 +646,7 @@ impl SessionParams {
                         }
                         Some(stmt) => {
                             self.touched.ran(&stmt);
+                            self.unread_rollback = false;
                             if self.hold(stmt) {
                                 return;
                             }
@@ -641,12 +662,18 @@ impl SessionParams {
                     // Triggers put off until now may have run, and with `AND CHAIN` more may follow.
                     b"COMMIT" => {
                         self.mixed = true;
-                        self.touched.mark();
+                        self.touched.committed();
+                        self.unread_rollback = false;
                         self.commit(server);
                     }
                     b"ROLLBACK" => {
-                        self.touched.back_to_mark();
                         // A ROLLBACK TO SAVEPOINT has the same tag and leaves the block open.
+                        if act == Act::EndsFailedBlock || !self.savepoint {
+                            self.touched.back_to_begin();
+                        } else {
+                            self.touched.back_to_savepoint();
+                            self.unread_rollback = act != Act::RollsBackTo;
+                        }
                         if self.savepoint {
                             self.lose_held(server);
                         }
@@ -654,7 +681,7 @@ impl SessionParams {
                     }
                     b"SAVEPOINT" => {
                         self.savepoint = true;
-                        self.touched.mark();
+                        self.touched.savepoint();
                     }
                     b"PREPARE TRANSACTION" => {
                         self.lose_held(server);
@@ -667,7 +694,7 @@ impl SessionParams {
                         self.before = None;
                         self.told_before = None;
                         self.touched.ran(&SetStmt::ResetAll);
-                        self.touched.mark();
+                        self.touched.committed();
                         self.doubt = false;
                         self.unreadable = false;
                         server.state = ParamState::default();
@@ -701,8 +728,10 @@ impl SessionParams {
                 self.settle();
                 if msg.payload.first() == Some(&b'I') {
                     // The transaction ended: an implicit one commits unless it failed.
+                    if self.failed || self.unread_rollback {
+                        self.touched.back_to_begin();
+                    }
                     if self.failed {
-                        self.touched.back_to_mark();
                         self.roll_back(server);
                     } else {
                         self.commit(server);
@@ -714,6 +743,7 @@ impl SessionParams {
                 }
                 self.failed = false;
                 self.mixed = false;
+                self.unread_rollback = false;
             }
             _ => {}
         }

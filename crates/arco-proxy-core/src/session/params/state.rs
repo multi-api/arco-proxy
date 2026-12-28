@@ -113,11 +113,12 @@ pub(super) struct Given {
     order: Order,
 }
 
-/// What ran last for a parameter: now, and when a `ROLLBACK` goes back to.
+/// What ran last for a parameter: now, at the latest savepoint, and when the transaction began.
 #[derive(Default, Clone, Copy)]
 struct Order {
     last: Last,
-    marked: Last,
+    savepoint: Last,
+    begun: Last,
 }
 
 /// The statement that came last for a parameter.
@@ -188,14 +189,25 @@ impl Touched {
         }
     }
 
-    /// A `ROLLBACK` goes back to here: a savepoint, or a transaction that was committed.
-    pub(super) fn mark(&mut self) {
-        self.order_mut().for_each(|o| o.marked = o.last);
+    pub(super) fn savepoint(&mut self) {
+        self.order_mut().for_each(|o| o.savepoint = o.last);
+    }
+
+    /// What ran is committed: no `ROLLBACK` undoes it.
+    pub(super) fn committed(&mut self) {
+        self.order_mut()
+            .for_each(|o| (o.savepoint, o.begun) = (o.last, o.last));
     }
 
     /// Of several savepoints it is taken to be the last one: which one it was is not known.
-    pub(super) fn back_to_mark(&mut self) {
-        self.order_mut().for_each(|o| o.last = o.marked);
+    pub(super) fn back_to_savepoint(&mut self) {
+        self.order_mut().for_each(|o| o.last = o.savepoint);
+    }
+
+    /// The whole transaction is rolled back.
+    pub(super) fn back_to_begin(&mut self) {
+        self.order_mut()
+            .for_each(|o| (o.last, o.savepoint) = (o.begun, o.begun));
     }
 
     fn order_mut(&mut self) -> impl Iterator<Item = &mut Order> {

@@ -975,8 +975,8 @@ fn a_statement_bound_but_not_run_counts() {
     );
     assert_eq!(asked(&p), ["x.a"]);
     // Also when the batch fails before it could run.
-    p.on_reply(&err(), &mut srv, None);
-    p.on_reply(&rfq(b'E'), &mut srv, None);
+    p.on_reply(&err(), &mut srv, None, Act::Other);
+    p.on_reply(&rfq(b'E'), &mut srv, None, Act::Other);
     assert_eq!(asked(&p), ["x.a"]);
 }
 
@@ -1167,6 +1167,48 @@ fn a_reset_is_hidden_by_what_ran_after_it() {
             ],
             true,
         ),
+        // The whole transaction, whatever savepoint there was.
+        (
+            &[
+                ("reset timezone", "RESET"),
+                ("select f()", "SELECT 1"),
+                ("savepoint s", "SAVEPOINT"),
+                ("rollback", "ROLLBACK"),
+            ],
+            false,
+        ),
+        (
+            &[
+                ("reset all", "RESET"),
+                ("select f()", "SELECT 1"),
+                ("savepoint s", "SAVEPOINT"),
+                ("abort and chain", "ROLLBACK"),
+                ("select f()", "SELECT 1"),
+            ],
+            false,
+        ),
+        // A COMMIT of a failed block.
+        (
+            &[
+                ("reset all", "RESET"),
+                ("select f()", "SELECT 1"),
+                ("savepoint s", "SAVEPOINT"),
+                ("commit", "ROLLBACK"),
+            ],
+            false,
+        ),
+        // But not what was committed before it.
+        (
+            &[
+                ("reset all", "RESET"),
+                ("select f()", "SELECT 1"),
+                ("commit and chain", "COMMIT"),
+                ("set timezone = 'utc'", "SET"),
+                ("savepoint s", "SAVEPOINT"),
+                ("rollback", "ROLLBACK"),
+            ],
+            true,
+        ),
     ] {
         let mut p = SessionParams::new(ParamState::default());
         let mut srv = ServerSession::default();
@@ -1184,13 +1226,41 @@ fn a_reset_is_hidden_by_what_ran_after_it() {
         }
         for (sql, tag) in steps {
             let stmt = classify_bytes(sql.as_bytes()).map(Arc::new);
-            p.on_reply(&cc(tag), &mut srv, stmt);
+            p.on_reply(&cc(tag), &mut srv, stmt, Act::of(sql.as_bytes()));
         }
         assert_eq!(
             p.touched.reset_masked("timezone"),
             masked,
             "batch {steps:?}"
         );
+    }
+}
+
+/// Which ROLLBACK it was cannot always be read: then it was one of the whole transaction if there is none afterwards, unless
+/// something was committed meanwhile.
+#[test]
+fn a_rollback_that_was_not_read_is_told_by_the_status() {
+    for (tags, status, masked) in [
+        (&["ROLLBACK"][..], b'I', false),
+        (&["ROLLBACK", "SELECT 1"], b'I', false),
+        (&["ROLLBACK"], b'T', true),
+        (&["ROLLBACK", "COMMIT"], b'I', true),
+    ] {
+        let mut p = SessionParams::new(ParamState::default());
+        let mut srv = ServerSession::default();
+        for (sql, tag) in [
+            ("begin", "BEGIN"),
+            ("reset x.a", "RESET"),
+            ("select f()", "SELECT 1"),
+            ("savepoint s", "SAVEPOINT"),
+        ] {
+            run(&mut p, &mut srv, sql, &[cc(tag), rfq(b'T')]);
+        }
+        for tag in tags {
+            p.on_reply(&cc(tag), &mut srv, None, Act::Other);
+        }
+        p.on_reply(&rfq(status), &mut srv, None, Act::Other);
+        assert_eq!(p.touched.reset_masked("x.a"), masked, "{tags:?}");
     }
 }
 
@@ -1201,11 +1271,11 @@ fn a_reset_in_a_batch_that_failed_is_undone() {
     let mut srv = ServerSession::default();
     let reset = Arc::new(classify_bytes(b"reset x.a").unwrap());
     p.touched.add(&reset);
-    p.on_reply(&cc("RESET"), &mut srv, Some(reset));
+    p.on_reply(&cc("RESET"), &mut srv, Some(reset), Act::Other);
     assert!(p.touched.reset_last("x.a"));
     p.doubt = true;
-    p.on_reply(&err(), &mut srv, None);
-    p.on_reply(&rfq(b'I'), &mut srv, None);
+    p.on_reply(&err(), &mut srv, None, Act::Other);
+    p.on_reply(&rfq(b'I'), &mut srv, None, Act::Other);
     assert!(!p.touched.reset_last("x.a"));
 }
 
