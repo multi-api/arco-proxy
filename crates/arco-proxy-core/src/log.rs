@@ -101,6 +101,13 @@ pub fn event(level: Level, name: &'static str, fields: &[(&'static str, Value<'_
     }
 }
 
+/// Lines dropped so far because the output was not read.
+pub fn dropped() -> u64 {
+    LOGGER
+        .get()
+        .map_or(0, |logger| logger.channel.lock().dropped_total)
+}
+
 /// Waits up to `limit` for the queued lines to be written. Returns whether they all were.
 pub fn flush(limit: Duration) -> bool {
     LOGGER.get().is_none_or(|logger| logger.flush(limit))
@@ -109,7 +116,9 @@ pub fn flush(limit: Duration) -> bool {
 #[derive(Default)]
 struct Queue {
     lines: VecDeque<String>,
+    /// Lines dropped since the last `log_dropped` was written, and in all.
     dropped: u64,
+    dropped_total: u64,
     /// The writer holds lines it took from the queue.
     writing: bool,
     closed: bool,
@@ -156,6 +165,7 @@ impl Logger {
             queue.lines.push_back(line);
         } else {
             queue.dropped += 1;
+            queue.dropped_total += 1;
         }
         drop(queue);
         self.channel.queued.notify_one();
@@ -516,6 +526,7 @@ mod tests {
             .map(|l| l[3].1.parse::<usize>().unwrap())
             .sum();
         assert_eq!(written + dropped, 3 * MAX_QUEUED);
+        assert_eq!(logger.channel.lock().dropped_total, dropped as u64);
     }
 
     #[tokio::test(start_paused = true)]

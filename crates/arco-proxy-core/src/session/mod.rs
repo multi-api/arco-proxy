@@ -81,13 +81,14 @@ use crate::protocol::{
     parameter_status, ready_for_query, write_message,
 };
 use crate::server::{Outgoing, ServerConn, ServerError, WritePos};
+use crate::stats::{self, Refusal};
 use events::Events;
 use extended::{Event, IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Replies, Request};
 use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams, SetStmt};
 use statements::{
     ClientStatements, Deallocate, StatementId, StatementKey, parse_deallocate, touches_server_names,
 };
-use stream::{ClientStream, FrontendReader};
+use stream::{Counted, FrontendReader};
 
 /// Bound on the ROLLBACK sent for a client that left inside a transaction; past it the connection is closed.
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -205,6 +206,7 @@ pub struct Shared<C: Connector> {
     clients: Arc<AtomicUsize>,
     /// `memory_limit`: unsynced batches and stored statements of every client.
     memory: Budget,
+    pub(crate) stats: Arc<stats::Node>,
     events: Events,
     /// Connections being served, from their first step until their last line is in the log.
     serving: Arc<AtomicUsize>,
@@ -231,6 +233,7 @@ impl<C: Connector> Shared<C> {
         })?;
         let cancels = CancelRegistry::new(config.node.cancel_permits_per_pool);
         let memory = Budget::new(config.node.memory_limit);
+        let stats = Arc::new(stats::Node::new());
         let cfg = config.clone();
         // Each verifier is derived once, so a pool's salt is stable for the life of the process.
         let verifiers = tokio::task::spawn_blocking(move || {
@@ -254,7 +257,8 @@ impl<C: Connector> Shared<C> {
             unauthenticated: Arc::default(),
             clients: Arc::default(),
             memory,
-            events: Events::default(),
+            events: Events::new(stats.clone()),
+            stats,
             serving: Arc::default(),
             shutdown: watch::channel(false).0,
         })
@@ -271,7 +275,7 @@ impl<C: Connector> Shared<C> {
     pub fn admit(&self, peer: SocketAddr) -> Option<Unauthenticated> {
         let max = self.config.node.max_unauthenticated;
         let Some(place) = Place::take(&self.unauthenticated, max) else {
-            self.events.refused("max_unauthenticated", peer);
+            self.events.refused(Refusal::MaxUnauthenticated, peer);
             return None;
         };
         Some(Unauthenticated {
@@ -293,6 +297,10 @@ impl<C: Connector> Shared<C> {
     /// Bytes of client data reserved against `memory_limit`.
     pub fn memory_used(&self) -> usize {
         self.memory.used()
+    }
+
+    pub(crate) fn memory_limit(&self) -> usize {
+        self.memory.limit()
     }
 
     /// Logs the counts that the rate limits of repeated events are holding back: those whose window has ended, or
@@ -352,21 +360,6 @@ impl<C: Connector<Conn = ServerConn>> Shared<C> {
             .unwrap_or_else(PoisonError::into_inner)
             .get(key)
             .map(|p| p.params.clone())
-    }
-
-    /// The ParameterStatus values to show a new client of `pool`. If the pool has never connected, one connection
-    /// is checked out (and opened) to learn them, then released.
-    async fn client_params(
-        &self,
-        pool: &Arc<Pool<C>>,
-    ) -> Result<Vec<(String, String)>, CheckoutError> {
-        if let Some(p) = self.cached_params(pool.key()) {
-            return Ok(p);
-        }
-        let conn = pool.checkout(self.config.node.query_wait_timeout).await?;
-        self.note_params(&conn);
-        conn.release();
-        Ok(self.cached_params(pool.key()).unwrap_or_default())
     }
 }
 
@@ -435,7 +428,7 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let _serving = Place::take(&shared.serving, usize::MAX);
     let mut pool = None;
     let result = session(stream, peer, &shared, admitted, &mut pool).await;
-    shared.events.client_ended(peer, pool.as_ref(), &result);
+    shared.events.client_ended(peer, pool.as_deref(), &result);
     result
 }
 
@@ -445,9 +438,10 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
     peer: SocketAddr,
     shared: &Arc<Shared<impl Connector<Conn = ServerConn>>>,
     admitted: Unauthenticated,
-    pool: &mut Option<PoolKey>,
+    pool: &mut Option<Arc<stats::Pool>>,
 ) -> Result<(), SessionError> {
-    let deadline = admitted.since + shared.config.node.startup_timeout;
+    let accepted = admitted.since;
+    let deadline = accepted + shared.config.node.startup_timeout;
     let login = tokio::time::timeout_at(deadline, startup::login(stream, peer, shared, admitted))
         .await
         .map_err(|_| SessionError::StartupTimeout)??;
@@ -455,12 +449,16 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         return Ok(());
     };
     let place = login.place;
-    *pool = Some(login.pool.key().clone());
+    let counters = login.pool.counters().clone();
+    *pool = Some(counters.clone());
     shared.events.client_connected(peer, login.pool.key());
+    let tls = login.stream.is_tls();
+    let client = Arc::new(stats::Client::new(counters.clone(), peer, tls, accepted));
+    let cancel: CancelKey = shared.cancels.register(login.key_len, client.clone());
 
     let startup_params = params::startup_state(&login.params);
     let mut session = Session {
-        stream: login.stream,
+        stream: Counted::new(login.stream, counters),
         reader: login.reader,
         out: BytesMut::new(),
         shared: shared.clone(),
@@ -475,25 +473,24 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         unsynced: false,
         poisoned: false,
         params: SessionParams::new(startup_params.clone().unwrap_or_default()),
-        cancel_pid: 0,
+        cancel_pid: cancel.pid(),
+        client,
         peer,
     };
     if let Err(message) = startup_params {
-        shared.events.refused("protocol", peer);
+        shared.events.refused(Refusal::Protocol, peer);
         session.farewell("0A000", message).await;
         return Err(SessionError::Refused(message));
     }
     let params = if session.params.has_startup() {
         session.login_params().await?
     } else {
-        match shared.client_params(&session.pool).await {
+        match session.pool_params().await {
             Ok(p) => p,
             Err(e) => return Err(session.login_checkout_failed(e).await),
         }
     };
     session.params.told_at_login(&params);
-    let cancel: CancelKey = shared.cancels.register(login.key_len);
-    session.cancel_pid = cancel.pid();
     for (name, value) in &params {
         session
             .out
@@ -511,7 +508,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
 }
 
 struct Session<S, C: Connector> {
-    stream: ClientStream<S>,
+    stream: Counted<S>,
     reader: FrontendReader,
     /// Bytes waiting to be written to the client.
     out: BytesMut,
@@ -537,8 +534,10 @@ struct Session<S, C: Connector> {
     poisoned: bool,
     /// The client's session parameters, replayed on each connection it checks out.
     params: SessionParams,
-    /// The client's cancel pid, linked to the held connection (0 before it is issued: never registered).
+    /// The client's cancel pid, linked to the held connection.
     cancel_pid: i32,
+    /// What snapshots show of the client.
+    client: Arc<stats::Client>,
     peer: SocketAddr,
 }
 
@@ -741,13 +740,45 @@ where
         .await;
     }
 
+    /// Takes a connection from the pool. The client is shown as waiting meanwhile, and then as holding it: whoever
+    /// gives it back says when the client is idle again.
+    async fn take_connection(&mut self) -> Result<Checkout<C>, CheckoutError> {
+        let limit = self.shared.config.node.query_wait_timeout;
+        let start = Instant::now();
+        self.client.waiting(start);
+        let taken = self.pool.checkout_from(start, limit).await;
+        match &taken {
+            Ok(conn) => self.client.active(conn.since()),
+            Err(_) => self.client.idle(Instant::now()),
+        }
+        taken
+    }
+
+    /// The ParameterStatus values to show a new client that sets none. If the pool has never connected, one connection
+    /// is checked out (and opened) to learn them, then released.
+    async fn pool_params(&mut self) -> Result<Vec<(String, String)>, CheckoutError> {
+        if let Some(p) = self.shared.cached_params(self.pool.key()) {
+            return Ok(p);
+        }
+        let conn = self.take_connection().await?;
+        self.shared.note_params(&conn);
+        self.client.idle(conn.release());
+        Ok(self
+            .shared
+            .cached_params(self.pool.key())
+            .unwrap_or_default())
+    }
+
+    /// The held connection, whose transaction is over or will be with the connection.
+    fn end_transaction(&mut self) -> Option<Checkout<C>> {
+        let conn = self.checkout.take()?;
+        self.pool.counters().transactions.inc();
+        Some(conn)
+    }
+
     /// Takes a connection from the pool. On a wait timeout writes `ERROR 53300` (nothing else) and returns false.
     async fn checkout(&mut self) -> Result<bool, SessionError> {
-        match self
-            .pool
-            .checkout(self.shared.config.node.query_wait_timeout)
-            .await
-        {
+        match self.take_connection().await {
             Ok(conn) => {
                 self.shared.note_params(&conn);
                 self.checkout = Some(conn);
@@ -758,7 +789,7 @@ where
                 Ok(true)
             }
             Err(CheckoutError::WaitTimeout) => {
-                self.shared.events.wait_timeout(self.pool.key());
+                self.shared.events.wait_timeout(self.pool.counters());
                 self.out
                     .extend_from_slice(&error_response("ERROR", "53300", NO_CONNECTION));
                 Ok(false)
@@ -794,11 +825,7 @@ where
     /// its reported values are what the client is told at login. A rejected replay closes the client as at
     /// checkout. No client statement runs here, so no cancel link is needed.
     async fn login_params(&mut self) -> Result<Vec<(String, String)>, SessionError> {
-        let mut conn = match self
-            .pool
-            .checkout(self.shared.config.node.query_wait_timeout)
-            .await
-        {
+        let mut conn = match self.take_connection().await {
             Ok(c) => c,
             Err(e) => return Err(self.login_checkout_failed(e).await),
         };
@@ -810,7 +837,7 @@ where
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                put_back(conn).await;
+                self.client.idle(put_back(conn).await);
                 Ok(reported)
             }
             Err(e) => self.replay_failed(conn, e).await.map(|()| Vec::new()),
@@ -821,7 +848,7 @@ where
     async fn login_checkout_failed(&mut self, e: CheckoutError) -> SessionError {
         match e {
             CheckoutError::WaitTimeout => {
-                self.shared.events.wait_timeout(self.pool.key());
+                self.shared.events.wait_timeout(self.pool.counters());
                 self.farewell("53300", NO_CONNECTION).await;
                 SessionError::Server("no server connection available")
             }
@@ -834,10 +861,10 @@ where
     }
 
     fn connect_failed(&self, e: &ServerError) {
-        let pool = self.pool.config();
+        let upstream = &self.pool.config().upstream;
         self.shared
             .events
-            .connect_failed(&pool.key, &pool.upstream, e);
+            .connect_failed(self.pool.counters(), upstream, e);
     }
 
     /// The replay failed on `conn` (no longer held): always an error. A server that rejected it gets the
@@ -849,11 +876,12 @@ where
     ) -> Result<(), SessionError> {
         let ServerError::Fatal { sqlstate } = e else {
             conn.discard();
+            self.client.idle(Instant::now());
             return self.server_lost().await;
         };
         conn.session_mut().mark_dirty();
-        put_back(conn).await;
-        self.shared.events.refused("protocol", self.peer);
+        self.client.idle(put_back(conn).await);
+        self.shared.events.refused(Refusal::Protocol, self.peer);
         let valid = sqlstate.len() == 5 && sqlstate.bytes().all(|c| c.is_ascii_alphanumeric());
         self.farewell(if valid { &sqlstate } else { "XX000" }, PARAMS_REJECTED)
             .await;
@@ -878,6 +906,7 @@ where
         self.params.start_query(sql);
         let mut framed = BytesMut::with_capacity(5 + msg.payload.len());
         write_message(&mut framed, b'Q', &msg.payload);
+        self.pool.counters().queries.inc();
         let conn = self.checkout.as_mut().expect("checked out above");
         if conn.send(&framed).await.is_err() {
             return self.server_lost().await;
@@ -957,6 +986,7 @@ where
                     if conn.tx_status() == b'I' {
                         return self.release_and_flush().await;
                     }
+                    self.client.in_transaction();
                     return self.flush_or_drop().await;
                 }
                 b'G' => {
@@ -1089,6 +1119,8 @@ where
             failed_tx,
         );
         plan.tag_executes(&sets);
+        // Here and not where a batch is sent: it may be sent twice.
+        self.pool.counters().queries.add(plan.queries);
         if !fresh || plan.described.is_empty() || !extended::repeatable(&reqs) {
             drop(reqs);
             return self.send_plan(plan, memory).await;
@@ -1152,6 +1184,7 @@ where
         let mut plan = extended::plan(&reqs, &mut self.statements, conn.statements_mut(), false);
         plan.tag_executes(&sets);
         drop(reqs);
+        self.pool.counters().reprepared.inc();
         self.send_plan(plan, memory).await
     }
 
@@ -1295,6 +1328,7 @@ where
         if let Some(retry) = &mut self.retry {
             let server = conn.statements_mut();
             if let Some(statement) = self.replies.stale(&msg, &mut self.statements, server) {
+                self.pool.counters().stale_statements.inc();
                 retry.stale = Some(Stale {
                     statement,
                     error: msg,
@@ -1318,6 +1352,9 @@ where
         );
         if self.replies.take_poisoned() {
             self.poisoned = true;
+        }
+        if self.replies.take_stale_reported() {
+            self.pool.counters().stale_statements.inc();
         }
         if !self.replies.armed() {
             self.retry = None;
@@ -1352,6 +1389,7 @@ where
                 if conn.tx_status() == b'I' {
                     self.release_and_flush().await?;
                 } else {
+                    self.client.in_transaction();
                     self.flush_or_drop().await?;
                 }
                 Ok(false)
@@ -1445,7 +1483,9 @@ where
     /// and ReadyForQuery(I) (true: no transaction survives the closed connection). A client that was inside one
     /// has lost it, so it gets `FATAL 0A000` and is closed rather than be told it is idle.
     async fn refuse_copy_both(&mut self, in_transaction: bool) -> Result<(), SessionError> {
-        self.shared.events.server_lost(self.pool.key(), "copy_both");
+        self.shared
+            .events
+            .server_lost(self.pool.counters(), "copy_both");
         self.drop_connection();
         if in_transaction {
             self.farewell("0A000", COPY_BOTH_UNSUPPORTED).await;
@@ -1460,10 +1500,11 @@ where
     fn drop_connection(&mut self) {
         self.poisoned = false;
         self.params.forget_transaction();
-        if let Some(c) = self.checkout.take() {
+        if let Some(c) = self.end_transaction() {
             // Closed, so no one else can get this backend: no need to wait for cancels in flight.
             drop(self.shared.cancels.unlink(self.cancel_pid));
             c.discard();
+            self.client.idle(Instant::now());
         }
     }
 
@@ -1496,21 +1537,23 @@ where
     /// in flight to it have completed, or closes it if they do not within 2 s or if its prepared statements are out of
     /// step with the proxy's record or went stale.
     async fn release(&mut self) {
-        let Some(conn) = self.checkout.take() else {
+        let Some(conn) = self.end_transaction() else {
             return;
         };
         let unlinked = self.shared.cancels.unlink(self.cancel_pid);
         if std::mem::take(&mut self.poisoned) {
             self.shared
                 .events
-                .server_lost(self.pool.key(), "statements_changed");
+                .server_lost(self.pool.counters(), "statements_changed");
             conn.discard();
         } else if unlinked.settled().await {
-            put_back(conn).await;
+            self.client.idle(put_back(conn).await);
+            return;
         } else {
             // A cancel of this client may still land on it: nobody else may get it.
             conn.discard();
         }
+        self.client.idle(Instant::now());
     }
 
     async fn server_lost(&mut self) -> Result<(), SessionError> {
@@ -1519,7 +1562,7 @@ where
 
     /// Closes the held connection for `reason`; the client gets FATAL and its session ends.
     async fn lose_server(&mut self, reason: &'static str) -> Result<(), SessionError> {
-        self.shared.events.server_lost(self.pool.key(), reason);
+        self.shared.events.server_lost(self.pool.counters(), reason);
         self.drop_connection();
         self.farewell("08006", SERVER_LOST).await;
         Err(SessionError::Server("the server connection was lost"))
@@ -1529,14 +1572,14 @@ where
     /// A connection still in a transaction is rolled back and returned only if that brings it back to idle; otherwise
     /// it is closed.
     async fn end(&mut self) {
-        let Some(mut conn) = self.checkout.take() else {
+        let Some(mut conn) = self.end_transaction() else {
             return;
         };
         let unlinked = self.shared.cancels.unlink(self.cancel_pid);
         if std::mem::take(&mut self.poisoned) {
             self.shared
                 .events
-                .server_lost(self.pool.key(), "statements_changed");
+                .server_lost(self.pool.counters(), "statements_changed");
             conn.discard();
             return;
         }
@@ -1563,11 +1606,11 @@ where
             }
         }
         if conn.tx_status() == b'I' {
-            put_back(conn).await;
+            self.client.idle(put_back(conn).await);
             return;
         }
         match tokio::time::timeout(ROLLBACK_TIMEOUT, conn.simple("ROLLBACK")).await {
-            Ok(Ok(())) if conn.tx_status() == b'I' => put_back(conn).await,
+            Ok(Ok(())) if conn.tx_status() == b'I' => self.client.idle(put_back(conn).await),
             _ => conn.discard(),
         }
     }
@@ -1599,18 +1642,18 @@ async fn replay(params: &SessionParams, conn: &mut ServerConn) -> Result<(), Ser
 }
 
 /// Returns an idle connection to its pool. One whose session parameters the proxy lost track of (dirty) runs
-/// [`RESET_SESSION`] first, in one round trip, and is closed if that fails.
-async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) {
+/// [`RESET_SESSION`] first, in one round trip, and is closed if that fails. Returns when it was given back.
+async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) -> Instant {
     if conn.session().is_dirty() {
         match tokio::time::timeout(ROLLBACK_TIMEOUT, conn.simple(RESET_SESSION)).await {
             Ok(Ok(())) if conn.tx_status() == b'I' => conn.session_mut().clear(),
             _ => {
                 conn.discard();
-                return;
+                return Instant::now();
             }
         }
     }
-    conn.release();
+    conn.release()
 }
 
 /// What a buffered extended-protocol message counts against [`MAX_BATCH_BYTES`]: its size on the wire plus
@@ -1664,6 +1707,7 @@ mod tests {
     use crate::memory::Budget;
     use crate::protocol::{command_complete, read_message, read_startup};
     use crate::secret::Secret;
+    use crate::stats::{ClientState, PoolSnapshot, ServerState, Snapshot};
 
     /// A scripted PostgreSQL: trust login; `BEGIN` opens a transaction; any other query answers CopyBothResponse
     /// and then waits for the client, as a walsender would.
@@ -2827,5 +2871,402 @@ mod tests {
             e.to_string(),
             "server connection: the server connection was lost"
         );
+    }
+
+    /// A node with one pool, on [`extended_server`], after `change`.
+    async fn counted_setup(change: impl FnOnce(&mut Config)) -> Arc<Shared<UpstreamConnector>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(extended_server(listener));
+        let mut cfg = config(port);
+        change(&mut cfg);
+        let cfg = Arc::new(cfg);
+        Arc::new(
+            Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// The snapshot of the only pool.
+    fn pool_now(shared: &Shared<UpstreamConnector>) -> PoolSnapshot {
+        shared.snapshot().pools.remove(0)
+    }
+
+    async fn becomes(
+        shared: &Shared<UpstreamConnector>,
+        what: &str,
+        done: impl Fn(&Snapshot) -> bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done(&shared.snapshot()) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never {what}: {:?}", shared.snapshot()));
+    }
+
+    #[tokio::test]
+    async fn counters_follow_one_transaction() {
+        let shared = counted_setup(|_| {}).await;
+        let (mut c, _session) = logged_in(&shared).await;
+        let before = pool_now(&shared);
+        assert_eq!(before.transactions_total, 0, "logging in is not one");
+        assert_eq!((before.clients_active, before.clients_idle), (0, 1));
+
+        send(&mut c, b'Q', b"BEGIN\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZT");
+        let during = pool_now(&shared);
+        assert_eq!(during.transactions_total, 0);
+        assert_eq!((during.clients_active, during.clients_idle), (1, 0));
+        assert_eq!((during.servers_active, during.servers_idle), (1, 0));
+        assert!(during.oldest_transaction_seconds > 0.0);
+        let snapshot = shared.snapshot();
+        assert_eq!(snapshot.clients[0].state, ClientState::InTransaction);
+        assert_eq!(snapshot.servers[0].state, ServerState::Active);
+
+        send(&mut c, b'Q', b"COMMIT\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZI");
+        let after = pool_now(&shared);
+        assert_eq!(after.transactions_total, 1);
+        assert_eq!(after.queries_total, 2);
+        assert_eq!(after.wait_seconds.count, before.wait_seconds.count + 1);
+        assert_eq!(after.wait_seconds.buckets[0].1, after.wait_seconds.count);
+        assert_eq!(after.server_connects_total, 1);
+        assert_eq!((after.servers_active, after.servers_idle), (0, 1));
+        assert_eq!((after.clients_active, after.clients_idle), (0, 1));
+        assert_eq!(after.oldest_transaction_seconds, 0.0);
+        // The frames of "BEGIN" and "COMMIT"; two CommandComplete "OK" and two ReadyForQuery.
+        assert_eq!(
+            after.bytes_received_total - before.bytes_received_total,
+            11 + 12
+        );
+        assert_eq!(
+            after.bytes_sent_total - before.bytes_sent_total,
+            2 * (8 + 6)
+        );
+        let row = &shared.snapshot().servers[0];
+        assert_eq!((row.backend_pid, row.state), (1, ServerState::Idle));
+    }
+
+    /// Each `Sync` outside a transaction block ends an implicit transaction, and each `Execute` is a query.
+    #[tokio::test]
+    async fn batches_are_counted_by_execute_and_sync() {
+        let (shared, _server, mut c) = stale_setup(Quirk::Fresh, 2).await;
+        let before = pool_now(&shared);
+        for _ in 0..2 {
+            send(&mut c, b'B', &bind_payload(1)).await;
+            send(&mut c, b'E', &[0; 5]).await;
+        }
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "2CN2CNZI");
+        let after = pool_now(&shared);
+        assert_eq!(after.queries_total - before.queries_total, 2);
+        assert_eq!(after.transactions_total - before.transactions_total, 1);
+        assert_eq!(shared.snapshot().servers[0].statements, 1);
+        // Answered by the proxy: nothing was forwarded.
+        send(&mut c, b'Q', b"DEALLOCATE ALL\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZI");
+        assert_eq!(pool_now(&shared).queries_total, after.queries_total);
+        assert_eq!(
+            pool_now(&shared).transactions_total,
+            after.transactions_total
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_sent_again_counts_once() {
+        let (shared, _server, mut c) = stale_setup(Quirk::None, 2).await;
+        let before = pool_now(&shared);
+        run_statement(&mut c).await;
+        assert_eq!(until_ready(&mut c).await, "2nCZI");
+        let after = pool_now(&shared);
+        assert_eq!(after.queries_total - before.queries_total, 1);
+        assert_eq!(after.transactions_total - before.transactions_total, 1);
+        assert_eq!(after.stale_statements_total, 1);
+        assert_eq!(after.reprepared_total, 1);
+        assert_eq!(after.server_lost_total, 0);
+
+        // Sent once, without asking for the description: the client gets the error and the connection goes.
+        let (shared, _server, mut c) = stale_setup(Quirk::None, 2).await;
+        send(&mut c, b'B', &bind_payload(1)).await;
+        send(&mut c, b'E', &[0; 5]).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "EZI");
+        let after = pool_now(&shared);
+        assert_eq!(after.stale_statements_total, 1);
+        assert_eq!(after.reprepared_total, 0);
+        assert_eq!(after.server_lost_total, 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_and_timeouts_are_counted() {
+        let wait = Duration::from_millis(600);
+        let shared = counted_setup(|cfg| cfg.node.query_wait_timeout = wait).await;
+        let (mut holder, _h) = logged_in(&shared).await;
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut holder, b'Q', b"BEGIN\0").await;
+        assert_eq!(until_ready(&mut holder).await, "CZT");
+        let before = pool_now(&shared);
+        send(&mut c, b'Q', b"select 1\0").await;
+        becomes(&shared, "waiting", |s| {
+            let p = &s.pools[0];
+            (p.clients_active, p.clients_waiting, p.clients_idle) == (1, 1, 0)
+                && s.clients.iter().any(|c| c.state == ClientState::Waiting)
+        })
+        .await;
+        assert_eq!(until_ready(&mut c).await, "EZI");
+        let after = pool_now(&shared);
+        assert_eq!(after.wait_timeouts_total, 1);
+        assert_eq!((after.clients_waiting, after.clients_idle), (0, 1));
+        let (before_wait, after_wait) = (before.wait_seconds, after.wait_seconds);
+        assert_eq!(after_wait.count, before_wait.count + 1);
+        // Above half a second, at most two.
+        assert_eq!(after_wait.buckets[4].1, before_wait.buckets[4].1);
+        assert!(after_wait.sum_seconds - before_wait.sum_seconds >= 0.6);
+        assert_eq!(after.queries_total, before.queries_total, "not forwarded");
+        assert_eq!(after.transactions_total, before.transactions_total);
+    }
+
+    /// The snapshots are taken on a thread of their own.
+    #[tokio::test]
+    async fn snapshot_never_blocks_the_hot_path() {
+        const CLIENTS: usize = 50;
+        let shared = counted_setup(|cfg| {
+            cfg.upstreams.get_mut("main").unwrap().upstream_max = 5;
+            cfg.pools[0].pool_size = 5;
+        })
+        .await;
+        let mut clients = Vec::new();
+        for _ in 0..CLIENTS {
+            clients.push(logged_in(&shared).await);
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let running: Vec<_> = clients
+            .into_iter()
+            .map(|(mut c, session)| {
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    let mut queries = 0;
+                    while queries == 0 || !stop.load(Ordering::SeqCst) {
+                        send(&mut c, b'Q', b"select 1\0").await;
+                        assert_eq!(until_ready(&mut c).await, "CZI");
+                        queries += 1;
+                    }
+                    send(&mut c, b'X', b"").await;
+                    session.await.unwrap().unwrap();
+                    queries
+                })
+            })
+            .collect();
+        let watcher = shared.clone();
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..1000 {
+                let s = watcher.snapshot();
+                let p = &s.pools[0];
+                assert_eq!(
+                    p.clients_active + p.clients_waiting + p.clients_idle,
+                    CLIENTS
+                );
+                assert!(p.servers_active + p.servers_idle <= 5);
+                assert!(s.servers.len() <= 5);
+            }
+        })
+        .await
+        .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let mut queries = 0;
+        for client in running {
+            queries += client.await.unwrap();
+        }
+        let end = shared.snapshot();
+        assert_eq!(end.pools[0].queries_total, queries);
+        assert_eq!(end.pools[0].transactions_total, queries);
+        assert!(end.clients.is_empty());
+    }
+
+    /// Sends a startup packet and, if asked for one, a wrong proof; returns the SQLSTATE of the refusal.
+    async fn fail_login(shared: &Arc<Shared<UpstreamConnector>>, database: &str) -> String {
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let (mut c, server_side) = tokio::io::duplex(64 * 1024);
+        let admitted = shared.admit(peer).unwrap();
+        let session = tokio::spawn(serve_client(server_side, peer, shared.clone(), admitted));
+        let mut body = 196_608u32.to_be_bytes().to_vec();
+        body.extend_from_slice(format!("user\0u\0database\0{database}\0\0").as_bytes());
+        let mut packet = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+        packet.extend_from_slice(&body);
+        c.write_all(&packet).await.unwrap();
+        let mut scram = ScramClient::new(&Secret::new("wrong".into()));
+        let mut m = recv(&mut c).await;
+        if m.tag == b'R' {
+            let first = scram.client_first();
+            let mut p = b"SCRAM-SHA-256\0".to_vec();
+            p.extend_from_slice(&(first.len() as i32).to_be_bytes());
+            p.extend_from_slice(&first);
+            send(&mut c, b'p', &p).await;
+            let challenge = recv(&mut c).await;
+            let proof = scram.handle_server_first(&challenge.payload[4..]).unwrap();
+            send(&mut c, b'p', &proof).await;
+            m = recv(&mut c).await;
+        }
+        let _ = session.await.unwrap();
+        error_of(&m).1
+    }
+
+    /// Every failure counts, also those whose log line is held back; those without a pool count on the node.
+    #[tokio::test]
+    async fn login_outcomes_are_counted() {
+        let shared = counted_setup(|_| {}).await;
+        for database in ["d", "marker_db"] {
+            for _ in 0..10 {
+                assert_eq!(fail_login(&shared, database).await, "28P01");
+            }
+            for _ in 0..3 {
+                assert_eq!(fail_login(&shared, database).await, "53300");
+            }
+        }
+        let s = shared.snapshot();
+        assert_eq!(s.pools.len(), 1, "one per configured pool");
+        assert_eq!(s.pools[0].login_failures_total, 10);
+        assert_eq!(s.pools[0].login_limited_total, 3);
+        assert_eq!(s.node.login_failures_unknown_total, 10);
+        assert_eq!(s.node.login_limited_unknown_total, 3);
+        assert!(!format!("{s:?}").contains("marker_db"));
+    }
+
+    fn refusals(shared: &Shared<UpstreamConnector>) -> [u64; 4] {
+        shared.snapshot().node.refused_total.map(|(_, n)| n)
+    }
+
+    #[tokio::test]
+    async fn refusals_are_counted_by_reason() {
+        let shared = counted_setup(|cfg| {
+            cfg.node.max_clients = 1;
+            cfg.node.max_unauthenticated = 1;
+        })
+        .await;
+        let labels = shared
+            .snapshot()
+            .node
+            .refused_total
+            .map(|(reason, _)| reason);
+        assert_eq!(
+            labels,
+            [
+                "max_clients",
+                "max_unauthenticated",
+                "tls_required",
+                "protocol"
+            ]
+        );
+        let (mut c, session) = logged_in(&shared).await;
+        for _ in 0..2 {
+            assert_eq!(fail_login(&shared, "d").await, "53300");
+        }
+        assert_eq!(refusals(&shared), [2, 0, 0, 0]);
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let held = shared.admit(peer).unwrap();
+        for _ in 0..3 {
+            assert!(shared.admit(peer).is_none());
+        }
+        drop(held);
+        assert_eq!(refusals(&shared), [2, 3, 0, 0]);
+        send(&mut c, b'?', b"").await;
+        assert_eq!(error_of(&recv(&mut c).await).1, "08P01");
+        assert!(session.await.unwrap().is_err());
+        assert_eq!(refusals(&shared), [2, 3, 0, 1]);
+    }
+
+    #[tokio::test]
+    async fn client_timeouts_and_lost_transactions_are_counted() {
+        let second = Duration::from_secs(1);
+        let shared = counted_setup(|cfg| {
+            cfg.node.idle_in_transaction_timeout = Some(second);
+            cfg.node.startup_timeout = second;
+        })
+        .await;
+        let (mut c, session) = logged_in(&shared).await;
+        send(&mut c, b'Q', b"BEGIN\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZT");
+        assert!(session.await.unwrap().is_err());
+        let p = pool_now(&shared);
+        assert_eq!(
+            p.client_timeouts_total,
+            [
+                ("write", 0),
+                ("idle_in_transaction", 1),
+                ("idle_session", 0)
+            ]
+        );
+        assert_eq!(p.transactions_total, 1, "rolled back");
+        assert_eq!((p.clients_active, p.clients_idle), (0, 0));
+
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let (_silent, server_side) = tokio::io::duplex(64);
+        let admitted = shared.admit(peer).unwrap();
+        let ended = serve_client(server_side, peer, shared.clone(), admitted).await;
+        assert!(ended.is_err());
+        assert_eq!(shared.snapshot().node.startup_timeouts_total, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_connects_are_counted() {
+        let shared = counted_setup(|cfg| {
+            // Nothing listens there.
+            cfg.upstreams.get_mut("main").unwrap().port = 1;
+        })
+        .await;
+        for _ in 0..2 {
+            let (mut c, server_side) = tokio::io::duplex(64 * 1024);
+            let peer = "127.0.0.1:1".parse().unwrap();
+            let admitted = shared.admit(peer).unwrap();
+            let session = tokio::spawn(serve_client(server_side, peer, shared.clone(), admitted));
+            let proof = login_until_proof(&mut c).await;
+            send(&mut c, b'p', &proof).await;
+            assert!(session.await.unwrap().is_err());
+        }
+        let s = shared.snapshot();
+        assert_eq!(s.pools[0].server_connect_errors_total, 2);
+        assert_eq!(s.pools[0].server_connects_total, 0);
+        assert_eq!(s.pools[0].wait_seconds.count, 2);
+        assert_eq!((s.node.upstreams[0].servers, s.servers.len()), (0, 0));
+    }
+
+    /// What identifies a client is its pid; its cancel key is nowhere, nor is anything it says about itself.
+    #[tokio::test]
+    async fn a_snapshot_describes_node_and_clients_without_secrets() {
+        let shared = memory_setup().await;
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut c, b'P', &parse_payload("marker_name", 1000)).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "1ZI");
+        send(&mut c, b'P', &parse_payload("", LIMIT)).await;
+        expect_refusal(&mut c).await;
+        let s = shared.snapshot();
+        assert_eq!((s.node.clients, s.node.unauthenticated), (1, 0));
+        assert_eq!(s.node.max_clients, 5000);
+        assert_eq!(s.node.memory_limit, LIMIT);
+        assert_eq!(s.node.memory_used, shared.memory_used());
+        assert_eq!(s.node.memory_refusals_total, 1);
+        assert_eq!((s.node.config_generation, &s.node.config_error), (1, &None));
+        assert_eq!(s.node.version, env!("CARGO_PKG_VERSION"));
+        assert!(s.node.started_at <= std::time::SystemTime::now());
+        let upstream = &s.node.upstreams[0];
+        assert_eq!(upstream.name, "main");
+        assert_eq!((upstream.servers, upstream.upstream_max), (1, 2));
+        let row = &s.clients[0];
+        assert!(row.pid > 0);
+        assert_eq!((row.database.as_str(), row.user.as_str()), ("d", "u"));
+        assert_eq!(row.source, "127.0.0.1:1".parse().unwrap());
+        assert_eq!((row.state, row.tls), (ClientState::Idle, false));
+        assert!(row.connected_seconds >= row.state_seconds);
+        let printed = format!("{s:?}");
+        for secret in ["marker_name", "xxxx", "pw", "key"] {
+            assert!(
+                !printed.replace("key: PoolKey", "").contains(secret),
+                "{secret}"
+            );
+        }
     }
 }

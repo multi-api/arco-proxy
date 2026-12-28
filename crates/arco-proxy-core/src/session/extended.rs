@@ -299,6 +299,8 @@ pub(crate) struct Plan {
     /// `Execute`, directly or through a portal bound from them, under every name by which the batch binds them. None
     /// if some `Bind` of a shared statement has more than one result format.
     pub(crate) described: Vec<StatementId>,
+    /// Queries forwarded: `Execute` and simple `Query` messages of the client.
+    pub(crate) queries: u64,
 }
 
 impl Plan {
@@ -359,6 +361,7 @@ pub(crate) fn plan(
         executes: false,
         out: Outgoing::new(),
         slots: Vec::with_capacity(reqs.len()),
+        queries: 0,
     };
     for r in reqs {
         p.add(r);
@@ -368,6 +371,7 @@ pub(crate) fn plan(
         out: p.out.finish(),
         slots: p.slots,
         described,
+        queries: p.queries,
     }
 }
 
@@ -381,6 +385,7 @@ pub(crate) fn refuse_query(sqlstate: &str, message: &str) -> Plan {
         out: out.finish(),
         slots,
         described: Vec::new(),
+        queries: 0,
     }
 }
 
@@ -402,6 +407,7 @@ pub(crate) fn refuse_batch(sqlstate: &str, message: &str) -> Plan {
         out: out.finish(),
         slots,
         described: Vec::new(),
+        queries: 0,
     }
 }
 
@@ -450,6 +456,7 @@ struct Planner<'a> {
     executes: bool,
     out: Outgoing,
     slots: Vec<Slot>,
+    queries: u64,
 }
 
 impl Planner<'_> {
@@ -520,6 +527,7 @@ impl Planner<'_> {
             }
             Request::Close { msg, .. } => self.raw(msg, Expect::Close),
             Request::Execute(msg) if self.shared_portals.contains_key(portal_name(msg)) => {
+                self.queries += 1;
                 self.out.message(msg.tag, &msg.payload);
                 self.shared_slot(Kind::Server(Expect::Execute), Vec::new(), None);
             }
@@ -626,6 +634,7 @@ impl Planner<'_> {
     }
 
     fn raw(&mut self, msg: &Message, expect: Expect) {
+        self.queries += u64::from(matches!(expect, Expect::Execute | Expect::Query));
         self.out.message(msg.tag, &msg.payload);
         self.slot(Kind::Server(expect), Vec::new());
     }
@@ -768,6 +777,8 @@ pub(crate) struct Replies {
     slots: VecDeque<Slot>,
     discarding: bool,
     poisoned: bool,
+    /// The server refused a shared statement as stale and the client was told.
+    stale_reported: bool,
     /// The batch may be sent again.
     armed: Option<Armed>,
 }
@@ -890,6 +901,11 @@ impl Replies {
         std::mem::take(&mut self.poisoned)
     }
 
+    /// The server refused a shared statement with `0A000` and the client got the error. Reading clears it.
+    pub(crate) fn take_stale_reported(&mut self) -> bool {
+        std::mem::take(&mut self.stale_reported)
+    }
+
     /// The proxy answered a `Sync` itself.
     pub(crate) fn synced(&mut self) {
         self.discarding = false;
@@ -958,6 +974,7 @@ impl Replies {
         };
         if shared && out_of_step {
             self.poisoned = true;
+            self.stale_reported |= code == Some(b"0A000");
         }
     }
 

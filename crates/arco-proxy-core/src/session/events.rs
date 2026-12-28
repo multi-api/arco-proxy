@@ -1,9 +1,12 @@
 //! The events of client sessions and their rate limits. Every field is a configured name, a client's database or user
 //! name cut to 63 bytes, a peer address, a SQLSTATE, a count or a word fixed here; the only server text is the message
 //! of a class-28 error at connect.
+//!
+//! Each event also counts, on its pool or on the node, whether or not its line is written.
 
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::limiter;
@@ -12,6 +15,7 @@ use super::{CLIENT_IDLE_TIMEOUT, CLIENT_WRITE_TIMEOUT, IDLE_IN_TRANSACTION_TIMEO
 use crate::config::PoolKey;
 use crate::log::{self, Level, Throttle, Value};
 use crate::server::ServerError;
+use crate::stats::{self, Refusal, TimeoutKind};
 
 /// What tells I/O errors apart: the kind, and the operating system's number for those that have no kind of their own.
 type Cause = (ErrorKind, Option<i32>);
@@ -34,9 +38,10 @@ struct LoginKey {
 }
 
 pub(super) struct Events {
+    node: Arc<stats::Node>,
     login_failed: Throttle<LoginKey>,
     login_limited: Throttle<LoginKey>,
-    refused: Throttle<&'static str>,
+    refused: Throttle<Refusal>,
     startup_timeout: Throttle<()>,
     memory: Throttle<()>,
     connect_failed: Throttle<(PoolKey, &'static str)>,
@@ -45,11 +50,12 @@ pub(super) struct Events {
     accept_failed: Throttle<Cause>,
 }
 
-impl Default for Events {
-    fn default() -> Self {
+impl Events {
+    pub(super) fn new(node: Arc<stats::Node>) -> Self {
         // Keys that are reasons or configured pools are few: no cap.
         const ALL: usize = usize::MAX;
         Self {
+            node,
             login_failed: Throttle::new(LOGIN_EVERY, LOGIN_KEYS),
             login_limited: Throttle::new(LOGIN_EVERY, LOGIN_KEYS),
             refused: Throttle::new(EVERY, ALL),
@@ -251,33 +257,48 @@ fn is_sqlstate(s: &str) -> bool {
 }
 
 impl Events {
+    /// `pool`: the counters of the pool the login was for, `None` if there is no such pool.
     pub(super) fn login_failed(
         &self,
         peer: SocketAddr,
         database: &str,
         user: &str,
         reason: &'static str,
+        pool: Option<&stats::Pool>,
     ) {
+        pool.map_or(&self.node.login_failures_unknown, |p| &p.login_failures)
+            .inc();
         let key = login_key(peer, database, user, reason);
         if let Some(line) = self.login_failed.hit(key) {
             write_login_failed(line);
         }
     }
 
-    pub(super) fn login_limited(&self, peer: SocketAddr, database: &str, user: &str) {
+    /// `pool`: as for [`Self::login_failed`].
+    pub(super) fn login_limited(
+        &self,
+        peer: SocketAddr,
+        database: &str,
+        user: &str,
+        pool: Option<&stats::Pool>,
+    ) {
+        pool.map_or(&self.node.login_limited_unknown, |p| &p.login_limited)
+            .inc();
         let key = login_key(peer, database, user, "too_many_failures");
         if let Some(line) = self.login_limited.hit(key) {
             write_login_limited(line);
         }
     }
 
-    pub(super) fn refused(&self, reason: &'static str, peer: SocketAddr) {
+    pub(super) fn refused(&self, reason: Refusal, peer: SocketAddr) {
+        self.node.refused(reason);
         if let Some((_, count)) = self.refused.hit(reason) {
-            write_refused(reason, Some(peer), count);
+            write_refused(reason.name(), Some(peer), count);
         }
     }
 
     pub(super) fn accept_failed(&self, e: &io::Error) {
+        self.node.accept_errors.inc();
         let cause = (e.kind(), e.raw_os_error());
         if let Some((_, count)) = self.accept_failed.hit(cause) {
             write_accept_failed(cause, count);
@@ -285,25 +306,30 @@ impl Events {
     }
 
     pub(super) fn memory_limit(&self) {
+        self.node.memory_refusals.inc();
         if let Some((_, count)) = self.memory.hit(()) {
             write_memory_limit(count);
         }
     }
 
-    pub(super) fn wait_timeout(&self, pool: &PoolKey) {
-        if let Some((_, count)) = self.wait_timeout.hit(pool.clone()) {
-            write_wait_timeout(pool, count);
+    pub(super) fn wait_timeout(&self, pool: &stats::Pool) {
+        pool.wait_timeouts.inc();
+        if let Some((_, count)) = self.wait_timeout.hit(pool.key.clone()) {
+            write_wait_timeout(&pool.key, count);
         }
     }
 
     /// A server connection was closed for `reason` while a client was using it.
-    pub(super) fn server_lost(&self, pool: &PoolKey, reason: &'static str) {
-        if let Some((_, count)) = self.server_lost.hit((pool.clone(), reason)) {
-            write_server_lost(pool, reason, count);
+    pub(super) fn server_lost(&self, pool: &stats::Pool, reason: &'static str) {
+        pool.server_lost.inc();
+        if let Some((_, count)) = self.server_lost.hit((pool.key.clone(), reason)) {
+            write_server_lost(&pool.key, reason, count);
         }
     }
 
-    pub(super) fn connect_failed(&self, pool: &PoolKey, upstream: &str, e: &ServerError) {
+    pub(super) fn connect_failed(&self, pool: &stats::Pool, upstream: &str, e: &ServerError) {
+        pool.server_connect_errors.inc();
+        let pool = &pool.key;
         let reason = connect_reason(e);
         let Some((_, count)) = self.connect_failed.hit((pool.clone(), reason)) else {
             return;
@@ -323,14 +349,18 @@ impl Events {
     pub(super) fn client_ended(
         &self,
         peer: SocketAddr,
-        pool: Option<&PoolKey>,
+        pool: Option<&stats::Pool>,
         result: &Result<(), SessionError>,
     ) {
-        let timeout = |level, kind| {
+        let timeout = |level, kind: TimeoutKind| {
+            if let Some(pool) = pool {
+                pool.client_timeout(kind);
+            }
+            let kind = kind.name();
             let source = limiter::source(peer.ip()).to_string();
             let mut fields = vec![("kind", Value::Str(kind)), ("source", Value::Str(&source))];
             if let Some(pool) = pool {
-                fields.extend(pool_fields(pool));
+                fields.extend(pool_fields(&pool.key));
             }
             log::event(level, "client_timeout", &fields);
         };
@@ -338,10 +368,11 @@ impl Events {
             Ok(()) => "closed",
             Err(SessionError::Client(_)) => "connection_error",
             Err(SessionError::Protocol(_)) => {
-                self.refused("protocol", peer);
+                self.refused(Refusal::Protocol, peer);
                 "protocol"
             }
             Err(SessionError::StartupTimeout) => {
+                self.node.startup_timeouts.inc();
                 if let Some((_, count)) = self.startup_timeout.hit(()) {
                     write_startup_timeout(Some(peer), count);
                 }
@@ -349,10 +380,12 @@ impl Events {
             }
             Err(SessionError::ClientTimeout(setting)) => {
                 match *setting {
-                    CLIENT_WRITE_TIMEOUT => timeout(Level::Warn, "write"),
-                    IDLE_IN_TRANSACTION_TIMEOUT => timeout(Level::Warn, "idle_in_transaction"),
+                    CLIENT_WRITE_TIMEOUT => timeout(Level::Warn, TimeoutKind::Write),
+                    IDLE_IN_TRANSACTION_TIMEOUT => {
+                        timeout(Level::Warn, TimeoutKind::IdleInTransaction)
+                    }
                     // Routine for persistent connections: nothing per connection at the default level.
-                    CLIENT_IDLE_TIMEOUT => timeout(Level::Debug, "idle_session"),
+                    CLIENT_IDLE_TIMEOUT => timeout(Level::Debug, TimeoutKind::IdleSession),
                     // The settings above are all there are.
                     _ => {}
                 }
@@ -365,7 +398,7 @@ impl Events {
         };
         let mut fields = vec![("peer", Value::Addr(peer)), ("reason", Value::Str(reason))];
         if let Some(pool) = pool {
-            fields.extend(pool_fields(pool));
+            fields.extend(pool_fields(&pool.key));
         }
         log::event(Level::Debug, "client_disconnected", &fields);
     }
@@ -381,7 +414,7 @@ impl Events {
             .into_iter()
             .for_each(write_login_limited);
         for (reason, count) in self.refused.drain(all) {
-            write_refused(reason.unwrap_or("other"), None, count);
+            write_refused(reason.map_or("other", Refusal::name), None, count);
         }
         for (_, count) in self.startup_timeout.drain(all) {
             write_startup_timeout(None, count);

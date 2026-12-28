@@ -2,6 +2,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use tokio::time::error::Elapsed;
 use tokio_rustls::server::TlsStream;
 
 use crate::protocol::{CodecError, Message};
+use crate::stats::{self, Counter};
 
 /// The client connection, before or after the TLS upgrade.
 pub(crate) enum ClientStream<S> {
@@ -61,6 +63,61 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
+    }
+}
+
+/// The stream of a logged-in client, which counts the bytes that pass for its pool.
+pub(crate) struct Counted<S> {
+    stream: ClientStream<S>,
+    pool: Arc<stats::Pool>,
+}
+
+impl<S> Counted<S> {
+    pub(crate) fn new(stream: ClientStream<S>, pool: Arc<stats::Pool>) -> Self {
+        Self { stream, pool }
+    }
+}
+
+fn count(counter: &Counter, bytes: usize) {
+    if bytes > 0 {
+        counter.add(bytes as u64);
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.stream).poll_read(cx, buf);
+        count(&this.pool.bytes_received, buf.filled().len() - before);
+        polled
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.stream).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = polled {
+            count(&this.pool.bytes_sent, n);
+        }
+        polled
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
     }
 }
 

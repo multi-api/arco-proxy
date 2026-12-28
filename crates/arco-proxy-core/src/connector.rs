@@ -32,6 +32,14 @@ impl Connector for UpstreamConnector {
         conn.close();
     }
 
+    fn backend_pid(conn: &ServerConn) -> i32 {
+        conn.backend_pid
+    }
+
+    fn statements(conn: &ServerConn) -> usize {
+        conn.statements().len()
+    }
+
     async fn connect(&self, pool: &PoolConfig) -> Result<ServerConn, ServerError> {
         // Registry::new validated the config, so the upstream exists.
         let upstream = self

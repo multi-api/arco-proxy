@@ -35,6 +35,10 @@ impl Budget {
         })
     }
 
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Bytes reserved now.
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)

@@ -32,6 +32,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::config::{PoolKey, UpstreamTls};
 use crate::server::negotiate_tls;
+use crate::stats::Client;
 
 /// Key length for protocol 3.0 clients.
 pub const KEY_LEN_3_0: usize = 4;
@@ -82,6 +83,7 @@ struct Link {
 
 struct Entry {
     key: Bytes,
+    client: Arc<Client>,
     link: Option<Link>,
 }
 
@@ -236,9 +238,19 @@ impl CancelRegistry {
         }
     }
 
+    /// Every registered client and its pid. The lock is held for a copy of the references only.
+    pub(crate) fn clients(&self) -> Vec<(i32, Arc<Client>)> {
+        // Room for them all, and for some that come meanwhile, is made before the lock is taken for the copy.
+        let expected = lock(&self.entries).len();
+        let mut clients = Vec::with_capacity(expected + expected / 8 + 16);
+        let entries = lock(&self.entries);
+        clients.extend(entries.iter().map(|(pid, e)| (*pid, e.client.clone())));
+        clients
+    }
+
     /// Issues a pair with a positive pid unique among live entries and a random key of `key_len` bytes
-    /// ([`KEY_LEN_3_0`] or [`KEY_LEN_3_2`]).
-    pub fn register(&self, key_len: usize) -> CancelKey {
+    /// ([`KEY_LEN_3_0`] or [`KEY_LEN_3_2`]). `client` is listed by [`Self::clients`] until the pair is dropped.
+    pub(crate) fn register(&self, key_len: usize, client: Arc<Client>) -> CancelKey {
         let mut key = vec![0u8; key_len];
         os_random(&mut key);
         let key = Bytes::from(key);
@@ -255,6 +267,7 @@ impl CancelRegistry {
             pid,
             Entry {
                 key: key.clone(),
+                client,
                 link: None,
             },
         );
@@ -303,6 +316,7 @@ impl CancelRegistry {
         let pool_permit =
             PoolPermit::try_acquire(&self.per_pool, &link.target.pool, self.max_per_pool)?;
         let permit = self.in_progress.clone().try_acquire_owned().ok()?;
+        entry.client.pool.cancels.inc();
         Some(Job {
             target: link.target.clone(),
             _held: link.held.clone(),
@@ -356,6 +370,7 @@ async fn deliver<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, packet: &[u8]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stats;
 
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
@@ -426,6 +441,23 @@ mod tests {
         }
     }
 
+    fn client() -> Arc<Client> {
+        client_of("a")
+    }
+
+    fn client_of(database: &str) -> Arc<Client> {
+        let pool = stats::Pool::new(PoolKey {
+            database: database.into(),
+            user: "u".into(),
+        });
+        Arc::new(Client::new(
+            Arc::new(pool),
+            "127.0.0.1:1".parse().unwrap(),
+            false,
+            tokio::time::Instant::now(),
+        ))
+    }
+
     fn target(addr: SocketAddr) -> Arc<ServerTarget> {
         target_of("a", addr)
     }
@@ -464,7 +496,8 @@ mod tests {
     async fn wrong_key_does_nothing() {
         let mut server = fake_server(Script::Close).await;
         let reg = CancelRegistry::new(PER_POOL);
-        let k = reg.register(KEY_LEN_3_2);
+        let client = client();
+        let k = reg.register(KEY_LEN_3_2, client.clone());
         reg.link(k.pid(), target(server.addr));
 
         let mut wrong = k.key().to_vec();
@@ -474,17 +507,19 @@ mod tests {
         reg.cancel(k.pid(), &[]).await;
         reg.cancel(k.pid() ^ 1, k.key()).await;
         assert_nothing_sent(&mut server).await;
+        assert_eq!(client.pool.cancels.get(), 0);
 
         // The right key reaches the server, in the format of the server's protocol.
         reg.cancel(k.pid(), k.key()).await;
         assert_eq!(server.requests.recv().await.unwrap(), expected_request());
+        assert_eq!(client.pool.cancels.get(), 1);
     }
 
     #[tokio::test]
     async fn unlinked_client_does_nothing() {
         let mut server = fake_server(Script::Close).await;
         let reg = CancelRegistry::new(PER_POOL);
-        let k = reg.register(KEY_LEN_3_0);
+        let k = reg.register(KEY_LEN_3_0, client());
         reg.cancel(k.pid(), k.key()).await;
         reg.link(k.pid(), target(server.addr));
         assert!(reg.unlink(k.pid()).settled().await);
@@ -502,7 +537,7 @@ mod tests {
     async fn unlink_waits_for_cancels_in_flight() {
         let mut server = fake_server(Script::HoldFor(Duration::from_millis(400))).await;
         let reg = CancelRegistry::new(PER_POOL);
-        let k = reg.register(KEY_LEN_3_0);
+        let k = reg.register(KEY_LEN_3_0, client());
         reg.link(k.pid(), target(server.addr));
         let job = {
             let (reg, pid, key) = (reg.clone(), k.pid(), k.key().to_vec());
@@ -527,7 +562,7 @@ mod tests {
     async fn unlink_gives_up_after_two_seconds() {
         let mut server = fake_server(Script::Hold).await;
         let reg = CancelRegistry::new(PER_POOL);
-        let k = reg.register(KEY_LEN_3_0);
+        let k = reg.register(KEY_LEN_3_0, client());
         reg.link(k.pid(), target(server.addr));
         let job = {
             let (reg, pid, key) = (reg.clone(), k.pid(), k.key().to_vec());
@@ -550,7 +585,7 @@ mod tests {
     #[tokio::test]
     async fn unlink_without_cancels_settles_at_once() {
         let reg = CancelRegistry::new(PER_POOL);
-        let k = reg.register(KEY_LEN_3_0);
+        let k = reg.register(KEY_LEN_3_0, client());
         let start = Instant::now();
         assert!(reg.unlink(k.pid()).settled().await);
         reg.link(k.pid(), target("127.0.0.1:9".parse().unwrap()));
@@ -563,7 +598,7 @@ mod tests {
         let mut server = fake_server(Script::Hold).await;
         let reg = CancelRegistry::new(MAX_CANCELS_IN_PROGRESS);
         let keys: Vec<_> = (0..MAX_CANCELS_IN_PROGRESS + 4)
-            .map(|_| reg.register(KEY_LEN_3_0))
+            .map(|_| reg.register(KEY_LEN_3_0, client()))
             .collect();
         let mut jobs = Vec::new();
         for k in &keys {
@@ -593,7 +628,9 @@ mod tests {
         let mut slow = fake_server(Script::Hold).await;
         let mut other = fake_server(Script::Close).await;
         let reg = CancelRegistry::new(PER_POOL);
-        let a: Vec<_> = (0..=PER_POOL).map(|_| reg.register(KEY_LEN_3_0)).collect();
+        let a: Vec<_> = (0..=PER_POOL)
+            .map(|_| reg.register(KEY_LEN_3_0, client()))
+            .collect();
         let mut jobs = Vec::new();
         for k in &a {
             reg.link(k.pid(), target_of("a", slow.addr));
@@ -614,7 +651,7 @@ mod tests {
         assert_eq!(slow.accepted.load(Ordering::SeqCst), PER_POOL);
 
         // B's goes at once.
-        let b = reg.register(KEY_LEN_3_0);
+        let b = reg.register(KEY_LEN_3_0, client());
         reg.link(b.pid(), target_of("b", other.addr));
         tokio::time::timeout(Duration::from_millis(500), reg.cancel(b.pid(), b.key()))
             .await
@@ -644,7 +681,7 @@ mod tests {
             }
         });
         let reg = CancelRegistry::new(PER_POOL);
-        let k = reg.register(KEY_LEN_3_0);
+        let k = reg.register(KEY_LEN_3_0, client());
         reg.link(k.pid(), target(addr));
         let start = tokio::time::Instant::now();
         reg.cancel(k.pid(), k.key()).await;
@@ -667,7 +704,7 @@ mod tests {
     #[tokio::test]
     async fn debug_shows_no_key_material() {
         let reg = CancelRegistry::new(PER_POOL);
-        let k = reg.register(KEY_LEN_3_0);
+        let k = reg.register(KEY_LEN_3_0, client());
         let t = target("127.0.0.1:5432".parse().unwrap());
         reg.link(k.pid(), t.clone());
         let shown = format!("{reg:?} {t:?} {:?}", reg.unlink(k.pid()));
@@ -679,19 +716,21 @@ mod tests {
     #[test]
     fn pairs_are_unique_and_keys_have_the_asked_length() {
         let reg = CancelRegistry::new(PER_POOL);
-        let keys: Vec<_> = (0..1000).map(|_| reg.register(KEY_LEN_3_0)).collect();
+        let keys: Vec<_> = (0..1000)
+            .map(|_| reg.register(KEY_LEN_3_0, client()))
+            .collect();
         let pids: std::collections::HashSet<_> = keys.iter().map(|k| k.pid()).collect();
         assert_eq!(pids.len(), 1000);
         assert!(keys.iter().all(|k| k.pid() > 0 && k.key().len() == 4));
-        assert_eq!(reg.register(KEY_LEN_3_2).key().len(), 32);
+        assert_eq!(reg.register(KEY_LEN_3_2, client()).key().len(), 32);
         assert_ne!(keys[0].key(), keys[1].key());
     }
 
     #[test]
     fn dropping_the_key_removes_the_entry() {
         let reg = CancelRegistry::new(PER_POOL);
-        let a = reg.register(KEY_LEN_3_0);
-        let b = reg.register(KEY_LEN_3_0);
+        let a = reg.register(KEY_LEN_3_0, client());
+        let b = reg.register(KEY_LEN_3_0, client());
         assert_eq!(reg.len(), 2);
         drop(a);
         assert_eq!(reg.len(), 1);
@@ -702,7 +741,7 @@ mod tests {
     #[test]
     fn debug_hides_the_key() {
         let reg = CancelRegistry::new(PER_POOL);
-        let k = reg.register(KEY_LEN_3_2);
+        let k = reg.register(KEY_LEN_3_2, client());
         let shown = format!("{k:?}");
         assert!(shown.contains(&k.pid().to_string()));
         assert!(!shown.contains("key"), "{shown}");

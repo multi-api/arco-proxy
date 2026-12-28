@@ -21,6 +21,7 @@ use tokio::time::Instant;
 use crate::config::{Config, ConfigError, PoolConfig, PoolKey};
 use crate::secret::Secret;
 use crate::server::ServerError;
+use crate::stats::{self, UpstreamSnapshot};
 
 /// Opens server connections. The production implementation wraps `ServerConn::connect`.
 pub trait Connector: Send + Sync + 'static {
@@ -40,6 +41,16 @@ pub trait Connector: Send + Sync + 'static {
     /// discarded connection is just dropped.
     fn close(conn: Self::Conn) {
         drop(conn);
+    }
+
+    /// The process id of the server's backend, for snapshots.
+    fn backend_pid(_conn: &Self::Conn) -> i32 {
+        0
+    }
+
+    /// Prepared statements the proxy keeps on the connection, for snapshots.
+    fn statements(_conn: &Self::Conn) -> usize {
+        0
     }
 
     fn connect(
@@ -84,6 +95,8 @@ struct Entry<T> {
     conn: T,
     created: Instant,
     released: Instant,
+    /// What snapshots show of it: listed in [`Pool::servers`] until this is dropped.
+    server: Arc<stats::Server>,
 }
 
 /// What a waiter is given: a ready connection, or permission to open one (slot and budget unit already counted).
@@ -259,6 +272,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// All pools of a configuration, and the budget of each upstream.
 pub struct Registry<C: Connector> {
     pools: BTreeMap<PoolKey, Arc<Pool<C>>>,
+    upstreams: BTreeMap<String, Shared<C::Conn>>,
 }
 
 impl<C: Connector> Registry<C> {
@@ -267,6 +281,7 @@ impl<C: Connector> Registry<C> {
         config.validate()?;
         let connector = Arc::new(connector);
         let mut pools = BTreeMap::new();
+        let mut upstreams = BTreeMap::new();
         for (name, upstream) in &config.upstreams {
             let configs: Vec<&PoolConfig> = config
                 .pools
@@ -305,15 +320,41 @@ impl<C: Connector> Registry<C> {
                         index,
                         idle_timeout: config.node.server_idle_timeout,
                         lifetime: config.node.server_lifetime,
+                        counters: Arc::new(stats::Pool::new(p.key.clone())),
+                        servers: Mutex::default(),
                     }),
                 );
             }
+            upstreams.insert(name.clone(), shared);
         }
-        Ok(Self { pools })
+        Ok(Self { pools, upstreams })
     }
 
     pub fn pool(&self, key: &PoolKey) -> Option<Arc<Pool<C>>> {
         self.pools.get(key).cloned()
+    }
+
+    /// Every pool, by key.
+    pub(crate) fn pools(&self) -> impl Iterator<Item = &Arc<Pool<C>>> {
+        self.pools.values()
+    }
+
+    /// The budget of every upstream, by name.
+    pub(crate) fn upstreams(&self) -> Vec<UpstreamSnapshot> {
+        self.upstreams
+            .iter()
+            .map(|(name, shared)| {
+                let (servers, upstream_max) = {
+                    let st = lock(shared);
+                    (st.used, st.max)
+                };
+                UpstreamSnapshot {
+                    name: name.clone(),
+                    servers,
+                    upstream_max,
+                }
+            })
+            .collect()
     }
 }
 
@@ -324,6 +365,9 @@ pub struct Pool<C: Connector> {
     index: usize,
     idle_timeout: Duration,
     lifetime: Duration,
+    counters: Arc<stats::Pool>,
+    /// The open connections, idle or checked out. Locked only to add one and for snapshots.
+    servers: Mutex<Vec<Weak<stats::Server>>>,
 }
 
 /// A reserved slot and budget unit for a connection being opened. Dropping it returns both.
@@ -383,7 +427,7 @@ impl<C: Connector> Drop for Waiting<C> {
             // After close() no new grant can arrive (senders get it back); one sent earlier is still readable.
             rx.close();
             match rx.try_recv() {
-                Ok(Grant::Conn(entry)) => self.pool.give_back(entry),
+                Ok(Grant::Conn(entry)) => self.pool.give_back(entry, Instant::now()),
                 Ok(Grant::Slot) => self.pool.free_slot(),
                 Err(_) => {}
             }
@@ -417,6 +461,28 @@ impl<C: Connector> Pool<C> {
         }
     }
 
+    pub(crate) fn counters(&self) -> &Arc<stats::Pool> {
+        &self.counters
+    }
+
+    /// The open connections, idle or checked out.
+    pub(crate) fn servers(&self) -> Vec<Arc<stats::Server>> {
+        lock(&self.servers)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    /// Lists a connection just opened, in place of those closed since the last one.
+    fn opened(&self, conn: &C::Conn, now: Instant) -> Arc<stats::Server> {
+        self.counters.server_connects.inc();
+        let server = Arc::new(stats::Server::new(C::backend_pid(conn), now));
+        let mut servers = lock(&self.servers);
+        servers.retain(|s| s.strong_count() > 0);
+        servers.push(Arc::downgrade(&server));
+        server
+    }
+
     /// Takes an idle connection, opens one if the pool and the upstream have room, or queues (FIFO). An idle
     /// connection that is no longer usable is closed and the checkout goes on as if it had not been there.
     ///
@@ -425,26 +491,42 @@ impl<C: Connector> Pool<C> {
     /// connect future is dropped, its slot and budget unit are returned and dispatched, and `WaitTimeout` is
     /// returned. Safe to drop at any await point.
     pub async fn checkout(self: &Arc<Self>, wait: Duration) -> Result<Checkout<C>, CheckoutError> {
-        let deadline = Instant::now() + wait;
+        self.checkout_from(Instant::now(), wait).await
+    }
+
+    /// [`Self::checkout`] of a caller that has read the clock: `start` is now.
+    pub(crate) async fn checkout_from(
+        self: &Arc<Self>,
+        start: Instant,
+        wait: Duration,
+    ) -> Result<Checkout<C>, CheckoutError> {
+        let deadline = start + wait;
         let slot = loop {
             match self.next_step() {
-                Step::Ready(e) => {
+                Step::Ready(e, now) => {
                     // Checked without the lock; the connection counts as checked out meanwhile.
-                    let mut conn = self.checked_out(e);
+                    let mut conn = self.checked_out(e, now);
                     if C::is_usable(&mut *conn) {
+                        self.counters.wait.observe(Duration::ZERO);
                         return Ok(conn);
                     }
                     conn.discard();
                 }
-                Step::Open => break SlotGuard::new(self),
+                Step::Open => {
+                    self.counters.wait.observe(Duration::ZERO);
+                    break SlotGuard::new(self);
+                }
                 Step::Wait(rx) => {
                     let mut waiting = Waiting {
                         rx: Some(rx),
                         pool: self.clone(),
                     };
-                    match waiting.recv(deadline).await {
+                    let grant = waiting.recv(deadline).await;
+                    let now = Instant::now();
+                    self.counters.wait.observe(now - start);
+                    match grant {
                         // A connection already owns its slot and budget unit.
-                        Some(Grant::Conn(e)) => return Ok(self.checked_out(e)),
+                        Some(Grant::Conn(e)) => return Ok(self.checked_out(e, now)),
                         Some(Grant::Slot) => break SlotGuard::new(self),
                         None => return Err(CheckoutError::WaitTimeout),
                     }
@@ -456,11 +538,14 @@ impl<C: Connector> Pool<C> {
             Ok(Ok(conn)) => {
                 slot.disarm();
                 let now = Instant::now();
-                Ok(self.checked_out(Entry {
+                let server = self.opened(&conn, now);
+                let entry = Entry {
                     conn,
                     created: now,
                     released: now,
-                }))
+                    server,
+                };
+                Ok(self.checked_out(entry, now))
             }
             Ok(Err(e)) => Err(CheckoutError::Connect(e)),
         }
@@ -489,7 +574,7 @@ impl<C: Connector> Pool<C> {
                 closing.extend(st.redistribute());
             }
             if let Some(e) = found {
-                Step::Ready(e)
+                Step::Ready(e, now)
             } else if st.pools[i].total < st.pools[i].size
                 && st.used < st.max
                 && !st.has_live_waiter(i)
@@ -510,10 +595,12 @@ impl<C: Connector> Pool<C> {
         step
     }
 
-    fn checked_out(self: &Arc<Self>, entry: Entry<C::Conn>) -> Checkout<C> {
+    fn checked_out(self: &Arc<Self>, entry: Entry<C::Conn>, now: Instant) -> Checkout<C> {
+        entry.server.active();
         Checkout {
             entry: Some(entry),
             pool: self.clone(),
+            since: now,
         }
     }
 
@@ -533,14 +620,14 @@ impl<C: Connector> Pool<C> {
 
     /// Returns a connection to this pool: to the first waiter, else to the idle list. A connection past its
     /// lifetime is closed instead.
-    fn give_back(self: &Arc<Self>, mut entry: Entry<C::Conn>) {
+    fn give_back(self: &Arc<Self>, mut entry: Entry<C::Conn>, now: Instant) {
         if !C::belongs_to(&entry.conn, &self.config.key) {
             // Not this pool's connection (swapped through DerefMut): same as discard.
             drop(entry);
             self.free_slot();
             return;
         }
-        let now = Instant::now();
+        entry.server.has_statements(C::statements(&entry.conn));
         let mut closing = Vec::new();
         let mut start_reaper = false;
         {
@@ -558,6 +645,7 @@ impl<C: Connector> Pool<C> {
                 entry.released = now;
                 if let Some(e) = st.hand_conn(self.index, entry) {
                     let p = &mut st.pools[self.index];
+                    e.server.idle(now);
                     p.idle.push(e);
                     if !p.reaper {
                         p.reaper = true;
@@ -645,7 +733,8 @@ async fn reap<C: Connector>(pool: Weak<Pool<C>>) {
 }
 
 enum Step<T> {
-    Ready(Entry<T>),
+    /// The connection, and the time the step was taken.
+    Ready(Entry<T>, Instant),
     Open,
     Wait(oneshot::Receiver<Grant<T>>),
 }
@@ -655,14 +744,22 @@ enum Step<T> {
 pub struct Checkout<C: Connector> {
     entry: Option<Entry<C::Conn>>,
     pool: Arc<Pool<C>>,
+    since: Instant,
 }
 
 impl<C: Connector> Checkout<C> {
-    /// Returns the connection to the idle list of its own pool (or to the first waiter).
-    pub fn release(mut self) {
+    /// When the connection was checked out.
+    pub(crate) fn since(&self) -> Instant {
+        self.since
+    }
+
+    /// Returns the connection to the idle list of its own pool (or to the first waiter). Returns the time.
+    pub fn release(mut self) -> Instant {
+        let now = Instant::now();
         if let Some(entry) = self.entry.take() {
-            self.pool.give_back(entry);
+            self.pool.give_back(entry, now);
         }
+        now
     }
 
     /// Closes the connection and frees its slot and upstream budget.
@@ -1793,6 +1890,7 @@ mod tests {
                     conn,
                     created: Instant::now(),
                     released: Instant::now(),
+                    server: Arc::new(stats::Server::new(0, Instant::now())),
                 })
                 .collect(),
             waiters,

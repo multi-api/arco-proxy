@@ -15,6 +15,7 @@ use crate::cancel::{KEY_LEN_3_0, KEY_LEN_3_2};
 use crate::config::PoolKey;
 use crate::pool::{Connector, Pool};
 use crate::protocol::{Startup, error_response, read_startup, write_message};
+use crate::stats::Refusal;
 
 /// Largest message accepted before authentication; SASL messages are a few hundred bytes.
 const MAX_AUTH_MESSAGE: usize = 8 * 1024;
@@ -137,14 +138,14 @@ where
     // Spares a full proxy the SCRAM work. What enforces the cap is taking the place, once the proof is verified.
     let max_clients = shared.config.node.max_clients;
     if shared.clients() >= max_clients {
-        shared.events.refused("max_clients", peer);
+        shared.events.refused(Refusal::MaxClients, peer);
         return too_many_clients(&mut stream).await;
     }
     if let Some(tls) = &shared.config.node.client_tls
         && tls.required
         && !stream.is_tls()
     {
-        shared.events.refused("tls_required", peer);
+        shared.events.refused(Refusal::TlsRequired, peer);
         return refuse(
             &mut stream,
             "28000",
@@ -202,9 +203,14 @@ where
         truncate(user, MAX_SHOWN_NAME)
     );
 
+    let pool = shared.registry.pool(&key);
+    // For a pair that has no pool the node counts.
+    let counters = pool.as_ref().map(|p| p.counters().clone());
+
     // Pre-check on recorded failures only: a key at its limit is refused before any SCRAM work.
     let Some(mut attempt) = shared.auth_limiter.begin(peer.ip(), database, user) else {
-        shared.events.login_limited(peer, database, user);
+        let counters = counters.as_deref();
+        shared.events.login_limited(peer, database, user, counters);
         return refuse(
             &mut stream,
             "53300",
@@ -217,7 +223,6 @@ where
     // An unknown (database, user) pair runs the same exchange against a verifier that no password matches and whose
     // salt is derived from the pair, so it fails exactly like a wrong password, shows a salt as stable and as
     // distinct as a real user's, and nothing reaches the server.
-    let pool = shared.registry.pool(&key);
     let unknown;
     let verifier = match (&pool, shared.verifiers.get(&key)) {
         (Some(_), Some(v)) => v,
@@ -272,7 +277,7 @@ where
         (Verdict::Accepted, Some(server_final), Some(pool)) => {
             // In this order the socket is never out of both counts.
             let Some(place) = Place::take(&shared.clients, max_clients) else {
-                shared.events.refused("max_clients", peer);
+                shared.events.refused(Refusal::MaxClients, peer);
                 return too_many_clients(&mut stream).await;
             };
             drop(admitted);
@@ -289,7 +294,8 @@ where
             }))
         }
         (Verdict::Limited, _, _) => {
-            shared.events.login_limited(peer, database, user);
+            let counters = counters.as_deref();
+            shared.events.login_limited(peer, database, user, counters);
             refuse(
                 &mut stream,
                 "53300",
@@ -299,7 +305,10 @@ where
             .await
         }
         _ => {
-            shared.events.login_failed(peer, database, user, why_not);
+            let counters = counters.as_deref();
+            shared
+                .events
+                .login_failed(peer, database, user, why_not, counters);
             refuse(&mut stream, "28P01", &failed, SessionError::AuthFailed).await
         }
     }
