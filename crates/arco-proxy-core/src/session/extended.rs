@@ -440,14 +440,15 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Records, for each `Execute` of the batch in order, what its statement does to session parameters.
-    pub(crate) fn tag_executes(&mut self, sets: &[Option<Arc<SetStmt>>]) {
+    /// Records, for each `Execute` of the batch in order, what its statement does to session parameters. Takes `sets`: a
+    /// list of them beside the slots would live as long, and is not counted.
+    pub(crate) fn tag_executes(&mut self, sets: impl IntoIterator<Item = Option<Arc<SetStmt>>>) {
         let executes = self
             .slots
             .iter_mut()
             .filter(|s| matches!(s.kind, Kind::Server(Expect::Execute)));
         for (slot, set) in executes.zip(sets) {
-            slot.set = set.clone();
+            slot.set = set;
         }
     }
 }

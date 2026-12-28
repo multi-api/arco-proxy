@@ -1437,7 +1437,6 @@ where
             failed_tx,
             may_repeat,
         );
-        plan.tag_executes(&sets);
         if let Some(mut owed) = owed {
             // One that was refused is held by its request only, besides here.
             owed.statements.retain(|s| Arc::strong_count(s) > 2);
@@ -1452,9 +1451,11 @@ where
         // Here and not where a batch is sent: it may be sent twice.
         self.pool.counters().queries.add(plan.queries);
         if plan.described.is_empty() {
+            plan.tag_executes(sets);
             drop(reqs);
             return self.send_plan(plan, memory).await;
         }
+        plan.tag_executes(sets.iter().cloned());
         self.replies.arm(std::mem::take(&mut plan.described));
         self.retry = Some(Retry {
             reqs,
@@ -1518,7 +1519,7 @@ where
             false,
             false,
         );
-        plan.tag_executes(&sets);
+        plan.tag_executes(sets);
         drop(reqs);
         self.pool.counters().reprepared.inc();
         self.send_plan(plan, memory).await

@@ -193,7 +193,7 @@ impl Transaction {
         let reqs = self.decode(messages);
         let sets = self.params.tag_batch(&reqs, &self.client);
         let mut plan = extended::plan(&reqs, &mut self.client, &mut self.prepared, false, false);
-        plan.tag_executes(&sets);
+        plan.tag_executes(sets);
         plan
     }
 
