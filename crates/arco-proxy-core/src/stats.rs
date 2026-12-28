@@ -444,6 +444,8 @@ pub struct PoolSnapshot {
     pub clients_active: usize,
     /// Clients waiting for a server connection: queued for one, or having one opened. `wait_seconds` measures this.
     pub clients_waiting: usize,
+    /// How long the one of `clients_waiting` that has waited longest has waited so far. 0 if nobody waits.
+    pub oldest_wait_seconds: f64,
     /// Clients logged in that neither hold nor wait for a server connection.
     pub clients_idle: usize,
     /// Server connections in use, or being opened.
@@ -537,17 +539,21 @@ struct Tally {
     active: usize,
     waiting: usize,
     idle: usize,
-    oldest: f64,
+    oldest_wait: f64,
+    oldest_transaction: f64,
 }
 
 impl Tally {
     fn add(&mut self, row: &ClientRow) {
         match row.state {
             ClientState::Idle => self.idle += 1,
-            ClientState::Waiting => self.waiting += 1,
+            ClientState::Waiting => {
+                self.waiting += 1;
+                self.oldest_wait = self.oldest_wait.max(row.state_seconds);
+            }
             ClientState::Active | ClientState::InTransaction => {
                 self.active += 1;
-                self.oldest = self.oldest.max(row.state_seconds);
+                self.oldest_transaction = self.oldest_transaction.max(row.state_seconds);
             }
         }
     }
@@ -600,6 +606,7 @@ impl<C: Connector> Shared<C> {
                 paused: pool.is_paused(),
                 clients_active: tally.active,
                 clients_waiting: tally.waiting,
+                oldest_wait_seconds: tally.oldest_wait,
                 clients_idle: tally.idle,
                 servers_active,
                 servers_idle,
@@ -619,7 +626,7 @@ impl<C: Connector> Shared<C> {
                 stale_statements_total: counters.stale_statements.get(),
                 reprepared_total: counters.reprepared.get(),
                 cancels_total: counters.cancels.get(),
-                oldest_transaction_seconds: tally.oldest,
+                oldest_transaction_seconds: tally.oldest_transaction,
             });
         }
 

@@ -351,6 +351,95 @@ async fn metrics_are_prometheus_text() {
     assert_eq!((counts[8], mine[10].2), (2.0, 2.0));
 }
 
+/// The first question in a spike: how long the client that has waited longest for a server connection has waited. The
+/// metric, `/status` and the console tell the same.
+#[tokio::test]
+async fn the_oldest_wait_is_the_same_everywhere() {
+    let Some(pg) = skip() else { return };
+    let name = "t14_oldest_wait";
+    let pw = create_tenant(&pg, name).await;
+    let (port, console) = (free_port(), free_port());
+    let admin = format!(
+        "\n[admin]\nlisten = \"127.0.0.1:{console}\"\npassword = {{ value = \"marker-admin-pw\" }}\n"
+    );
+    let toml = config(&pg, "", &[(name, &pw), ("other", "x")]) + &http(port, "") + &admin;
+    let proxy = start(&toml).await;
+    let (console, conn) = tokio_postgres::Config::new()
+        .host("127.0.0.1")
+        .port(console)
+        .user("arco")
+        .password("marker-admin-pw")
+        .connect(tokio_postgres::NoTls)
+        .await
+        .expect("log in to the console");
+    tokio::spawn(conn);
+    // The metric, `/status` and `SHOW POOLS`, asked in this order, for the pools `other` and `name`.
+    let shown = async || {
+        let families = parse_metrics(&get(port, "/metrics", "").await.body);
+        let samples = &families["arco_proxy_oldest_wait_seconds"].samples;
+        let metric = |database: &str| {
+            let of = labels(&[
+                ("database", database),
+                ("user", database),
+                ("upstream", "main"),
+            ]);
+            samples
+                .iter()
+                .find(|(_, l, _)| *l == of)
+                .expect("a sample")
+                .2
+        };
+        let metrics = [metric("other"), metric(name)];
+        let status = status(port).await;
+        let status = [0, 1].map(|i| status["pools"][i]["oldest_wait_seconds"].as_f64().unwrap());
+        let rows = console.simple_query("SHOW POOLS").await.unwrap();
+        let rows: Vec<f64> = rows
+            .iter()
+            .filter_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(r) => r.get("maxwait_us"),
+                _ => None,
+            })
+            .map(|us| us.parse::<f64>().unwrap() / 1e6)
+            .collect();
+        [metrics, status, [rows[0], rows[1]]]
+    };
+
+    // The pool has two connections, and both are taken: nobody waits yet.
+    let mut holders = [
+        login(&proxy, name, &pw).await,
+        login(&proxy, name, &pw).await,
+    ];
+    for h in &mut holders {
+        h.query("begin").await;
+    }
+    assert_eq!(shown().await, [[0.0; 2]; 3]);
+
+    let (mut first, mut second) = (
+        login(&proxy, name, &pw).await,
+        login(&proxy, name, &pw).await,
+    );
+    first.send_query("select 1").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    second.send_query("select 1").await;
+    status_when(port, "both wait", |s| s["pools"][1]["clients_waiting"] == 2).await;
+    let waits = shown().await;
+    for [other, mine] in waits {
+        assert_eq!(other, 0.0);
+        // Of the first of them, not of the second.
+        assert!((0.5..5.0).contains(&mine), "{waits:?}");
+    }
+    // One clock, read three times.
+    let [metric, status, row] = waits.map(|[_, mine]| mine);
+    assert!(metric <= status && status <= row + 1e-6, "{waits:?}");
+
+    for h in &mut holders {
+        h.query("commit").await;
+    }
+    first.until_ready().await;
+    second.until_ready().await;
+    assert_eq!(shown().await, [[0.0; 2]; 3]);
+}
+
 /// The members of a JSON object, in the order of the text.
 fn has_keys(object: &Value, wanted: &[&str]) {
     let wanted: BTreeSet<_> = wanted.iter().copied().collect();

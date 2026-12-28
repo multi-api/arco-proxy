@@ -701,7 +701,6 @@ struct Peaks {
     per_tenant: BTreeMap<String, i64>,
     /// Those that were encrypted and should not be, or the other way round.
     wrongly_encrypted: i64,
-    samples: usize,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -740,7 +739,9 @@ async fn tenants_never_cross() {
 
     // Samples the tenants' backends for the whole run.
     let stop_sampling = Arc::new(AtomicBool::new(false));
+    let samples = Arc::new(AtomicUsize::new(0));
     let sampler = {
+        let taken = samples.clone();
         let admin = admin_client(&pg, "postgres").await;
         let names = names.clone();
         let stop = stop_sampling.clone();
@@ -765,7 +766,7 @@ async fn tenants_never_cross() {
                     *peak = (*peak).max(n);
                 }
                 peaks.total = peaks.total.max(total);
-                peaks.samples += 1;
+                taken.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             peaks
@@ -814,6 +815,8 @@ async fn tenants_never_cross() {
         }
     }
 
+    // The rate counts from here: samples of the login phase say nothing about the run.
+    let sampled_before = samples.load(Ordering::Relaxed);
     let started = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
     let mut clients = JoinSet::new();
@@ -840,6 +843,7 @@ async fn tenants_never_cross() {
         }
     }
     let elapsed = started.elapsed();
+    let samples = samples.load(Ordering::Relaxed) - sampled_before;
     stop_sampling.store(true, Ordering::Relaxed);
     let peaks = sampler.await.expect("sampler");
     if let Some(m) = fatal {
@@ -874,13 +878,13 @@ async fn tenants_never_cross() {
         tally.allowed,
         peaks.total,
         peaks.per_tenant,
-        peaks.samples
+        samples
     );
     assert_eq!(tally.attempted, TENANTS * CLIENTS_PER_TENANT * ITERATIONS);
     assert!(
-        peaks.samples as f64 >= elapsed.as_secs_f64() * MIN_SAMPLES_PER_SECOND,
+        samples as f64 >= elapsed.as_secs_f64() * MIN_SAMPLES_PER_SECOND,
         "only {} samples of pg_stat_activity in {:.1} s",
-        peaks.samples,
+        samples,
         elapsed.as_secs_f64()
     );
     assert_eq!(

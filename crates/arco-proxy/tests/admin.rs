@@ -472,6 +472,42 @@ async fn pause_waits_for_a_pool_that_was_resumed_and_paused_again() {
     }
 }
 
+/// At the deadline one pool still has a transaction and another was resumed: it does not say that the pools stay paused.
+#[tokio::test]
+async fn pause_that_ends_unfinished_does_not_call_a_resumed_pool_paused() {
+    let Some(pg) = skip() else { return };
+    let (a, b) = ("t14_let_go_a", "t14_let_go_b");
+    let (pw_a, pw_b) = (create_tenant(&pg, a).await, create_tenant(&pg, b).await);
+    let door = Door::new();
+    let node = "query_wait_timeout = \"1s\"";
+    let toml = config(&pg, node, &[(a, &pw_a), (b, &pw_b)]) + &door.tcp(ADMIN_PW);
+    let proxy = start(&toml).await;
+    let mut cb = login(&proxy, b, &pw_b).await;
+    cb.query("begin").await;
+
+    let (mut first, mut second) = (door.raw().await, door.raw().await);
+    for (resumed, text) in [
+        (true, "not all of the pools are paused"),
+        (false, "the pools stay paused"),
+    ] {
+        let seen = proxy.stdout_lines().len();
+        first.send_query("PAUSE").await;
+        proxy
+            .expect_log_after(seen, &["\"pool_paused\"", &format!("\"{a}\"")], SOON)
+            .await;
+        if resumed {
+            second.query(&format!("RESUME {a}")).await;
+        }
+        let reply = tokio::time::timeout(SOON, first.until_ready()).await;
+        let reply = reply.expect("in time");
+        assert_eq!(tags(&reply), "EZ");
+        let (code, message) = error_fields(&reply[0]);
+        assert_eq!(code, "57014");
+        assert!(message.contains(text), "resumed: {resumed}: {message}");
+    }
+    cb.query("commit").await;
+}
+
 /// A pool that a reload removed and added again while `PAUSE` waited is another one, and serves.
 #[tokio::test]
 async fn pause_does_not_succeed_when_a_pool_was_added_again() {

@@ -156,6 +156,18 @@ for path in "$root"/php/cases/*.php; do
   fi
 done
 
+# The cases prove something about TLS, or about its absence, only if the proxy's own connections have it. The process
+# that answers a client of the proxy is the one at the end of such a connection.
+encrypted="$(docker run --rm --network arco-test --env-file "$work/proxy.env" -v "$root/php/cases":/cases:ro "$image" \
+  php -r 'require "/cases/lib.php";
+    echo one(connect("A"), "select ssl::int from pg_stat_ssl where pid = pg_backend_pid()");')"
+if [ "$encrypted" = "${ARCO_TEST_UPSTREAM_TLS:-0}" ]; then
+  echo "PASS upstream encryption is $encrypted"
+else
+  failed=1
+  echo "FAIL upstream encryption is '$encrypted', not ${ARCO_TEST_UPSTREAM_TLS:-0}"
+fi
+
 # Which message frees a statement object: run directly against PostgreSQL with log_statement = all for php_a, so a
 # plain DEALLOCATE shows in the server log while a protocol Close does not; pg_prepared_statements tells whether the
 # statement was freed at all.

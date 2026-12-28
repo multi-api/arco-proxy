@@ -6,8 +6,8 @@ use arco_proxy_core::Secret;
 use arco_proxy_core::config::{PoolConfig, PoolKey, Upstream, UpstreamTls};
 use arco_proxy_core::server::{ServerConn, ServerError};
 use test_support::{
-    TEST_CA, TestPg, create_tenant, create_tenant_md5, plain_pg, skipped, superuser_password,
-    test_pg, test_pg_tls,
+    TEST_CA, TestPg, assert_upstream_encryption, create_tenant, create_tenant_md5, plain_pg,
+    skipped, superuser_password, test_pg, test_pg_tls,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,6 +73,8 @@ async fn connects_with_scram() {
     assert_eq!(conn.params["application_name"], "arco-test");
     assert_eq!(conn.tx_status(), b'I');
     assert_eq!(conn.pool().user, "t4_scram");
+    // The other tests on `chosen` prove something about TLS, or about its absence, only if this holds.
+    assert_upstream_encryption(&pg, "t4_scram").await;
 }
 
 #[tokio::test]

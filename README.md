@@ -364,6 +364,7 @@ Metrics of each pool, with the labels `database`, `user` and `upstream`:
 |---|---|
 | `arco_proxy_pool_size`, `arco_proxy_paused` | The setting, and 1 while the pool is paused |
 | `arco_proxy_clients_active`, `arco_proxy_clients_waiting`, `arco_proxy_clients_idle` | Clients that hold a server connection, wait for one (queued, or having one opened), or neither |
+| `arco_proxy_oldest_wait_seconds` | How long the client that has waited longest for a server connection has waited so far; 0 if none waits. The first thing to look at in a spike |
 | `arco_proxy_servers_active`, `arco_proxy_servers_idle` | Server connections in use or being opened, and free |
 | `arco_proxy_oldest_transaction_seconds` | How long the client that has held a server connection longest has had it; 0 if none is held |
 | `arco_proxy_transactions_total`, `arco_proxy_queries_total` | Transactions ended, and queries forwarded to a server |

@@ -96,6 +96,7 @@ object!(PoolSnapshot {
     paused,
     clients_active,
     clients_waiting,
+    oldest_wait_seconds,
     clients_idle,
     servers_active,
     servers_idle,
@@ -401,6 +402,12 @@ pub fn metrics(snapshot: &Snapshot) -> String {
         "gauge",
         "Clients waiting for a server connection: queued for one, or having one opened.",
         |p| p.clients_waiting,
+    );
+    m.pools(
+        "oldest_wait_seconds",
+        "gauge",
+        "How long the client that has waited longest for a server connection has waited so far; 0 if none waits.",
+        |p| p.oldest_wait_seconds,
     );
     m.pools(
         "clients_idle",

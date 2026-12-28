@@ -176,6 +176,10 @@ const poolsTable = new Table(byId("pools"), Infinity, [
   words("State", (p) => (p.paused ? "Paused" : "Serving"), { mark: (p) => (p.paused ? "warn" : "") }),
   number("Clients active", (p) => p.clients_active),
   number("Clients waiting", (p) => p.clients_waiting, { mark: alarm((p) => p.clients_waiting) }),
+  time("Oldest wait", (p) => p.oldest_wait_seconds, {
+    text: (p) => (p.clients_waiting > 0 ? duration(p.oldest_wait_seconds) : NONE),
+    mark: alarm((p) => p.clients_waiting),
+  }),
   number("Clients idle", (p) => p.clients_idle),
   number("Servers in use", (p) => p.servers_active),
   number("Servers idle", (p) => p.servers_idle),

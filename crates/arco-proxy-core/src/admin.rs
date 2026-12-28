@@ -39,7 +39,7 @@ use crate::session::{
     CUT_TIMEOUT, FLUSH_AT, FrontendReader, Place, SHUTTING_DOWN, SessionError, Shared, Verdict,
     auth_request, linger, negotiate, prove, write_flush,
 };
-use crate::stats::{ClientRow, ClientState, NodeSnapshot, PoolSnapshot, ServerRow};
+use crate::stats::{ClientRow, NodeSnapshot, PoolSnapshot, ServerRow};
 
 /// The one user there is.
 const USER: &str = "arco";
@@ -610,13 +610,11 @@ where
                     pool.until_drained().await;
                 }
             };
-            tokio::select! {
+            let in_time = tokio::select! {
                 biased;
-                done = tokio::time::timeout_at(deadline, all) => if done.is_err() {
-                    return Ok(Err(PAUSE_UNFINISHED));
-                },
+                done = tokio::time::timeout_at(deadline, all) => done.is_ok(),
                 () = self.reader.until_closed(&mut self.stream, MAX_MESSAGE) => return Err(Closed(None)),
-            }
+            };
             // While it waited for one, another may have been resumed, or removed and added again. One that was removed
             // counts as long as it has connections.
             for pool in self.pools(database) {
@@ -630,6 +628,9 @@ where
             if pools.iter().all(|pool| pool.is_drained()) {
                 return Ok(Ok(()));
             }
+            if !in_time {
+                return Ok(Err(PAUSE_UNFINISHED));
+            }
         }
     }
 
@@ -637,17 +638,7 @@ where
         match what {
             Show::Pools => {
                 let snapshot = self.shared.snapshot();
-                let clients = snapshot.clients;
-                let mut waits: std::collections::HashMap<(&str, &str), f64> = Default::default();
-                for c in clients.iter().filter(|c| c.state == ClientState::Waiting) {
-                    let longest = waits.entry((&c.database, &c.user)).or_default();
-                    *longest = longest.max(c.state_seconds);
-                }
-                let rows = snapshot.pools.iter().map(|p| {
-                    let wait = waits.get(&(p.database.as_str(), p.user.as_str()));
-                    pool_row(p, wait.copied().unwrap_or_default())
-                });
-                self.table(POOLS, rows).await
+                self.table(POOLS, snapshot.pools.iter().map(pool_row)).await
             }
             Show::Clients => {
                 let snapshot = self.shared.snapshot();
@@ -912,8 +903,7 @@ const POOLS: Columns = {
     ]
 };
 
-/// `longest_wait`: of a client that waits now, in seconds.
-fn pool_row(p: &PoolSnapshot, longest_wait: f64) -> Vec<Cell> {
+fn pool_row(p: &PoolSnapshot) -> Vec<Cell> {
     vec![
         text(p.database.clone()),
         text(p.user.clone()),
@@ -925,7 +915,7 @@ fn pool_row(p: &PoolSnapshot, longest_wait: f64) -> Vec<Cell> {
         number(p.clients_idle),
         number(p.servers_active),
         number(p.servers_idle),
-        micros(longest_wait),
+        micros(p.oldest_wait_seconds),
     ]
 }
 

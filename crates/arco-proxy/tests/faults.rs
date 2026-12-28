@@ -165,7 +165,7 @@ async fn scripted_server(tls: bool) -> (u16, mpsc::UnboundedReceiver<Vec<u8>>) {
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = mpsc::unbounded_channel();
     let acceptor = tls.then(|| {
-        let c = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let c = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let key = PrivatePkcs8KeyDer::from(c.key_pair.serialize_der());
         let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
@@ -203,7 +203,8 @@ async fn closed_connection_sends_terminate() {
         } else {
             UpstreamTls::Disable
         };
-        let pg = TestPg::new("localhost", port, tls_mode);
+        // An address, not a name: `dns_change_is_followed` rewrites `/etc/hosts` meanwhile.
+        let pg = TestPg::new("127.0.0.1", port, tls_mode);
         let node = "server_idle_timeout = \"1s\"";
         let proxy = spawn_proxy(Path::new(BIN), &config(node, &pg, "d", "pw")).await;
         let mut c = RawClient::connect(proxy.port, "d", "d", "pw")
@@ -543,6 +544,7 @@ async fn pool_saturation_under_reload() {
     resize(1).await;
     let released = async {
         settle().await;
+        assert_eq!(env.numbers().await.0["clients_waiting"], 50);
         for h in &mut holders {
             assert_eq!(tags(&h.query("commit").await), "CZ");
         }
