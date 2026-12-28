@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Build what is published, for this machine's architecture or the one given (another one is emulated: slow).
+# Usage: scripts/release-build [--check] [amd64|arm64]
+# Writes dist/arco-proxy-<version>-linux-<arch>, a static binary, and its .sha256, and loads the image
+# arco-proxy:<version>, which holds the same binary. Pushes nothing. Needs only Docker.
+# --check then tests the two. It uses the arco-test-pg of scripts/test-pg.sh: if that is not running, it is started, and
+# removed at the end.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+check=0 arch="$(docker version --format '{{.Server.Arch}}')"
+for arg in "$@"; do
+  case "$arg" in
+    --check) check=1 ;;
+    amd64 | arm64) arch="$arg" ;;
+    *) echo "usage: $0 [--check] [amd64|arm64]" >&2; exit 2 ;;
+  esac
+done
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+file="arco-proxy-$version-linux-$arch" image="arco-proxy:$version" platform="linux/$arch"
+
+mkdir -p dist
+work="$(mktemp -d dist/.release.XXXXXX)"
+id="arco-release-$$" started_pg=0 made_network=0
+cleanup() {
+  trap '' HUP INT TERM
+  docker rm -f -v "$id-tools" "$id-files" "$id-bare" "$id-proxy" "$id-psql" >/dev/null 2>&1 || true
+  [ "$started_pg" = 0 ] || scripts/test-pg.sh down
+  [ "$made_network" = 0 ] || docker network rm arco-test >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+
+old="$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null || true)"
+docker build --platform "$platform" --target binary --output "type=local,dest=$work/binary" .
+docker build --platform "$platform" --target runtime --provenance=false --load -t "$image" .
+# The image that had the name before is of no use to anybody without it.
+if [ -n "$old" ] && [ "$(docker image inspect --format '{{len .RepoTags}}' "$old" 2>/dev/null)" = 0 ]; then
+  docker image rm "$old" >/dev/null 2>&1 || true
+fi
+
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+mv "$work/binary/arco-proxy" "dist/$file"
+chmod 755 "dist/$file"
+(cd dist && sha256 "$file" >"$file.sha256")
+echo "dist/$file: $(wc -c <"dist/$file" | tr -d ' ') bytes"
+echo "$image ($platform)"
+[ "$check" = 1 ] || exit 0
+
+ok() { echo "ok: $*"; }
+fail() { echo "FAILED: $*" >&2; exit 1; }
+
+# This image has `file` and `openssl`; scripts/test-pg.sh uses it too.
+tools() { docker run --rm --name "$id-tools" --user "$(id -u):$(id -g)" "$@"; }
+tools_image="${ARCO_RUST_IMAGE:-rust:1-bookworm}"
+
+kind="$(tools -v "$PWD/dist:/dist:ro" "$tools_image" file -b "/dist/$file")"
+case "$arch:$kind" in
+  amd64:*x86-64*static* | arm64:*aarch64*static*) ok "static: $kind" ;;
+  *) fail "not a static binary for $arch: $kind" ;;
+esac
+
+user="$(docker image inspect --format '{{.Config.User}}' "$image")"
+[ "$user" = 65532:65532 ] || fail "the image runs as '$user'"
+ok "runs as $user"
+
+docker create --name "$id-files" --platform "$platform" "$image" >/dev/null
+docker export -o "$work/files.tar" "$id-files"
+# Docker itself adds the names left out here to every container.
+files="$(tar -tf "$work/files.tar" | LC_ALL=C sort | grep -vxE \
+  '\.dockerenv|(dev|dev/pts|dev/shm|etc|proc|sys)/|dev/console|etc/(hostname|hosts|mtab|resolv\.conf)' | tr '\n' ' ')"
+[ "$files" = "LICENSE NOTICE arco-proxy " ] || fail "the image holds: $files"
+ok "holds only: $files"
+tar -xOf "$work/files.tar" arco-proxy | cmp - "dist/$file" || fail "the binary in the image is not dist/$file"
+ok "the binary in the image is dist/$file"
+
+code=0
+docker run --rm --name "$id-bare" --platform "$platform" "$image" >"$work/out" 2>"$work/err" || code=$?
+[ "$code" = 1 ] && [ "$(wc -l <"$work/err" | tr -d ' ')" = 1 ] ||
+  fail "without a configuration: exit code $code, and on stderr: $(cat "$work/err")"
+ok "without a configuration: exit code 1, $(cat "$work/err")"
+
+if [ "$(docker inspect --format '{{.State.Running}}' arco-test-pg 2>/dev/null)" != true ]; then
+  docker network inspect arco-test >/dev/null 2>&1 || made_network=1
+  started_pg=1
+  scripts/test-pg.sh up
+fi
+server_version() { docker exec arco-test-pg psql -U postgres -XAtc 'select version()'; }
+direct="$(server_version)" || fail "arco-test-pg cannot be reached"
+echo "SERVER arco-test-pg: $direct"
+
+# Read by the image's own user, which is not the one who runs this.
+mkdir "$work/config" && chmod 755 "$work/config"
+tools -v "$PWD/$work/config:/config" -w /config "$tools_image" openssl req -x509 -newkey ec \
+  -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=arco-release -addext "subjectAltName=DNS:$id-proxy" \
+  -keyout key.pem -out cert.pem 2>/dev/null
+cat >"$work/config/arco-proxy.toml" <<'TOML'
+[node.tls]
+cert_file = "/etc/arco-proxy/cert.pem"
+key_file = "/etc/arco-proxy/key.pem"
+required = true
+
+[upstreams.main]
+host = "arco-test-pg"
+upstream_max = 2
+tls = "disable"
+
+[[pools]]
+upstream = "main"
+database = "postgres"
+user = "postgres"
+password = { value = "adminpw" }
+pool_size = 2
+TOML
+chmod 644 "$work"/config/*
+docker run -d --name "$id-proxy" --platform "$platform" --network arco-test -v "$PWD/$work/config:/etc/arco-proxy:ro" \
+  "$image" >/dev/null
+listening=0
+for _ in $(seq 1 60); do
+  docker logs "$id-proxy" >"$work/log" 2>&1
+  if grep -q '"event":"listening"' "$work/log"; then listening=1; break; fi
+  sleep 0.5
+done
+[ "$listening" = 1 ] || fail "not listening after 30 s: $(cat "$work/log")"
+ok "listening"
+
+through="$(docker run --rm --name "$id-psql" --network arco-test -e PGPASSWORD=adminpw \
+  -v "$PWD/$work/config/cert.pem:/cert.pem:ro" "$(docker inspect --format '{{.Config.Image}}' arco-test-pg)" \
+  psql -XAtc 'select version()' \
+  "host=$id-proxy dbname=postgres user=postgres sslmode=verify-full sslrootcert=/cert.pem")" ||
+  fail "psql through the proxy: $(docker logs "$id-proxy" 2>&1)"
+[ "$through" = "$direct" ] || fail "psql through the proxy says: $through"
+ok "psql over TLS, to a server given by its name: $through"
+
+docker stop -t 30 "$id-proxy" >/dev/null
+code="$(docker inspect --format '{{.State.ExitCode}}' "$id-proxy")"
+[ "$code" = 0 ] || fail "SIGTERM ended it with exit code $code"
+ok "SIGTERM ends it with 0"
+echo "SERVER arco-test-pg: $(server_version)"
+echo "PASSED: $platform"

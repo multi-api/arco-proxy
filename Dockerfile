@@ -1,0 +1,22 @@
+# The published binary and image. scripts/release-build builds both.
+
+# rust:1.100.1-alpine3.25, for amd64 and arm64. Its C library is musl, which Rust links statically.
+FROM rust@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+# A member of the workspace names it, so cargo wants it there.
+COPY bench/burst.rs bench/
+RUN cargo build --locked --release -p arco-proxy
+
+# Only the file, to be exported.
+FROM scratch AS binary
+COPY --from=build /src/target/release/arco-proxy /arco-proxy
+
+# The certificates for Amazon RDS are in the binary. Any other CA is mounted, as the configuration is.
+FROM scratch AS runtime
+COPY --from=binary /arco-proxy /arco-proxy
+COPY LICENSE NOTICE /
+USER 65532:65532
+ENTRYPOINT ["/arco-proxy"]
+CMD ["--config", "/etc/arco-proxy/arco-proxy.toml"]

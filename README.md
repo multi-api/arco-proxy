@@ -270,10 +270,12 @@ use `memory_limit`, a few KB for each idle client, and that part.
 
 **The formula leaves out** what is small, or takes a special case:
 
-- the process itself. Measured with 8 threads, in a release build with glibc: 5.0 MiB without a connection and 5.9 MiB with 20
-  idle clients and 20 free server connections; with TLS on both sides 6.2 and 8.7 MiB. A debug build takes 9.0 to 14.0 MiB
-- what the allocator keeps free for later: about 2.5 MiB were seen with 8 threads (glibc, a debug build). There is a thread for
-  each processor
+- the process itself. Measured with 8 threads on the static release binary (musl, arm64) that `scripts/release-build` makes: 3.4 MiB
+  without a connection and 4.2 MiB with 20 idle clients and 20 free server connections; with TLS on both sides 4.6 and 6.7 MiB.
+  A release build with glibc takes about 1.5 MiB more
+- what stays with the process after large replies. With the same binary, 20 clients that were idle again after a row of 64 MiB
+  each left it 1.3 MiB larger than before, and 1.6 MiB with TLS on both sides; with glibc up to 6.1 MiB. It can grow with the
+  number of threads, one for each processor
 - connections that have not logged in, up to `max_unauthenticated` (2,000 by default) besides `max_clients`. The proxy takes no
   startup packet longer than 10,000 bytes and no message of the login longer than 8 KiB, but the TLS library takes a handshake
   message of up to 64 KiB. What they add up to has not been measured
@@ -286,8 +288,8 @@ use `memory_limit`, a few KB for each idle client, and that part.
 
 **A long row does not take more memory than a short one.** A message longer than 64 KiB is passed on in parts as it arrives, and
 the next part is read only when the client has taken the one before. A test holds the proxy to it: 20 rows of 64 MiB on 20
-connections at once, all of them stopped halfway, make the process grow by about 2 MiB, and by about 6 MiB with TLS on both
-sides (a debug build with glibc). Two things follow:
+connections at once, all of them stopped halfway, make the process grow by up to 1.3 MiB, and by up to 3.6 MiB with TLS on both
+sides (the static release binary; a build with glibc grows by up to 2 and 7 MiB). Two things follow:
 
 - **a client that reads a large row slowly holds its server connection** until it has read it, as with any long result.
   `client_write_timeout` bounds the wait for each part, not for the row

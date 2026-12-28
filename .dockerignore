@@ -1,0 +1,8 @@
+# Only what the release build reads (Dockerfile) is sent to Docker.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!bench/burst.rs
+!LICENSE
+!NOTICE
