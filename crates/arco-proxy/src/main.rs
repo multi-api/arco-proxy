@@ -1,7 +1,8 @@
-//! arco-proxy binary: `arco-proxy --config <path>`.
+//! arco-proxy binary: `arco-proxy --config <path>`. `arco-proxy --version` prints the version and exits.
 //!
-//! Bad arguments and a configuration that cannot be loaded at the start are text on stderr. Otherwise stdout carries the
-//! log, one JSON object per line ([`arco_proxy_core::log`]), and nothing else is written. `ARCO_LOG` sets its level.
+//! Bad arguments, a configuration that cannot be loaded at the start and the place of a panic are text on stderr.
+//! Otherwise stdout carries the log, one JSON object per line ([`arco_proxy_core::log`]), and nothing else is written.
+//! `ARCO_LOG` sets its level.
 //!
 //! SIGHUP reads the file again, once the proxy listens, and so does `RELOAD` in the admin console. SIGTERM or SIGINT drains and exits; a second one does not wait.
 #![forbid(unsafe_code)]
@@ -9,6 +10,8 @@
 mod config_file;
 mod http;
 
+use std::backtrace::{Backtrace, BacktraceStatus};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -32,10 +35,18 @@ const RUNTIME_END: Duration = Duration::from_millis(200);
 /// Longest wait at exit for the log to be written out.
 const LOG_FLUSH: Duration = Duration::from_secs(1);
 
-fn config_path() -> Option<PathBuf> {
+enum Arguments {
+    Config(PathBuf),
+    Version,
+}
+
+fn arguments() -> Option<Arguments> {
     let mut args = std::env::args_os().skip(1);
     match (args.next(), args.next(), args.next()) {
-        (Some(flag), Some(path), None) if flag == "--config" => Some(PathBuf::from(path)),
+        (Some(flag), Some(path), None) if flag == "--config" => {
+            Some(Arguments::Config(PathBuf::from(path)))
+        }
+        (Some(flag), None, None) if flag == "--version" => Some(Arguments::Version),
         _ => None,
     }
 }
@@ -58,9 +69,16 @@ fn startup_failed(reason: &str, listen: Option<SocketAddr>, e: &std::io::Error) 
 }
 
 fn main() -> ExitCode {
-    let Some(path) = config_path() else {
-        eprintln!("usage: arco-proxy --config <path>");
-        return ExitCode::from(2);
+    let path = match arguments() {
+        Some(Arguments::Config(path)) => path,
+        Some(Arguments::Version) => {
+            println!("arco-proxy {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        None => {
+            eprintln!("usage: arco-proxy --config <path> | --version");
+            return ExitCode::from(2);
+        }
     };
     let Some(level) = log_level() else {
         eprintln!("arco-proxy: ARCO_LOG must be error, warn, info or debug");
@@ -98,18 +116,25 @@ fn start(path: PathBuf) -> ExitCode {
     }
 }
 
-/// From here on a panic leaves a line in the log besides what it prints to stderr: where, but not its message, which can
-/// carry data.
+/// From here on a panic leaves a line in the log and one on stderr, for when nobody reads the log: where, but not its
+/// message, which can carry data of a client. With `RUST_BACKTRACE` set the calls that led to it follow on stderr.
 fn log_panics() {
-    let print = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic| {
+    std::panic::set_hook(Box::new(|panic| {
         let mut fields = vec![("reason", Value::Str("panic"))];
         if let Some(at) = panic.location() {
             fields.push(("file", Value::Str(at.file())));
             fields.push(("line", Value::U64(at.line().into())));
         }
         log::event(Level::Error, "internal", &fields);
-        print(panic);
+        // Not `eprintln!`, which panics itself if stderr is closed.
+        let mut stderr = std::io::stderr();
+        if let Some(at) = panic.location() {
+            let _ = writeln!(stderr, "arco-proxy: panic at {}:{}", at.file(), at.line());
+        }
+        let calls = Backtrace::capture();
+        if calls.status() == BacktraceStatus::Captured {
+            let _ = writeln!(stderr, "{calls}");
+        }
     }));
 }
 
@@ -378,8 +403,11 @@ mod tests {
     fn a_panic_is_logged_without_its_message() {
         let lines = Lines::default();
         log::init(Level::Info, Box::new(lines.clone()));
+        // The other tests of this process keep theirs, which prints why one failed.
+        let usual = std::panic::take_hook();
         log_panics();
         let ended = std::thread::spawn(|| panic!("hunter2")).join();
+        std::panic::set_hook(usual);
         assert!(ended.is_err());
         assert!(log::flush(Duration::from_secs(5)));
         let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
@@ -388,6 +416,23 @@ mod tests {
         });
         assert!(found, "{text}");
         assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    /// What a panic prints to stderr has no message either. Seen from outside, by running the test above in a process
+    /// of its own.
+    #[test]
+    fn a_panic_prints_no_message() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_panic_is_logged_without_its_message"])
+            .arg("--nocapture")
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("arco-proxy: panic at "), "{said}");
+        assert!(said.contains("main.rs:"), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
     }
 
     #[tokio::test]

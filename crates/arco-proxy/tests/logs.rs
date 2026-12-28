@@ -385,6 +385,25 @@ async fn shutdown_writes_the_end_of_every_session() {
     assert_eq!(events(&log, "client_disconnected").len(), 20, "{text}");
 }
 
+/// `--version` alone prints the version of the crate, and needs no configuration.
+#[test]
+fn the_version_is_printed() {
+    let run = |args: &[&str]| {
+        let mut command = Command::new(BIN);
+        command.args(args).stdin(Stdio::null());
+        command.output().expect("run the proxy")
+    };
+    let out = run(&["--version"]);
+    let said = String::from_utf8(out.stdout).unwrap();
+    let expected = concat!("arco-proxy ", env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!((out.status.code(), said.as_str()), (Some(0), expected));
+    assert!(out.stderr.is_empty());
+
+    let out = run(&["--version", "--config"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+}
+
 /// Before the configuration is loaded errors are text on stderr; after it they are events on stdout.
 #[test]
 fn startup_failures() {
