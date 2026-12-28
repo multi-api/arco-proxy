@@ -8,6 +8,6 @@ pub use build::{
     parse_complete, ready_for_query,
 };
 pub use codec::{
-    CodecError, MAX_MESSAGE_LEN, MAX_STARTUP_LEN, Message, Startup, read_message, read_startup,
-    write_message,
+    CodecError, MAX_MESSAGE_LEN, MAX_STARTUP_LEN, Message, Startup, read_message,
+    read_message_limited, read_startup, write_message,
 };

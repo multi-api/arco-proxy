@@ -13,6 +13,8 @@ pub const MAX_STARTUP_LEN: usize = 10_000;
 const SSL_REQUEST: u32 = 80_877_103;
 const CANCEL_REQUEST: u32 = 80_877_102;
 const GSSENC_REQUEST: u32 = 80_877_104;
+/// Largest step by which a message buffer grows while its payload arrives.
+const READ_CHUNK: usize = 64 * 1024;
 const MAX_CANCEL_KEY: usize = 256;
 
 /// A regular frontend/backend message. `payload` excludes the tag and the length word.
@@ -168,10 +170,22 @@ fn take_cstr(body: &mut &[u8]) -> Result<String, CodecError> {
     Ok(s)
 }
 
-/// Reads one tagged message. The payload is split off `buf` without copying; `buf` is reused across calls.
+/// Reads one tagged message, accepting up to [`MAX_MESSAGE_LEN`] bytes.
 pub async fn read_message<R: AsyncRead + Unpin>(
     r: &mut R,
     buf: &mut BytesMut,
+) -> Result<Message, CodecError> {
+    read_message_limited(r, buf, MAX_MESSAGE_LEN).await
+}
+
+/// Reads one tagged message whose length word is at most `max`, else `TooLarge` before any payload is read.
+///
+/// Memory grows in steps of at most [`READ_CHUNK`] as bytes actually arrive, never by the announced length. The payload
+/// is split off `buf` without copying, so the returned `Bytes` owns that allocation and `buf` starts empty again.
+pub async fn read_message_limited<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut BytesMut,
+    max: usize,
 ) -> Result<Message, CodecError> {
     let mut header = [0u8; 5];
     r.read_exact(&mut header).await?;
@@ -180,16 +194,20 @@ pub async fn read_message<R: AsyncRead + Unpin>(
     if len < 4 {
         return Err(CodecError::Malformed("message length is below 4"));
     }
-    if len > MAX_MESSAGE_LEN {
-        return Err(CodecError::TooLarge {
-            len,
-            max: MAX_MESSAGE_LEN,
-        });
+    if len > max {
+        return Err(CodecError::TooLarge { len, max });
     }
     let payload_len = len - 4;
     buf.clear();
-    buf.resize(payload_len, 0);
-    r.read_exact(&mut buf[..]).await?;
+    while buf.len() < payload_len {
+        let want = (payload_len - buf.len()).min(READ_CHUNK);
+        buf.reserve(want);
+        // `take` keeps read_buf from reading past this message into the next one.
+        let n = (&mut *r).take(want as u64).read_buf(buf).await?;
+        if n == 0 {
+            return Err(CodecError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+    }
     Ok(Message {
         tag,
         payload: buf.split().freeze(),
@@ -249,6 +267,46 @@ mod tests {
             other => panic!("expected TooLarge, got {other:?}"),
         }
         assert!(r.is_empty(), "header fully consumed, nothing more");
+    }
+
+    #[tokio::test]
+    async fn large_header_short_body_is_io_error_without_big_allocation() {
+        let mut data = vec![b'D'];
+        data.extend_from_slice(&(MAX_MESSAGE_LEN as u32).to_be_bytes());
+        data.extend_from_slice(&[0u8; 10]);
+        let mut r = &data[..];
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            read_message(&mut r, &mut buf).await,
+            Err(CodecError::Io(_))
+        ));
+        assert!(
+            buf.capacity() <= 2 * READ_CHUNK,
+            "capacity was {}",
+            buf.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn limited_rejects_over_max() {
+        let mut hdr = vec![b'p'];
+        hdr.extend_from_slice(&1025u32.to_be_bytes());
+        let mut r = &hdr[..];
+        match read_message_limited(&mut r, &mut BytesMut::new(), 1024).await {
+            Err(CodecError::TooLarge { len, max }) => assert_eq!((len, max), (1025, 1024)),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        assert!(r.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_message_roundtrips() {
+        let payload = vec![7u8; 3 * READ_CHUNK + 5];
+        let mut out = BytesMut::new();
+        write_message(&mut out, b'd', &payload);
+        let mut r = &out[..];
+        let m = read_message(&mut r, &mut BytesMut::new()).await.unwrap();
+        assert_eq!(&m.payload[..], &payload[..]);
     }
 
     #[tokio::test]
