@@ -48,6 +48,7 @@ use rand::TryRngCore;
 use rand::rngs::OsRng;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -72,8 +73,6 @@ use statements::{
 };
 use stream::{ClientStream, FrontendReader};
 
-/// Startup, TLS and authentication must finish within this time, so a stalled client holds only a socket.
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on the ROLLBACK sent for a client that left inside a transaction; past it the connection is closed.
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on writing a final error to a client that is going away.
@@ -113,7 +112,7 @@ pub enum SessionError {
     Client(std::io::ErrorKind),
     /// The client broke the protocol.
     Protocol(&'static str),
-    /// Startup and authentication took longer than 30 s.
+    /// Startup and authentication took longer than `startup_timeout`.
     StartupTimeout,
     /// The client accepted no output, or sent nothing, for as long as the named setting allows.
     ClientTimeout(&'static str),
@@ -121,7 +120,7 @@ pub enum SessionError {
     Tls,
     /// The client failed SCRAM authentication (wrong password or unknown database/user).
     AuthFailed,
-    /// Refused before authentication: too many clients, too many failures, TLS required.
+    /// Refused at login: too many clients, too many failures, TLS required, an unsupported startup parameter.
     Refused(&'static str),
     /// A server connection could not be opened, or was lost while in use.
     Server(&'static str),
@@ -132,7 +131,9 @@ impl fmt::Display for SessionError {
         match self {
             Self::Client(kind) => write!(f, "client connection error: {kind}"),
             Self::Protocol(m) => write!(f, "client protocol violation: {m}"),
-            Self::StartupTimeout => f.write_str("client did not finish startup within 30 s"),
+            Self::StartupTimeout => {
+                f.write_str("client did not finish startup within startup_timeout")
+            }
             Self::ClientTimeout(setting) => write!(f, "client closed after {setting}"),
             Self::Tls => f.write_str("TLS handshake with the client failed"),
             Self::AuthFailed => f.write_str("client authentication failed"),
@@ -180,7 +181,10 @@ pub struct Shared<C: Connector> {
     statement_key: StatementKey,
     tls: Option<TlsAcceptor>,
     server_params: Mutex<HashMap<PoolKey, ServerParams>>,
-    clients: AtomicUsize,
+    /// Sockets that have not finished authentication, and authenticated clients. A socket is in one of them; while it
+    /// moves it is in both, never in neither.
+    unauthenticated: Arc<AtomicUsize>,
+    clients: Arc<AtomicUsize>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -222,7 +226,8 @@ impl<C: Connector> Shared<C> {
             statement_key,
             tls,
             server_params: Mutex::new(HashMap::new()),
-            clients: AtomicUsize::new(0),
+            unauthenticated: Arc::default(),
+            clients: Arc::default(),
             shutdown: watch::channel(false).0,
         })
     }
@@ -233,9 +238,31 @@ impl<C: Connector> Shared<C> {
         self.shutdown.send_replace(true);
     }
 
-    /// Client connections currently open, authenticated or not.
+    /// Counts a socket just accepted against `max_unauthenticated` and starts its `startup_timeout`. `None`: the cap
+    /// is reached and the socket is to be closed at once.
+    pub fn admit(&self) -> Option<Unauthenticated> {
+        let place = Place::take(&self.unauthenticated, self.config.node.max_unauthenticated)?;
+        Some(Unauthenticated {
+            _place: place,
+            since: Instant::now(),
+        })
+    }
+
+    /// Authenticated clients.
     pub fn clients(&self) -> usize {
         self.clients.load(Ordering::SeqCst)
+    }
+
+    /// Sockets that have not finished authentication.
+    pub fn unauthenticated(&self) -> usize {
+        self.unauthenticated.load(Ordering::SeqCst)
+    }
+
+    /// Client sockets, authenticated or not. Zero only if there is none: one that logs in between the two reads is
+    /// counted twice, not missed, because the count it leaves is read first.
+    pub fn open_sockets(&self) -> usize {
+        let unauthenticated = self.unauthenticated();
+        unauthenticated + self.clients()
     }
 }
 
@@ -313,26 +340,33 @@ fn tls_acceptor(t: &ClientTls) -> Result<TlsAcceptor, ConfigError> {
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-/// Counts a client connection for `max_clients` for as long as it lives.
-struct ClientSlot<'a> {
-    count: &'a AtomicUsize,
-    over_limit: bool,
-}
+/// One place in a capped count, given back on drop.
+struct Place(Arc<AtomicUsize>);
 
-impl<'a> ClientSlot<'a> {
-    fn new(count: &'a AtomicUsize, max: usize) -> Self {
-        let n = count.fetch_add(1, Ordering::SeqCst) + 1;
-        Self {
-            count,
-            over_limit: n > max,
-        }
+impl Place {
+    /// Checks the cap and takes the place in one step, so that a burst cannot exceed it.
+    fn take(count: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        count
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(count.clone()))
     }
 }
 
-impl Drop for ClientSlot<'_> {
+impl Drop for Place {
     fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// An accepted socket that has not finished authentication, counted against `max_unauthenticated` until this is
+/// dropped. From [`Shared::admit`].
+pub struct Unauthenticated {
+    _place: Place,
+    /// When the socket was accepted.
+    since: Instant,
 }
 
 fn log_upstream(key: &PoolKey, e: &ServerError) {
@@ -343,22 +377,22 @@ fn log_upstream(key: &PoolKey, e: &ServerError) {
     );
 }
 
-/// Serves one client connection from the startup packet to the end.
+/// Serves one client connection from the startup packet to the end. `admitted` is from [`Shared::admit`], called when
+/// the socket was accepted.
 pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     stream: S,
     peer: SocketAddr,
     shared: Arc<Shared<impl Connector<Conn = ServerConn>>>,
+    admitted: Unauthenticated,
 ) -> Result<(), SessionError> {
-    let slot = ClientSlot::new(&shared.clients, shared.config.node.max_clients);
-    let login = tokio::time::timeout(
-        STARTUP_TIMEOUT,
-        startup::login(stream, peer, &shared, slot.over_limit),
-    )
-    .await
-    .map_err(|_| SessionError::StartupTimeout)??;
+    let deadline = admitted.since + shared.config.node.startup_timeout;
+    let login = tokio::time::timeout_at(deadline, startup::login(stream, peer, &shared, admitted))
+        .await
+        .map_err(|_| SessionError::StartupTimeout)??;
     let Some(login) = login else {
         return Ok(());
     };
+    let place = login.place;
 
     let startup_params = params::startup_state(&login.params);
     let mut session = Session {
@@ -404,7 +438,7 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     session.flush().await?;
     let result = session.run().await;
     drop(cancel);
-    drop(slot);
+    drop(place);
     result
 }
 
@@ -1373,6 +1407,17 @@ mod tests {
     }
 
     async fn login(c: &mut DuplexStream) {
+        let proof = login_until_proof(c).await;
+        send(c, b'p', &proof).await;
+        loop {
+            if recv(c).await.tag == b'Z' {
+                return;
+            }
+        }
+    }
+
+    /// Logs in up to the server's challenge; returns the client-final message that answers it.
+    async fn login_until_proof(c: &mut DuplexStream) -> Vec<u8> {
         let mut body = 196_608u32.to_be_bytes().to_vec();
         body.extend_from_slice(b"user\0u\0database\0d\0\0");
         let mut packet = ((body.len() + 4) as u32).to_be_bytes().to_vec();
@@ -1386,13 +1431,7 @@ mod tests {
         p.extend_from_slice(&first);
         send(c, b'p', &p).await;
         let m = recv(c).await;
-        let fin = scram.handle_server_first(&m.payload[4..]).unwrap();
-        send(c, b'p', &fin).await;
-        loop {
-            if recv(c).await.tag == b'Z' {
-                return;
-            }
-        }
+        scram.handle_server_first(&m.payload[4..]).unwrap()
     }
 
     #[tokio::test]
@@ -1418,6 +1457,7 @@ mod tests {
             server_side,
             "127.0.0.1:1".parse().unwrap(),
             shared.clone(),
+            shared.admit().unwrap(),
         ));
         tokio::time::timeout(Duration::from_secs(10), async {
             login(&mut c).await;
@@ -1561,6 +1601,7 @@ mod tests {
             server_side,
             "127.0.0.1:1".parse().unwrap(),
             shared.clone(),
+            shared.admit().unwrap(),
         ));
         login(&mut c).await;
         send(&mut c, b'Q', query).await;
@@ -1574,6 +1615,7 @@ mod tests {
             server_side,
             "127.0.0.1:2".parse().unwrap(),
             shared.clone(),
+            shared.admit().unwrap(),
         ));
         login(&mut c).await;
         send(&mut c, b'Q', b"SELECT 1\0").await;
@@ -1725,6 +1767,75 @@ mod tests {
         assert_eq!(pool.stats().idle, 1, "reset and returned");
         assert!(log.lock().unwrap().last().unwrap().starts_with("RESET"));
         drop(stalled);
+    }
+
+    /// Two clients pass the early check for room and answer the challenge; only the first to prove its password gets
+    /// the one place. Until then neither counts as a client.
+    #[tokio::test]
+    async fn the_place_of_a_client_is_taken_with_the_proof() {
+        let (shared, _pool, _log) = stall_setup_with(|n| {
+            n.max_clients = 1;
+            n.max_unauthenticated = 2;
+        })
+        .await;
+        let connect = || {
+            let (c, server_side) = tokio::io::duplex(64 * 1024);
+            let admitted = shared.admit().unwrap();
+            let peer = "127.0.0.1:1".parse().unwrap();
+            let session = tokio::spawn(serve_client(server_side, peer, shared.clone(), admitted));
+            (c, session)
+        };
+        let ((mut a, a_session), (mut b, b_session)) = (connect(), connect());
+        assert!(shared.admit().is_none(), "the cap is reached");
+        let proof_a = login_until_proof(&mut a).await;
+        let proof_b = login_until_proof(&mut b).await;
+        assert_eq!((shared.unauthenticated(), shared.clients()), (2, 0));
+
+        send(&mut a, b'p', &proof_a).await;
+        while recv(&mut a).await.tag != b'Z' {}
+        assert_eq!((shared.unauthenticated(), shared.clients()), (1, 1));
+        assert!(shared.admit().is_some(), "the login made room");
+
+        send(&mut b, b'p', &proof_b).await;
+        assert_eq!(
+            error_of(&recv(&mut b).await),
+            ("FATAL".into(), "53300".into())
+        );
+        let refused = b_session.await.unwrap();
+        assert!(matches!(
+            refused,
+            Err(SessionError::Refused("too many clients"))
+        ));
+        assert_eq!((shared.unauthenticated(), shared.clients()), (0, 1));
+
+        drop(a);
+        a_session.await.unwrap().unwrap();
+        assert_eq!(shared.open_sockets(), 0);
+    }
+
+    /// A socket that sends nothing, one that leaves and one with a CancelRequest all give their place back.
+    #[tokio::test]
+    async fn a_startup_that_ends_without_a_login_gives_its_place_back() {
+        let (shared, _pool, _log) =
+            stall_setup_with(|n| n.startup_timeout = Duration::from_millis(200)).await;
+        let cancel = [0, 0, 0, 16, 0x04, 0xD2, 0x16, 0x2E, 0, 0, 0, 1, 0, 0, 0, 1];
+        for (sent, leaves) in [(&[][..], false), (&[0, 0][..], true), (&cancel[..], false)] {
+            let (mut c, server_side) = tokio::io::duplex(1024);
+            let admitted = shared.admit().unwrap();
+            assert_eq!((shared.unauthenticated(), shared.clients()), (1, 0));
+            c.write_all(sent).await.unwrap();
+            let client = (!leaves).then_some(c);
+            let peer = "127.0.0.1:1".parse().unwrap();
+            let ended = serve_client(server_side, peer, shared.clone(), admitted).await;
+            match (sent.len(), &ended) {
+                (0, Err(SessionError::StartupTimeout))
+                | (2, Err(SessionError::Client(_)))
+                | (16, Ok(())) => {}
+                _ => panic!("{sent:?}: {ended:?}"),
+            }
+            assert_eq!(shared.open_sockets(), 0);
+            drop(client);
+        }
     }
 
     #[test]

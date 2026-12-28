@@ -9,12 +9,6 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
 console, metrics, configuration reload, AWS SSM Parameter Store as a configuration source, and Arco Cloud mode. Do
 not run it in production yet.
 
-> **Not yet safe to deploy.** The proxy still lacks a protection that production needs:
->
-> - **No cap on connections that have not logged in yet**, beyond `max_clients` and the 30 s startup timeout.
->
-> This is being worked on in the current milestone.
-
 ## What it is
 
 - A transaction pooler. A client holds a server connection only from the first statement of a transaction until the

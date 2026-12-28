@@ -74,10 +74,12 @@ async fn run(config: Arc<arco_proxy_core::config::Config>) -> Result<(), String>
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((socket, peer)) => {
+                    // Over `max_unauthenticated`: closed here, before a byte is read or a task spawned.
+                    let Some(admitted) = shared.admit() else { continue };
                     let _ = socket.set_nodelay(true);
                     let shared = shared.clone();
                     tokio::spawn(async move {
-                        if let Err(e @ SessionError::Server(_)) = serve_client(socket, peer, shared).await {
+                        if let Err(e @ SessionError::Server(_)) = serve_client(socket, peer, shared, admitted).await {
                             eprintln!("arco-proxy: client {peer}: {e}");
                         }
                     });
@@ -96,11 +98,12 @@ async fn run(config: Arc<arco_proxy_core::config::Config>) -> Result<(), String>
     drop(listener);
     shared.begin_shutdown();
     eprintln!(
-        "arco-proxy: shutting down, {} client(s) open",
-        shared.clients()
+        "arco-proxy: shutting down, {} client(s) and {} connection(s) not logged in",
+        shared.clients(),
+        shared.unauthenticated()
     );
     let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
-    while shared.clients() > 0 && tokio::time::Instant::now() < deadline {
+    while shared.open_sockets() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Ok(())

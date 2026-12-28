@@ -1,5 +1,5 @@
 //! Startup phase of a client session: TLS negotiation, the startup packet, admission checks and SCRAM-SHA-256.
-//! The caller bounds all of it with one timeout.
+//! The caller bounds all of it with one timeout, `startup_timeout`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::limiter::Verdict;
 use super::stream::{ClientStream, FrontendReader};
-use super::{SessionError, Shared};
+use super::{Place, SessionError, Shared, Unauthenticated};
 use crate::auth::{AuthError, ScramServer, ScramVerifier};
 use crate::cancel::{KEY_LEN_3_0, KEY_LEN_3_2};
 use crate::config::PoolKey;
@@ -33,6 +33,8 @@ pub(super) struct Login<S, C: Connector> {
     pub key_len: usize,
     /// The startup packet's parameters, as sent.
     pub params: Vec<(String, String)>,
+    /// The client's place among `max_clients`.
+    pub place: Place,
 }
 
 pub(super) async fn write_flush<S: AsyncRead + AsyncWrite + Unpin>(
@@ -74,12 +76,21 @@ fn truncate(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// At `max_clients`: the same answer before any SCRAM work and after a valid proof.
+async fn too_many_clients<S: AsyncRead + AsyncWrite + Unpin, T>(
+    stream: &mut ClientStream<S>,
+) -> Result<T, SessionError> {
+    const MESSAGE: &str = "too many clients";
+    refuse(stream, "53300", MESSAGE, SessionError::Refused(MESSAGE)).await
+}
+
 /// Runs the startup phase. `Ok(None)`: the connection carried a CancelRequest and is done.
+/// `admitted` is held until the client is authenticated or its socket is closed.
 pub(super) async fn login<S, C>(
     stream: S,
     peer: SocketAddr,
     shared: &Shared<C>,
-    over_client_limit: bool,
+    admitted: Unauthenticated,
 ) -> Result<Option<Login<S, C>>, SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -123,14 +134,10 @@ where
         }
     };
 
-    if over_client_limit {
-        return refuse(
-            &mut stream,
-            "53300",
-            "too many clients",
-            SessionError::Refused("too many clients"),
-        )
-        .await;
+    // Spares a full proxy the SCRAM work. What enforces the cap is taking the place, once the proof is verified.
+    let max_clients = shared.config.node.max_clients;
+    if shared.clients() >= max_clients {
+        return too_many_clients(&mut stream).await;
     }
     if let Some(tls) = &shared.config.node.client_tls
         && tls.required
@@ -255,6 +262,11 @@ where
     let proof_ok = server_final.is_some() && pool.is_some();
     match (attempt.judge(proof_ok), server_final, pool) {
         (Verdict::Accepted, Some(server_final), Some(pool)) => {
+            // In this order the socket is never out of both counts.
+            let Some(place) = Place::take(&shared.clients, max_clients) else {
+                return too_many_clients(&mut stream).await;
+            };
+            drop(admitted);
             auth_request(&mut out, 12, &server_final);
             auth_request(&mut out, 0, &[]);
             write_flush(&mut stream, &out).await?;
@@ -264,6 +276,7 @@ where
                 pool,
                 key_len,
                 params,
+                place,
             }))
         }
         (Verdict::Limited, _, _) => {
