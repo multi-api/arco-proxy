@@ -2,7 +2,8 @@
 //! name cut to 63 bytes, a peer address, a SQLSTATE, a count or a word fixed here; the only server text is the message
 //! of a class-28 error at connect.
 //!
-//! Each event also counts, on its pool or on the node, whether or not its line is written.
+//! Each event also counts, on its pool or on the node, whether or not its line is written. (The pool itself counts the
+//! attempts to connect that end with the wait of the client: they have no line of their own.)
 
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
@@ -507,7 +508,7 @@ mod tests {
         let refused = connect_line(&os(111));
         assert!(refused.contains("\"errno\":111"), "{refused}");
         assert!(refused.contains("\"kind\":\"ConnectionRefused\""));
-        // A failed lookup has no errno and no kind of its own: the reason tells it apart.
+        // This failed lookup has no errno, and its kind says nothing: the reason tells it apart.
         let lookup = connect_line(&ServerError::Resolve(io::Error::other(
             "failed to lookup address information: hostmarker",
         )));

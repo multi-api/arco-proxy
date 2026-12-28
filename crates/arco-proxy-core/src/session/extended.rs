@@ -38,7 +38,7 @@
 //! map for replies already passed, so [`Replies::rewind`] can take the whole batch back. It disarms itself at the
 //! first reply to an `Execute` (sent in order, so none has run before it) and at every other error.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -343,17 +343,20 @@ pub(crate) fn repeatable(reqs: &[Request]) -> bool {
 
 /// Plans `reqs` against the client's statements and those of the server connection that will run them. Changes both
 /// maps as if every message succeeds; [`Replies`] undoes what fails or is skipped. `failed_tx`: the connection's
-/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`.
+/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`. `may_repeat`: the batch can be sent
+/// again, so [`Plan::described`] is wanted; it is empty otherwise.
 pub(crate) fn plan(
     reqs: &[Request],
     client: &mut ClientStatements,
     server: &mut ServerStatements,
     failed_tx: bool,
+    may_repeat: bool,
 ) -> Plan {
     let mut p = Planner {
         client,
         server,
         failed_tx,
+        may_repeat,
         shared_portals: HashMap::new(),
         described: Vec::new(),
         bound: Vec::new(),
@@ -439,17 +442,18 @@ fn refusal(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &
 }
 
 /// A shared statement and the client's name for it.
-type Named = (StatementId, Vec<u8>);
+type Named<'a> = (StatementId, &'a [u8]);
 
 struct Planner<'a> {
     client: &'a mut ClientStatements,
     server: &'a mut ServerStatements,
     failed_tx: bool,
+    may_repeat: bool,
     /// Portals this batch bound from a shared statement, and which: their `Execute` runs the proxy's statement.
-    shared_portals: HashMap<Vec<u8>, Named>,
-    /// What the client asks the description of before its first `Execute`, and what it binds.
-    described: Vec<Named>,
-    bound: Vec<Named>,
+    shared_portals: HashMap<&'a [u8], Named<'a>>,
+    /// If `may_repeat`: what the client asks the description of before its first `Execute`, and what it binds.
+    described: Vec<Named<'a>>,
+    bound: Vec<Named<'a>>,
     /// A `Bind` of a shared statement has more than one result format.
     column_formats: bool,
     /// An `Execute` was planned.
@@ -459,8 +463,8 @@ struct Planner<'a> {
     queries: u64,
 }
 
-impl Planner<'_> {
-    fn add(&mut self, r: &Request) {
+impl<'a> Planner<'a> {
+    fn add(&mut self, r: &'a Request) {
         self.executes |= matches!(r, Request::Execute(_));
         match r {
             Request::Parse { body, .. } if touches_server_names(body.query()) => {
@@ -477,10 +481,11 @@ impl Planner<'_> {
             Request::Bind { stmt, msg } => {
                 self.shared_portals.remove(portal_name(msg));
                 if let Some(id) = self.statement(stmt) {
-                    self.shared_portals
-                        .insert(portal_name(msg).to_vec(), (id, stmt.clone()));
-                    self.bound.push((id, stmt.clone()));
-                    self.column_formats |= result_formats(msg).is_none_or(|n| n > 1);
+                    self.shared_portals.insert(portal_name(msg), (id, stmt));
+                    if self.may_repeat {
+                        self.bound.push((id, stmt));
+                        self.column_formats |= result_formats(msg).is_none_or(|n| n > 1);
+                    }
                     for part in rewrite_bind_parts(msg, &id.server_name()) {
                         self.out.bytes(part);
                     }
@@ -493,7 +498,7 @@ impl Planner<'_> {
                 msg,
             } if !name.is_empty() => {
                 if let Some(id) = self.statement(name) {
-                    self.describes((id, name.clone()));
+                    self.describes((id, name));
                     self.out.bytes(rewrite_describe(msg, &id.server_name()));
                     self.shared_slot(
                         Kind::Server(Expect::DescribeStatement),
@@ -506,8 +511,8 @@ impl Planner<'_> {
                 kind: b'S', msg, ..
             } => self.raw(msg, Expect::DescribeStatement),
             Request::Describe { name, msg, .. } => {
-                if let Some(named) = self.shared_portals.get(name) {
-                    self.describes(named.clone());
+                if let Some(&named) = self.shared_portals.get(name.as_slice()) {
+                    self.describes(named);
                 }
                 self.raw(msg, Expect::DescribePortal);
             }
@@ -549,27 +554,31 @@ impl Planner<'_> {
     }
 
     /// The client asks for the description of a statement.
-    fn describes(&mut self, named: Named) {
-        if !self.executes {
+    fn describes(&mut self, named: Named<'a>) {
+        if self.may_repeat && !self.executes {
             self.described.push(named);
         }
     }
 
     /// [`Plan::described`]. The client keeps a description for each of its names, even if they are one statement on
     /// the server: rows it reads under a name it did not ask about would not match.
-    fn absorbable(&self) -> Vec<StatementId> {
+    fn absorbable(&mut self) -> Vec<StatementId> {
         if self.column_formats || self.described.is_empty() {
             return Vec::new();
         }
-        let described: HashSet<&Named> = self.described.iter().collect();
-        let unasked: HashSet<StatementId> = self
+        self.described.sort_unstable();
+        self.described.dedup();
+        let mut unasked: Vec<StatementId> = self
             .bound
             .iter()
-            .filter(|named| !described.contains(named))
+            .filter(|named| self.described.binary_search(named).is_err())
             .map(|(id, _)| *id)
             .collect();
-        let ids: HashSet<StatementId> = self.described.iter().map(|(id, _)| *id).collect();
-        ids.difference(&unasked).copied().collect()
+        unasked.sort_unstable();
+        let mut ids: Vec<StatementId> = self.described.iter().map(|(id, _)| *id).collect();
+        ids.dedup();
+        ids.retain(|id| unasked.binary_search(id).is_err());
+        ids
     }
 
     /// A named `Parse`: recorded for the client, and prepared on the server unless the connection has it.
@@ -1241,7 +1250,13 @@ mod tests {
         /// Plans `msgs`, returns what goes to the server.
         fn send(&mut self, msgs: Vec<Message>) -> Vec<(char, String)> {
             let reqs: Vec<Request> = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
-            let plan = plan(&reqs, &mut self.client, &mut self.server, self.failed_tx);
+            let plan = plan(
+                &reqs,
+                &mut self.client,
+                &mut self.server,
+                self.failed_tx,
+                self.arm,
+            );
             if self.arm {
                 self.replies.arm(plan.described);
             }

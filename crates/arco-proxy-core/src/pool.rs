@@ -954,6 +954,15 @@ impl<C: Connector> Pool<C> {
         })
     }
 
+    /// The connections in use or being opened, and the idle ones: [`Self::stats`] without a walk through the queue.
+    pub(crate) fn connections(&self) -> (usize, usize) {
+        self.with_books(|st, i, _| {
+            let p = &st.pools[i];
+            (p.load.borrow().units - p.idle.len(), p.idle.len())
+        })
+        .unwrap_or_else(|| (self.load.borrow().units, 0))
+    }
+
     pub(crate) fn counters(&self) -> &Arc<stats::Pool> {
         &self.counters
     }
@@ -1028,20 +1037,18 @@ impl<C: Connector> Pool<C> {
         start: Instant,
         wait: Duration,
     ) -> Result<Checkout<C>, CheckoutError> {
-        let mut queued = Duration::ZERO;
-        let taken = self.take(start, start + wait, &mut queued).await;
-        self.counters.wait.observe(queued);
+        let taken = self.take(start + wait).await;
+        // One that was served carries the time at which it was.
+        let end = taken
+            .as_ref()
+            .map_or_else(|_| Instant::now(), Checkout::since);
+        let waited = end.saturating_duration_since(start);
+        self.counters.wait.observe(waited);
         taken
     }
 
-    /// The checkout itself. Adds the time spent in the queue to `queued`.
-    async fn take(
-        self: &Arc<Self>,
-        start: Instant,
-        deadline: Instant,
-        queued: &mut Duration,
-    ) -> Result<Checkout<C>, CheckoutError> {
-        let mut since = start;
+    /// The checkout itself.
+    async fn take(self: &Arc<Self>, deadline: Instant) -> Result<Checkout<C>, CheckoutError> {
         let mut step = self.next_step();
         loop {
             let slot = match step {
@@ -1062,10 +1069,9 @@ impl<C: Connector> Pool<C> {
                         rx: Some(rx),
                         pool: self.clone(),
                     };
-                    let grant = waiting.recv(deadline).await;
+                    let grant = waiting.recv(deadline).await?;
                     let now = Instant::now();
-                    *queued += now - since;
-                    match grant? {
+                    match grant {
                         // A connection already owns its slot and budget unit.
                         Grant::Conn(e, seat) if self.is_current(&seat, e.epoch) => {
                             return Ok(self.checked_out(e, seat, now));
@@ -1074,7 +1080,6 @@ impl<C: Connector> Pool<C> {
                         Grant::Conn(e, seat) => {
                             C::close(e.conn);
                             step = self.queue_again(SlotGuard::new(self, seat));
-                            since = now;
                             continue;
                         }
                         Grant::Slot(seat) => SlotGuard::new(self, seat),
@@ -1083,10 +1088,7 @@ impl<C: Connector> Pool<C> {
             };
             match self.open(slot, deadline).await? {
                 Opened::Conn(conn) => return Ok(conn),
-                Opened::Superseded(slot) => {
-                    step = self.queue_again(slot);
-                    since = Instant::now();
-                }
+                Opened::Superseded(slot) => step = self.queue_again(slot),
             }
         }
     }
@@ -1119,6 +1121,9 @@ impl<C: Connector> Pool<C> {
             opened = tokio::time::timeout_at(deadline, connect) => opened,
         };
         let Ok(result) = opened else {
+            // Given up here and not by `connect_timeout`, but the server did not answer: the client is told of the wait
+            // only, so nobody else counts it.
+            self.counters.server_connect_errors.inc();
             return Err(CheckoutError::WaitTimeout);
         };
         let now = Instant::now();
@@ -1729,6 +1734,24 @@ mod tests {
         let c = pool.checkout(W).await.unwrap();
         assert_eq!(c.id, id);
         assert_eq!(fake.opens.load(SeqCst), 1);
+    }
+
+    /// The wait of a checkout ends when it is served, not when it may open a connection.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_includes_the_opening_of_a_connection() {
+        let (pool, fake) = one(1);
+        fake.delay_ms.store(3000, SeqCst);
+        let c = pool.checkout(W).await.unwrap();
+        let queued = spawn_checkout(&pool);
+        yield_now().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        c.release();
+        queued.await.unwrap().unwrap().release();
+        pool.checkout(W).await.unwrap().release();
+        let wait = pool.counters().wait.snapshot();
+        // Idle connection: at once; queued: 1 s; opened: 3 s.
+        assert_eq!(wait.buckets.map(|(_, n)| n), [1, 1, 1, 1, 1, 2, 3, 3]);
+        assert_eq!((wait.count, wait.sum_seconds), (3, 4.0));
     }
 
     #[tokio::test(start_paused = true)]

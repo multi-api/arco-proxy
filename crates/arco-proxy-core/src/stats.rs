@@ -1,8 +1,9 @@
 //! Counters and snapshots: what the node can tell about itself.
 //!
-//! Counting is a relaxed atomic addition, with no lock, allocation or clock read of its own. [`Shared::snapshot`] puts
-//! the rest together when it is asked for. The registries of clients and server connections are locked only while the
-//! references to their entries are copied; the rows are built afterwards.
+//! Counting is a relaxed atomic addition, with no lock or allocation. The times come from clock reads that a checkout
+//! and a release make anyway, except that a checkout that was queued, or failed, reads the clock once more when that
+//! ends. [`Shared::snapshot`] puts the rest together when it is asked for. The registries of clients and server
+//! connections are locked only while the references to their entries are copied; the rows are built afterwards.
 //!
 //! Numbers are kept per configured pool and for the node, never by a name a client chose: a login for a (database,
 //! user) that has no pool counts on the node. Nothing here holds a password, a cancel key, statement text, a parameter
@@ -49,7 +50,7 @@ impl Counter {
     }
 }
 
-/// Why a connection was refused before or during login.
+/// Why a connection was refused: before or during login, or, for `Protocol`, also later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Refusal {
     MaxClients,
@@ -113,7 +114,7 @@ impl Histogram {
         }
     }
 
-    fn snapshot(&self) -> HistogramSnapshot {
+    pub(crate) fn snapshot(&self) -> HistogramSnapshot {
         let mut count = 0;
         let buckets = std::array::from_fn(|i| {
             count += self.buckets[i].get();
@@ -441,7 +442,7 @@ pub struct PoolSnapshot {
     pub paused: bool,
     /// Clients that hold a server connection.
     pub clients_active: usize,
-    /// Clients queued for a server connection, or having one opened.
+    /// Clients waiting for a server connection: queued for one, or having one opened. `wait_seconds` measures this.
     pub clients_waiting: usize,
     /// Clients logged in that neither hold nor wait for a server connection.
     pub clients_idle: usize,
@@ -459,14 +460,16 @@ pub struct PoolSnapshot {
     pub bytes_received_total: u64,
     /// Bytes written to clients of the pool after they logged in, not counting TLS.
     pub bytes_sent_total: u64,
-    /// Time each checkout was queued for a server connection, those that gave up included. One that did not queue is
-    /// in the first bucket. The time to open a connection is not part of it.
+    /// The whole wait of each checkout for a server connection, which `query_wait_timeout` bounds: the time in the
+    /// queue, a pause of the pool included, and the opening of a connection. Observed once, when the checkout is served,
+    /// times out or fails. One that found an idle connection is in the first bucket.
     pub wait_seconds: HistogramSnapshot,
     /// Checkouts that got no server connection within `query_wait_timeout`.
     pub wait_timeouts_total: u64,
     /// Server connections opened.
     pub server_connects_total: u64,
-    /// Attempts to open a server connection that failed.
+    /// Attempts to open a server connection that failed, those given up because the client's `query_wait_timeout` ended
+    /// first included (they count in `wait_timeouts_total` as well).
     pub server_connect_errors_total: u64,
     /// Server connections closed because they broke or could no longer be trusted while a client was using them.
     pub server_lost_total: u64,
@@ -481,7 +484,7 @@ pub struct PoolSnapshot {
     pub stale_statements_total: u64,
     /// Batches sent again with their stale statement prepared anew, unseen by the client.
     pub reprepared_total: u64,
-    /// Cancel requests of clients forwarded to a server.
+    /// Cancel requests of clients accepted for forwarding to a server. Whether they reached it is not known.
     pub cancels_total: u64,
     /// Age of the longest-held checkout: how long the client that has held a server connection longest has had it. 0
     /// if none is held.
@@ -578,13 +581,13 @@ impl<C: Connector> Shared<C> {
             let open = pool.servers();
             let now = Instant::now();
             servers.extend(open.iter().map(|server| server.row(&config.key, now)));
-            let held = pool.stats();
+            let (servers_active, servers_idle) = pool.connections();
             // One that was removed and added again has a row: its counters and clients are in it already.
             if let Some(row) = pools
                 .last_mut()
                 .filter(|r| (&r.database, &r.user) == (&config.key.database, &config.key.user))
             {
-                row.servers_active += held.active;
+                row.servers_active += servers_active;
                 continue;
             }
             let counters = pool.counters();
@@ -598,8 +601,8 @@ impl<C: Connector> Shared<C> {
                 clients_active: tally.active,
                 clients_waiting: tally.waiting,
                 clients_idle: tally.idle,
-                servers_active: held.active,
-                servers_idle: held.idle,
+                servers_active,
+                servers_idle,
                 transactions_total: counters.transactions.get(),
                 queries_total: counters.queries.get(),
                 bytes_received_total: counters.bytes_received.get(),

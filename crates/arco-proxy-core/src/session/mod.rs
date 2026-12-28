@@ -1079,16 +1079,18 @@ where
         let conn = self.checkout.as_mut().expect("checked out above");
         let failed_tx = conn.tx_status() == b'E';
         let sets = self.params.tag_batch(&reqs, &self.statements);
+        let may_repeat = fresh && extended::repeatable(&reqs);
         let mut plan = extended::plan(
             &reqs,
             &mut self.statements,
             conn.statements_mut(),
             failed_tx,
+            may_repeat,
         );
         plan.tag_executes(&sets);
         // Here and not where a batch is sent: it may be sent twice.
         self.pool.counters().queries.add(plan.queries);
-        if !fresh || plan.described.is_empty() || !extended::repeatable(&reqs) {
+        if plan.described.is_empty() {
             drop(reqs);
             return self.send_plan(plan, memory).await;
         }
@@ -1148,7 +1150,13 @@ where
         let later = self.out.split_off(at);
         self.out.truncate(start);
         self.out.unsplit(later);
-        let mut plan = extended::plan(&reqs, &mut self.statements, conn.statements_mut(), false);
+        let mut plan = extended::plan(
+            &reqs,
+            &mut self.statements,
+            conn.statements_mut(),
+            false,
+            false,
+        );
         plan.tag_executes(&sets);
         drop(reqs);
         self.pool.counters().reprepared.inc();
@@ -1788,12 +1796,15 @@ mod tests {
 
     /// Logs in up to the server's challenge; returns the client-final message that answers it.
     async fn login_until_proof(c: &mut DuplexStream) -> Vec<u8> {
-        login_until_proof_of(c, "pw").await
+        login_until_proof_of(c, "pw", "").await
     }
 
-    async fn login_until_proof_of(c: &mut DuplexStream, password: &str) -> Vec<u8> {
+    /// `params`: more of the startup packet, as `name NUL value NUL`.
+    async fn login_until_proof_of(c: &mut DuplexStream, password: &str, params: &str) -> Vec<u8> {
         let mut body = 196_608u32.to_be_bytes().to_vec();
-        body.extend_from_slice(b"user\0u\0database\0d\0\0");
+        body.extend_from_slice(b"user\0u\0database\0d\0");
+        body.extend_from_slice(params.as_bytes());
+        body.push(0);
         let mut packet = ((body.len() + 4) as u32).to_be_bytes().to_vec();
         packet.extend_from_slice(&body);
         c.write_all(&packet).await.unwrap();
@@ -1903,7 +1914,7 @@ mod tests {
 
     /// A scripted PostgreSQL for the extended protocol: trust login; `Parse`, `Bind` and `Close` succeed; an
     /// `Execute` of the proxy's probe portal fails and everything up to `Sync` is skipped; `BEGIN` opens a
-    /// transaction, which a failure aborts and `ROLLBACK` ends.
+    /// transaction, which a failure aborts and `ROLLBACK` ends; a `SET` of a parameter of class `refused` fails.
     async fn extended_server(listener: TcpListener) {
         loop {
             let (mut s, _) = listener.accept().await.unwrap();
@@ -1920,6 +1931,10 @@ mod tests {
                 while let Ok(m) = read_message(&mut s, &mut buf).await {
                     let mut r = BytesMut::new();
                     match m.tag {
+                        b'Q' if m.payload.starts_with(b"SET refused.") => {
+                            r.extend_from_slice(&error_response("ERROR", "42704", "no such"));
+                            r.extend_from_slice(&ready_for_query(status));
+                        }
                         b'Q' => {
                             status = if m.payload.starts_with(b"BEGIN") {
                                 b'T'
@@ -2392,7 +2407,11 @@ mod tests {
             assert_eq!(until_ready(&mut c).await, seen);
             assert_eq!(*server.log.lock().unwrap(), sent);
             assert_eq!(shared.memory_used(), stored);
+            let p = pool_now(&shared);
+            assert_eq!((p.stale_statements_total, p.reprepared_total), (1, 0));
+            assert_eq!(p.queries_total, 1);
             if quirk == Quirk::NotIdle {
+                assert_eq!((p.transactions_total, p.server_lost_total), (1, 0));
                 assert_eq!(connections(&shared), 1, "held by the failed transaction");
                 drop(c);
             }
@@ -2403,6 +2422,12 @@ mod tests {
             })
             .await
             .expect("the connection is discarded");
+            // The `Parse` that prepared the statement was a transaction of its own.
+            becomes(&shared, "counted", |s| {
+                let p = &s.pools[0];
+                (p.transactions_total, p.server_lost_total) == (2, 1)
+            })
+            .await;
         }
     }
 
@@ -2896,7 +2921,9 @@ mod tests {
         assert_eq!(after.transactions_total, 1);
         assert_eq!(after.queries_total, 2);
         assert_eq!(after.wait_seconds.count, before.wait_seconds.count + 1);
-        assert_eq!(after.wait_seconds.buckets[0].1, after.wait_seconds.count);
+        // An idle connection was there to take.
+        let at_once = |p: &PoolSnapshot| p.wait_seconds.buckets[0].1;
+        assert_eq!(at_once(&after), at_once(&before) + 1);
         assert_eq!(after.server_connects_total, 1);
         assert_eq!((after.servers_active, after.servers_idle), (0, 1));
         assert_eq!((after.clients_active, after.clients_idle), (0, 1));
@@ -3197,6 +3224,69 @@ mod tests {
         assert_eq!((s.node.upstreams[0].servers, s.servers.len()), (0, 0));
     }
 
+    /// An upstream that accepts connections and never answers shows in the wait and as a failed connect, although the
+    /// checkout ends before `connect_timeout` does.
+    #[tokio::test]
+    async fn a_silent_upstream_is_seen_in_the_wait_and_the_connect_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                held.push(s);
+            }
+        });
+        let shared = counted_setup(|cfg| {
+            cfg.upstreams.get_mut("main").unwrap().port = port;
+            cfg.node.query_wait_timeout = Duration::from_millis(600);
+        })
+        .await;
+        let (mut c, server_side) = tokio::io::duplex(64 * 1024);
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let admitted = shared.admit(peer).unwrap();
+        let session = tokio::spawn(serve_client(server_side, peer, shared.clone(), admitted));
+        let proof = login_until_proof(&mut c).await;
+        send(&mut c, b'p', &proof).await;
+        assert!(session.await.unwrap().is_err());
+        let p = pool_now(&shared);
+        // Above half a second, at most two.
+        assert_eq!((p.wait_seconds.count, p.wait_seconds.buckets[4].1), (1, 0));
+        assert_eq!(p.wait_seconds.buckets[5].1, 1);
+        assert!(p.wait_seconds.sum_seconds >= 0.6);
+        assert_eq!(p.server_connect_errors_total, 1);
+        assert_eq!((p.wait_timeouts_total, p.server_connects_total), (1, 0));
+    }
+
+    /// The server connection is back in its pool before the client is told, and the client is not shown as holding it
+    /// while it does not read the error.
+    #[tokio::test]
+    async fn a_client_whose_parameters_were_rejected_is_idle() {
+        let shared = counted_setup(|_| {}).await;
+        // Smaller than the error, so that the session stays in the middle of writing it.
+        let (mut c, server_side) = tokio::io::duplex(16);
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let admitted = shared.admit(peer).unwrap();
+        let session = tokio::spawn(serve_client(server_side, peer, shared.clone(), admitted));
+        let proof = login_until_proof_of(&mut c, "pw", "refused.name\0on\0").await;
+        send(&mut c, b'p', &proof).await;
+        // The end of SCRAM and AuthenticationOk.
+        for _ in 0..2 {
+            assert_eq!(recv(&mut c).await.tag, b'R');
+        }
+        becomes(&shared, "refused", |s| s.node.refused_total[3].1 == 1).await;
+        let s = shared.snapshot();
+        assert_eq!(s.clients[0].state, ClientState::Idle);
+        let p = &s.pools[0];
+        assert_eq!((p.clients_active, p.clients_idle), (0, 1));
+        assert_eq!((p.servers_active, p.servers_idle), (0, 1));
+        assert_eq!(
+            (p.oldest_transaction_seconds, p.transactions_total),
+            (0.0, 0)
+        );
+        assert_eq!(error_of(&recv(&mut c).await).1, "42704");
+        assert!(session.await.unwrap().is_err());
+    }
+
     /// What identifies a client is its pid; its cancel key is nowhere, nor is anything it says about itself.
     #[tokio::test]
     async fn a_snapshot_describes_node_and_clients_without_secrets() {
@@ -3327,7 +3417,7 @@ mod tests {
         password: &str,
     ) -> Result<(DuplexStream, Vec<Message>), (String, String)> {
         let (mut c, _session) = connect(shared);
-        let proof = login_until_proof_of(&mut c, password).await;
+        let proof = login_until_proof_of(&mut c, password, "").await;
         let messages = finish_login(&mut c, &proof).await?;
         Ok((c, messages))
     }

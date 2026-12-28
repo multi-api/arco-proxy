@@ -114,7 +114,8 @@ and 18.
   client gets `08006` and is disconnected; it must reconnect.
 - **`query_wait_timeout` bounds the whole wait for a server connection**, including opening a new one. A client
   waiting for an Aurora cluster to resume from 0 ACU needs a `query_wait_timeout` long enough for that
-  (`connect_timeout`, default 120 s, bounds the opening itself).
+  (`connect_timeout`, default 120 s, bounds the opening itself). The wait the proxy measures is this same one, and an
+  opening given up when it ends counts as a failed connect too.
 - **Cancel requests** reach the server connection the client holds at that moment, and nothing at any other time. At
   most 16 are on their way to servers at once, and at most `cancel_permits_per_pool` (default 4) for one pool;
   further ones are dropped.
