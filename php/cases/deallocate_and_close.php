@@ -1,8 +1,8 @@
 <?php
 // Both ways a statement is freed: the way this pdo_pgsql build frees a statement object (a plain `DEALLOCATE` or a
-// protocol Close, depending on its libpq; see run.sh's report), and plain `DEALLOCATE name` / `DEALLOCATE ALL` sent as
-// SQL by the application for PDO's own statement names. pdo_pgsql names its statements pdo_stmt_%08x, counting from 1
-// on each connection.
+// protocol Close, depending on the PHP version and its libpq; see run.sh's report), and plain `DEALLOCATE name` /
+// `DEALLOCATE ALL` sent as SQL by the application for PDO's own statement names. pdo_pgsql names its statements
+// pdo_stmt_%08x, counting from 1 on each connection.
 require __DIR__ . '/lib.php';
 
 $pdo = connect('A', [PDO::ATTR_EMULATE_PREPARES => false]);

@@ -26,8 +26,9 @@ not run it in production yet.
 
 - Not a session pooler or a statement pooler: transaction pooling only.
 - No read/write splitting, no query routing, no sharding, no query cache.
-- No load balancing or failover between instances. A new server connection resolves the host name again, which
-  follows an Aurora failover.
+- No load balancing or failover between instances. Each new server connection looks the host name up again through
+  the operating system's resolver (the proxy keeps no DNS cache of its own), so it follows an Aurora failover once
+  DNS does. Server connections already open stay where they are until they close.
 
 ## Supported clients
 
@@ -54,18 +55,20 @@ So the PHP version decides as well as libpq: PHP 8.3 sends `DEALLOCATE` even whe
 Other clients are not tested as such. The Rust integration tests drive the proxy with `tokio-postgres` and with a
 raw protocol client.
 
-The Rust test suites pass against PostgreSQL 14, 15, 16, 17 and 18; the isolation gate and the PDO suite run against
-PostgreSQL 16 and 18.
+The Rust test suites pass against PostgreSQL 14, 15, 16, 17 and 18 (on 14 one test that measures round trips through
+`pg_stat_force_next_flush()`, which 14 lacks, skips); the isolation gate and the PDO suite run against PostgreSQL 16
+and 18.
 
 ## Things you must know
 
-- **Client authentication is SCRAM-SHA-256 only.** No MD5, no `trust`. Toward PostgreSQL the proxy answers whatever
-  the server asks, SCRAM-SHA-256 or MD5, with the password from its configuration.
+- **Client authentication is SCRAM-SHA-256 only.** No MD5, no `trust`. Toward PostgreSQL the proxy answers
+  SCRAM-SHA-256 or MD5 with the password from its configuration, and accepts a server that asks for no password
+  (`trust`); it refuses a server that asks for a cleartext password.
 - **TLS toward PostgreSQL verifies the certificate and the host name by default** (`tls = "verify-full"`), against the
   Amazon RDS CA bundle embedded in the binary plus an optional `ca_file`, **not** against the public CAs of the
   operating system. Other options: `tls = "require"` (encrypted, not verified) and `tls = "disable"`.
-- **TLS toward clients** is off unless `[node.tls]` gives a certificate and key; `required = true` refuses clients
-  that do not ask for TLS.
+- **TLS toward clients** is off unless `[node.tls]` gives a certificate and key; with `required = true` a client
+  whose connection is not TLS is refused with `28000` before authentication.
 - **Prepared statements are shared.** A named statement a client prepares (protocol `Parse`) is kept per client and
   prepared on server connections under a name the proxy chooses (`ARCO_` and 16 hex digits), shared by all clients
   of the same (database, user) pool that prepare the same text. A client must not use statement names of the form
@@ -154,11 +157,15 @@ scripts/test-pg.sh down
 `scripts/dev cargo clippy --workspace --all-targets -- -D warnings`.
 
 The **isolation gate** runs 400 clients of 4 tenants (100 each) on one PostgreSQL through pools of 3 server
-connections under an `upstream_max` of 8, 200 iterations each: a prepared select by key, a transaction with an insert
-and a rollback, a plain query and a statement prepared and closed on the spot, plus, with 5 % probability each, an
-abrupt disconnect inside a transaction, a cancel of a `pg_sleep`, and a `SET application_name` of the client's own.
-Every row is checked for `current_user`, `current_database()`, the tenant's own `who` column and the client's own
-`application_name`; the first mismatch, an unexpected cancel or a hang fails it. It also fails if PostgreSQL ever
+connections under an `upstream_max` of 8, 200 iterations each: prepared selects (with the same text in every tenant,
+and with a text that names the tenant), a transaction with an insert and a rollback, a plain query, a statement
+prepared and closed on the spot, and, on a second raw-protocol session, a statement of the same client-side name in
+every tenant with a tenant-specific text; plus, with 5 % probability each, an abrupt disconnect (idle inside a
+transaction, while a statement runs, or between a Parse and its Sync), a cancel of a `pg_sleep`, and a
+`SET application_name` of the client's own. Every row is checked for `current_user`, `current_database()`, the
+tenant's own `who` column or literal, and the client's own `application_name`. The first mismatch, a hang or any
+error fails it, except a `57014` on the client's own cancelled `pg_sleep`. Afterwards no row of a rolled-back
+transaction may remain. It also fails if PostgreSQL ever
 shows more than 8 tenant backends, or if fewer than 95 % of the iterations succeed. It prints its seed; set
 `ARCO_ISOLATION_SEED` to repeat the clients' decisions.
 

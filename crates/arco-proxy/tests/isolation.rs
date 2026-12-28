@@ -1,11 +1,14 @@
 //! The tenant-isolation gate: many clients of several tenants on one upstream, through pools far smaller than the
-//! client count, with random disconnects, cancels and `SET`s. No client may ever see a row, a user, a database or a
-//! session parameter that is not its own. Ignored by default; run it with
+//! client count, with random disconnects, cancels and `SET`s. No client may ever see a row, a user, a database, a
+//! statement text or a session parameter that is not its own, and no client may get an error the gate did not
+//! provoke itself. Ignored by default; run it with
 //! `cargo test -p arco-proxy --test isolation -- --ignored --nocapture` against the throwaway PostgreSQL
 //! (`scripts/test-pg.sh up`).
 //!
 //! The run prints its seed. `ARCO_ISOLATION_SEED=<seed>` repeats every client's decisions (which key, when to cancel,
 //! disconnect or `SET`); the interleaving of the clients is up to the scheduler and is never exactly repeated.
+
+mod raw;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,12 +16,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use arco_proxy_core::protocol::Message;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, Row, SimpleQueryMessage, Statement};
 
+use raw::{RawClient, bind, error_fields, execute, flush, parse, sync, tags};
 use test_support::{admin_client, create_tenant, spawn_proxy, test_pg};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -33,41 +38,44 @@ const P_EXTRA: f64 = 0.05;
 const PREPARED_CACHE_SIZE: usize = 4;
 /// Any single step taking longer than this is a hang.
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// The sampler must look at `pg_stat_activity` at least this often on average (it tries every 20 ms).
+const MIN_SAMPLES_PER_SECOND: f64 = 10.0;
+/// The raw client's statement: the same client-side name in every tenant, with a text that differs per tenant.
+const RAW_STATEMENT: &str = "tenant_stmt";
 
 /// What one client sees in a row: `who`, `current_user`, `current_database()` and `application_name`.
 const COLUMNS: &str =
     "who, current_user::text, current_database()::text, current_setting('application_name')";
 
-/// A client's outcome. `Fatal` ends the gate at once: a mismatch, a cancel that hit the wrong statement, or a hang.
-enum Failure {
-    Fatal(String),
-    /// An error the gate tolerates up to 5 % of iterations (it is reported with its text).
-    Soft(String),
-}
+/// The only outcome other than success that the gate accepts, with why it can happen. Everything else fails the
+/// gate at once.
+const CANCELLED_SLEEP: &str =
+    "57014 on the client's own pg_sleep: the gate sent a cancel for exactly that statement";
 
-type Step<T> = Result<T, Failure>;
+type Step<T> = Result<T, String>;
 
 #[derive(Default, Debug)]
 struct Tally {
     attempted: usize,
     succeeded: usize,
-    disconnects: usize,
+    disconnects: BTreeMap<&'static str, usize>,
     cancels: usize,
-    cancelled: usize,
     sets: usize,
-    soft: BTreeMap<String, usize>,
+    /// Outcomes from the allowed list (see [`CANCELLED_SLEEP`]), by kind.
+    allowed: BTreeMap<&'static str, usize>,
 }
 
 impl Tally {
     fn add(&mut self, o: &Tally) {
         self.attempted += o.attempted;
         self.succeeded += o.succeeded;
-        self.disconnects += o.disconnects;
+        for (k, v) in &o.disconnects {
+            *self.disconnects.entry(k).or_default() += v;
+        }
         self.cancels += o.cancels;
-        self.cancelled += o.cancelled;
         self.sets += o.sets;
-        for (k, v) in &o.soft {
-            *self.soft.entry(k.clone()).or_default() += v;
+        for (k, v) in &o.allowed {
+            *self.allowed.entry(k).or_default() += v;
         }
     }
 }
@@ -76,28 +84,66 @@ fn tenant_name(t: usize) -> String {
     format!("iso_t{t}")
 }
 
-/// Runs `fut` within [`STEP_TIMEOUT`]; a timeout is a hang, and fatal.
+/// Runs `fut` within [`STEP_TIMEOUT`]. A hang or any error is fatal, described with its SQLSTATE and message.
 async fn step<T>(
     what: &str,
     ctx: &str,
     fut: impl Future<Output = Result<T, tokio_postgres::Error>>,
 ) -> Step<T> {
     match tokio::time::timeout(STEP_TIMEOUT, fut).await {
-        Err(_) => Err(Failure::Fatal(format!("{ctx}: {what} hung for 60 s"))),
+        Err(_) => Err(format!("{ctx}: {what} hung for 60 s")),
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => match e.as_db_error() {
-            // A cancel may only ever hit the client's own pg_sleep.
-            Some(d) if d.code().code() == "57014" => Err(Failure::Fatal(format!(
-                "{ctx}: {what} was cancelled, but no cancel was sent for it"
-            ))),
-            Some(d) => Err(Failure::Soft(format!(
-                "{what}: {} {}",
-                d.code().code(),
-                d.message()
-            ))),
-            None => Err(Failure::Soft(format!("{what}: {e}"))),
-        },
+        Ok(Err(e)) => Err(describe(ctx, what, &e)),
     }
+}
+
+fn describe(ctx: &str, what: &str, e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(d) if d.code().code() == "57014" => format!(
+            "{ctx}: {what} failed with SQLSTATE 57014 ({}), but no cancel was sent for it",
+            d.message()
+        ),
+        Some(d) => format!(
+            "{ctx}: {what} failed with SQLSTATE {}: {}",
+            d.code().code(),
+            d.message()
+        ),
+        None => format!("{ctx}: {what} failed without a server error: {e}"),
+    }
+}
+
+/// Reads raw replies up to ReadyForQuery within [`STEP_TIMEOUT`]; an ErrorResponse among them is fatal.
+async fn raw_until_ready(c: &mut RawClient, what: &str, ctx: &str) -> Step<Vec<Message>> {
+    let replies = tokio::time::timeout(STEP_TIMEOUT, c.until_ready())
+        .await
+        .map_err(|_| format!("{ctx}: {what} (raw client) hung for 60 s"))?;
+    if let Some(e) = replies.iter().find(|m| m.tag == b'E') {
+        let (code, message) = error_fields(e);
+        return Err(format!(
+            "{ctx}: {what} (raw client) failed with SQLSTATE {code}: {message}"
+        ));
+    }
+    Ok(replies)
+}
+
+/// Every column of a DataRow, as text (`None` for null).
+fn columns(m: &Message) -> Vec<Option<String>> {
+    let p = &m.payload;
+    let n = i16::from_be_bytes([p[0], p[1]]) as usize;
+    let mut at = 2;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = i32::from_be_bytes(p[at..at + 4].try_into().unwrap());
+        at += 4;
+        if len < 0 {
+            out.push(None);
+        } else {
+            let end = at + len as usize;
+            out.push(Some(String::from_utf8_lossy(&p[at..end]).into_owned()));
+            at = end;
+        }
+    }
+    out
 }
 
 struct Worker {
@@ -105,13 +151,20 @@ struct Worker {
     tenant: String,
     password: String,
     id: usize,
+    seed: u64,
     rng: StdRng,
     /// The application_name this client last set; every row must show it.
     app: String,
     generation: usize,
     client: Option<(Client, JoinHandle<()>)>,
+    /// Same text in every tenant.
     select_by_key: Option<Statement>,
     insert: Option<Statement>,
+    /// Text that names the tenant: a statement registered by another pool under the same server name would show.
+    tenant_select: Option<Statement>,
+    /// A second session of the same tenant over the raw protocol, never setting application_name, with
+    /// [`RAW_STATEMENT`] prepared on it.
+    raw: Option<RawClient>,
     iteration: usize,
     tally: Tally,
 }
@@ -119,8 +172,8 @@ struct Worker {
 impl Worker {
     fn ctx(&self) -> String {
         format!(
-            "client {} of {} (iteration {})",
-            self.id, self.tenant, self.iteration
+            "seed {}, tenant {}, client {}, iteration {}",
+            self.seed, self.tenant, self.id, self.iteration
         )
     }
 
@@ -147,8 +200,39 @@ impl Worker {
         self.client = Some((client, task));
         let select = format!("select {COLUMNS} from t where id = $1");
         let insert = format!("insert into t (who, n) values ($1, -1) returning {COLUMNS}");
+        let tenant_select = format!(
+            "select {COLUMNS}, '{}'::text from t where id = $1",
+            self.tenant
+        );
         self.select_by_key = Some(step("prepare", &ctx, self.client().prepare(&select)).await?);
         self.insert = Some(step("prepare", &ctx, self.client().prepare(&insert)).await?);
+        self.tenant_select =
+            Some(step("prepare", &ctx, self.client().prepare(&tenant_select)).await?);
+        Ok(())
+    }
+
+    /// Connects the raw session and prepares [`RAW_STATEMENT`] with this tenant's text.
+    async fn connect_raw(&mut self) -> Step<()> {
+        let ctx = self.ctx();
+        let mut c = tokio::time::timeout(
+            STEP_TIMEOUT,
+            RawClient::connect(self.port, &self.tenant, &self.tenant, &self.password),
+        )
+        .await
+        .map_err(|_| format!("{ctx}: raw connect hung for 60 s"))?
+        .map_err(|(code, m)| format!("{ctx}: raw connect failed with SQLSTATE {code}: {m}"))?;
+        let text = format!(
+            "select '{}'::text, current_user::text, current_database()::text, \
+             current_setting('application_name'), $1::int",
+            self.tenant
+        );
+        c.send_all(&[parse(RAW_STATEMENT, &text, &[23]), sync()])
+            .await;
+        let replies = raw_until_ready(&mut c, "raw Parse", &ctx).await?;
+        if tags(&replies) != "1Z" {
+            return Err(format!("{ctx}: raw Parse answered {:?}", tags(&replies)));
+        }
+        self.raw = Some(c);
         Ok(())
     }
 
@@ -160,24 +244,43 @@ impl Worker {
         }
         self.select_by_key = None;
         self.insert = None;
+        self.tenant_select = None;
     }
 
     fn check(&self, what: &str, who: &str, user: &str, db: &str, app: &str) -> Step<()> {
         if who != self.tenant || user != self.tenant || db != self.tenant || app != self.app {
-            return Err(Failure::Fatal(format!(
+            return Err(format!(
                 "{}: {what} returned who={who:?} current_user={user:?} current_database={db:?} \
                  application_name={app:?}; expected {:?} and application_name {:?}",
                 self.ctx(),
                 self.tenant,
                 self.app
-            )));
+            ));
         }
         Ok(())
     }
 
+    /// Column `i` of `row`; a row of another shape (another statement's) is a mismatch, not a panic.
+    fn col<'a, T: tokio_postgres::types::FromSql<'a>>(
+        &self,
+        what: &str,
+        row: &'a Row,
+        i: usize,
+    ) -> Step<T> {
+        row.try_get(i).map_err(|e| {
+            format!(
+                "{}: {what} returned a row of {} columns that does not fit its statement: {e}",
+                self.ctx(),
+                row.len()
+            )
+        })
+    }
+
     fn check_row(&self, what: &str, row: &Row) -> Step<()> {
-        let (who, user, db, app): (String, String, String, String) =
-            (row.get(0), row.get(1), row.get(2), row.get(3));
+        let who: String = self.col(what, row, 0)?;
+        let user: String = self.col(what, row, 1)?;
+        let db: String = self.col(what, row, 2)?;
+        let app: String = self.col(what, row, 3)?;
         self.check(what, &who, &user, &db, &app)
     }
 
@@ -186,8 +289,11 @@ impl Worker {
         if self.client.is_none() {
             self.connect().await?;
         }
+        if self.raw.is_none() {
+            self.connect_raw().await?;
+        }
 
-        // A prepared select by key, on a statement prepared once per connection.
+        // A prepared select by key, on a statement prepared once per connection, with the same text in every tenant.
         let key: i32 = self.rng.random_range(1..=1000);
         let stmt = self.select_by_key.clone().expect("prepared");
         let row = step(
@@ -197,6 +303,22 @@ impl Worker {
         )
         .await?;
         self.check_row("prepared select", &row)?;
+
+        // The same with a text that names the tenant.
+        let stmt = self.tenant_select.clone().expect("prepared");
+        let row = step(
+            "tenant-specific select",
+            &ctx,
+            self.client().query_one(&stmt, &[&key]),
+        )
+        .await?;
+        self.check_row("tenant-specific select", &row)?;
+        let literal: String = self.col("tenant-specific select", &row, 4)?;
+        if literal != self.tenant {
+            return Err(format!(
+                "{ctx}: tenant-specific select ran another tenant's text: literal {literal:?}"
+            ));
+        }
 
         // A transaction with an insert, rolled back.
         let insert = self.insert.clone().expect("prepared");
@@ -213,11 +335,12 @@ impl Worker {
             ),
         )
         .await?;
-        let (strangers, db): (i64, String) = (row.get(0), row.get(1));
+        let strangers: i64 = self.col("count in a transaction", &row, 0)?;
+        let db: String = self.col("count in a transaction", &row, 1)?;
         if strangers != 0 || db != self.tenant {
-            return Err(Failure::Fatal(format!(
+            return Err(format!(
                 "{ctx}: {strangers} rows of another tenant in {db:?}"
-            )));
+            ));
         }
         step("rollback", &ctx, self.client().batch_execute("ROLLBACK")).await?;
 
@@ -236,29 +359,41 @@ impl Worker {
                 SimpleQueryMessage::Row(r) => Some(r),
                 _ => None,
             })
-            .ok_or_else(|| Failure::Fatal(format!("{ctx}: plain query returned no row")))?;
+            .ok_or_else(|| format!("{ctx}: plain query returned no row"))?;
         let col = |i| row.get(i).unwrap_or("<null>").to_string();
         self.check("plain query", &col(0), &col(1), &col(2), &col(3))?;
 
-        // A statement prepared and closed on the spot (named, from one of several texts), as drivers that do not
-        // keep statements do.
+        // A statement prepared and closed on the spot (named), from one of several texts, as drivers that do not
+        // keep statements do. Even variants name the tenant; odd ones are the same in every tenant.
         let variant: i32 = self.rng.random_range(0..6);
+        let literal = if variant % 2 == 0 {
+            self.tenant.clone()
+        } else {
+            "shared".to_string()
+        };
         let row = step(
             "one-off statement",
             &ctx,
             self.client().query_one(
-                &format!("select {COLUMNS}, $1::int + {variant} from t where id = $2"),
+                &format!(
+                    "select {COLUMNS}, $1::int + {variant}, '{literal}'::text from t where id = $2"
+                ),
                 &[&variant, &key],
             ),
         )
         .await?;
         self.check_row("one-off statement", &row)?;
-        let sum: i32 = row.get(4);
-        if sum != 2 * variant {
-            return Err(Failure::Fatal(format!(
-                "{ctx}: one-off statement {variant} answered {sum}"
-            )));
+        let sum: i32 = self.col("one-off statement", &row, 4)?;
+        let got: String = self.col("one-off statement", &row, 5)?;
+        if sum != 2 * variant || got != literal {
+            return Err(format!(
+                "{ctx}: one-off statement {variant} answered {sum} and {got:?}, expected {} and {literal:?}",
+                2 * variant
+            ));
         }
+
+        // The raw session: the same client-side statement name in every tenant, with the tenant's own text.
+        self.raw_execute().await?;
 
         if self.rng.random_bool(P_EXTRA) {
             self.set_application_name().await?;
@@ -267,7 +402,44 @@ impl Worker {
             self.cancel_sleep().await?;
         }
         if self.rng.random_bool(P_EXTRA) {
-            self.disconnect_in_transaction().await?;
+            match self.rng.random_range(0..3) {
+                0 => self.disconnect_in_transaction().await?,
+                1 => self.disconnect_mid_statement().await?,
+                _ => self.disconnect_before_sync().await?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind/Execute/Sync of [`RAW_STATEMENT`]: the row must carry this tenant's literal, user and database, the
+    /// key it was given, and an empty application_name (this session never set one).
+    async fn raw_execute(&mut self) -> Step<()> {
+        let ctx = self.ctx();
+        let key: i32 = self.rng.random_range(1..=1000);
+        let c = self.raw.as_mut().expect("connected");
+        c.send_all(&[
+            bind("", RAW_STATEMENT, &[&key.to_string()]),
+            execute("", 0),
+            sync(),
+        ])
+        .await;
+        let replies = raw_until_ready(c, "raw execute", &ctx).await?;
+        if tags(&replies) != "2DCZ" {
+            return Err(format!("{ctx}: raw execute answered {:?}", tags(&replies)));
+        }
+        let got = columns(&replies[1]);
+        let t = Some(self.tenant.clone());
+        let want = vec![
+            t.clone(),
+            t.clone(),
+            t,
+            Some(String::new()),
+            Some(key.to_string()),
+        ];
+        if got != want {
+            return Err(format!(
+                "{ctx}: raw statement {RAW_STATEMENT} returned {got:?}, expected {want:?}"
+            ));
         }
         Ok(())
     }
@@ -300,19 +472,19 @@ impl Worker {
         };
         let (r, ()) = tokio::time::timeout(STEP_TIMEOUT, async { tokio::join!(sleep, cancel) })
             .await
-            .map_err(|_| Failure::Fatal(format!("{ctx}: cancelled sleep hung for 60 s")))?;
+            .map_err(|_| format!("{ctx}: cancelled sleep hung for 60 s"))?;
         self.tally.cancels += 1;
         match r {
             Ok(()) => Ok(()),
             Err(e) if e.as_db_error().is_some_and(|d| d.code().code() == "57014") => {
-                self.tally.cancelled += 1;
+                *self.tally.allowed.entry(CANCELLED_SLEEP).or_default() += 1;
                 Ok(())
             }
-            Err(e) => step::<()>("cancelled sleep", &ctx, async { Err(e) }).await,
+            Err(e) => Err(describe(&ctx, "cancelled sleep", &e)),
         }
     }
 
-    /// Opens a transaction, inserts, and closes the socket without ending it; then connects again.
+    /// Opens a transaction, inserts, and closes the socket while idle in it; then connects again.
     async fn disconnect_in_transaction(&mut self) -> Step<()> {
         let ctx = self.ctx();
         let insert = self.insert.clone().expect("prepared");
@@ -321,8 +493,74 @@ impl Worker {
         let row = step("insert", &ctx, self.client().query_one(&insert, &[&tenant])).await?;
         self.check_row("insert before a disconnect", &row)?;
         self.kill();
-        self.tally.disconnects += 1;
+        *self
+            .tally
+            .disconnects
+            .entry("idle in a transaction")
+            .or_default() += 1;
         self.connect().await
+    }
+
+    /// The raw session opens a transaction, inserts and starts a `pg_sleep`, then closes its socket after a random
+    /// delay, usually while the statement runs on the server; then it connects again.
+    async fn disconnect_mid_statement(&mut self) -> Step<()> {
+        let mut c = self.raw.take().expect("connected");
+        c.send_query(&format!(
+            "BEGIN; INSERT INTO t (who, n) VALUES ('{}', -1); SELECT pg_sleep(0.1)",
+            self.tenant
+        ))
+        .await;
+        tokio::time::sleep(Duration::from_millis(self.rng.random_range(0..150))).await;
+        drop(c);
+        *self
+            .tally
+            .disconnects
+            .entry("while a statement runs")
+            .or_default() += 1;
+        self.connect_raw().await
+    }
+
+    /// The raw session sends Parse/Bind/Execute of an insert and a Flush, but no Sync (its implicit transaction is
+    /// open), sometimes reads the replies, and closes its socket; then it connects again.
+    async fn disconnect_before_sync(&mut self) -> Step<()> {
+        let ctx = self.ctx();
+        let mut c = self.raw.take().expect("connected");
+        let insert = format!("insert into t (who, n) values ('{}', -1)", self.tenant);
+        c.send_all(&[
+            parse("", &insert, &[]),
+            bind("", "", &[]),
+            execute("", 0),
+            flush(),
+        ])
+        .await;
+        if self.rng.random_bool(0.5) {
+            let mut got = Vec::new();
+            for _ in 0..3 {
+                let m = tokio::time::timeout(STEP_TIMEOUT, c.recv())
+                    .await
+                    .map_err(|_| format!("{ctx}: replies before Sync hung for 60 s"))?;
+                if m.tag == b'E' {
+                    let (code, message) = error_fields(&m);
+                    return Err(format!(
+                        "{ctx}: insert before Sync failed with SQLSTATE {code}: {message}"
+                    ));
+                }
+                got.push(m);
+            }
+            if tags(&got) != "12C" {
+                return Err(format!(
+                    "{ctx}: insert before Sync answered {:?}",
+                    tags(&got)
+                ));
+            }
+        }
+        drop(c);
+        *self
+            .tally
+            .disconnects
+            .entry("between Parse and Sync")
+            .or_default() += 1;
+        self.connect_raw().await
     }
 
     async fn run(mut self, stop: Arc<AtomicBool>) -> Result<Tally, String> {
@@ -332,17 +570,11 @@ impl Worker {
             }
             self.iteration = i;
             self.tally.attempted += 1;
-            match self.iteration().await {
-                Ok(()) => self.tally.succeeded += 1,
-                Err(Failure::Fatal(m)) => return Err(m),
-                Err(Failure::Soft(m)) => {
-                    *self.tally.soft.entry(m).or_default() += 1;
-                    // Start over on a new connection: the old one may be gone or mid-transaction.
-                    self.kill();
-                }
-            }
+            self.iteration().await?;
+            self.tally.succeeded += 1;
         }
         self.kill();
+        self.raw = None;
         Ok(self.tally)
     }
 }
@@ -434,11 +666,14 @@ async fn tenants_never_cross() {
                 tenant,
                 password: passwords[t].clone(),
                 id,
+                seed,
                 rng: StdRng::seed_from_u64(seed ^ (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 generation: 0,
                 client: None,
                 select_by_key: None,
                 insert: None,
+                tenant_select: None,
+                raw: None,
                 iteration: 0,
                 tally: Tally::default(),
             };
@@ -448,7 +683,12 @@ async fn tenants_never_cross() {
     let mut tally = Tally::default();
     let mut fatal = None;
     while let Some(r) = clients.join_next().await {
-        match r.expect("client task") {
+        let outcome = match r {
+            Ok(o) => o,
+            // A panic in a client (the raw client panics on a broken connection) is a failure like any other.
+            Err(e) => Err(format!("seed {seed}: a client task failed: {e}")),
+        };
+        match outcome {
             Ok(t) => tally.add(&t),
             Err(m) => {
                 if fatal.is_none() {
@@ -463,7 +703,7 @@ async fn tenants_never_cross() {
     stop_sampling.store(true, Ordering::Relaxed);
     let peaks = sampler.await.expect("sampler");
     if let Some(m) = fatal {
-        panic!("isolation broken (seed {seed}): {m}");
+        panic!("isolation gate failed: {m}");
     }
 
     // Every transaction was rolled back, including those of the clients that vanished inside one.
@@ -474,28 +714,34 @@ async fn tenants_never_cross() {
             .await
             .unwrap()
             .get(0);
-        assert_eq!(left, 0, "{name}: rows of a rolled-back transaction remain");
+        assert_eq!(
+            left, 0,
+            "seed {seed}: {name}: rows of a rolled-back transaction remain"
+        );
     }
     drop(proxy);
 
     println!(
-        "isolation gate: seed {seed}, {:.1} s, {} of {} iterations succeeded, {} disconnects, {} cancels \
-         ({} hit their sleep), {} SETs, peak {} tenant backends (per tenant {:?}) over {} samples",
+        "isolation gate: seed {seed}, {:.1} s, {} of {} iterations succeeded, disconnects {:?}, {} cancels, {} SETs, \
+         allowed outcomes {:?}, peak {} tenant backends (per tenant {:?}), {} samples",
         elapsed.as_secs_f64(),
         tally.succeeded,
         tally.attempted,
         tally.disconnects,
         tally.cancels,
-        tally.cancelled,
         tally.sets,
+        tally.allowed,
         peaks.total,
         peaks.per_tenant,
         peaks.samples
     );
-    for (m, n) in &tally.soft {
-        println!("isolation gate: tolerated error x{n}: {m}");
-    }
     assert_eq!(tally.attempted, TENANTS * CLIENTS_PER_TENANT * ITERATIONS);
+    assert!(
+        peaks.samples as f64 >= elapsed.as_secs_f64() * MIN_SAMPLES_PER_SECOND,
+        "only {} samples of pg_stat_activity in {:.1} s",
+        peaks.samples,
+        elapsed.as_secs_f64()
+    );
     assert!(
         peaks.total <= UPSTREAM_MAX as i64,
         "{} tenant backends at once, upstream_max is {UPSTREAM_MAX}",
