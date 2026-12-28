@@ -1054,13 +1054,16 @@ where
     }
 
     /// A simple Query: check out a connection if none is held, forward, relay the reply. A query that is exactly a
-    /// `DEALLOCATE` is answered here, and SQL that would touch the proxy's shared statement names is refused.
+    /// `DEALLOCATE` is answered here unless it is about what SQL prepared, and SQL that would touch the proxy's shared
+    /// statement names is refused.
     async fn query(&mut self, msg: &Message) -> Result<(), SessionError> {
         let sql = extended::query_text(msg);
         if touches_server_names(sql) {
             return self.refuse("42939", RESERVED_NAME).await;
         }
-        if let Some(d) = parse_deallocate(sql) {
+        if let Some(d) = parse_deallocate(sql)
+            && !self.is_for_the_server(&d)
+        {
             return self.deallocate(d).await;
         }
         let in_transaction = self.checkout.is_some();
@@ -1077,6 +1080,17 @@ where
             return self.server_lost().await;
         }
         self.relay(in_transaction).await
+    }
+
+    /// Whether `d` can be about a statement that SQL `PREPARE` made: within a transaction those are on the connection
+    /// the client holds, and only the server knows them. `ALL` frees the shared statements of the connection too: its
+    /// record is cleared with the reply, and what is missing is prepared again when it is used.
+    fn is_for_the_server(&self, d: &Deallocate) -> bool {
+        self.checkout.is_some()
+            && match d {
+                Deallocate::All => true,
+                Deallocate::Name(name) => !self.statements.contains(name),
+            }
     }
 
     /// Answers `DEALLOCATE name` and `DEALLOCATE ALL` without forwarding them, as PostgreSQL would: the client's

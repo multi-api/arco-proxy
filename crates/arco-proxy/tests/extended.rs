@@ -881,6 +881,33 @@ async fn deallocate_unknown_name_is_answered_locally() {
     assert_eq!(&c.query("ROLLBACK").await.last().unwrap().payload[..], b"I");
 }
 
+/// What SQL prepares belongs to the server connection, which a transaction keeps: within one, `PREPARE`, `EXECUTE` and
+/// `DEALLOCATE` work as on PostgreSQL.
+#[tokio::test]
+async fn sql_prepare_works_within_a_transaction() {
+    let Some(env) = setup("sqlprepare", "").await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    c.exchange(&[parse("mine", "select 7", &[]), sync()]).await;
+    for (sql, tag) in [
+        ("begin", "BEGIN"),
+        ("prepare p as select 41", "PREPARE"),
+        ("deallocate p", "DEALLOCATE"),
+        ("prepare p as select 42", "PREPARE"),
+        // One the client prepared by the protocol is still the proxy's.
+        ("deallocate mine", "DEALLOCATE"),
+        ("deallocate all", "DEALLOCATE ALL"),
+        ("prepare p as select 43", "PREPARE"),
+        ("deallocate prepare p", "DEALLOCATE"),
+        ("commit", "COMMIT"),
+    ] {
+        let r = c.query(sql).await;
+        assert_eq!(tags(&r), "CZ", "{sql}: {:?}", r.first());
+        assert_eq!(r[0].payload, format!("{tag}\0").as_bytes(), "{sql}");
+    }
+}
+
 #[tokio::test]
 async fn sql_cannot_touch_shared_statement_names() {
     let Some(env) = setup("reserved", "").await else {

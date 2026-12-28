@@ -88,7 +88,9 @@ and 18.
   input function with side effects that a rollback does not undo (a sequence, a session advisory lock) runs twice. And
   a cancel request that arrives between the two sends is lost.
 - **`DEALLOCATE name` and `DEALLOCATE ALL`** sent as a query are answered by the proxy and only remove the client's
-  own statements; so is a protocol `Close`. `DISCARD ALL` is forwarded and clears the client's statements too.
+  own statements; so is a protocol `Close`. Within a transaction, `DEALLOCATE ALL`, and a name the client did not
+  prepare by the protocol, go to the server, so SQL-level `PREPARE`, `EXECUTE` and `DEALLOCATE` work there.
+  `DISCARD ALL` is forwarded and clears the client's statements too.
 - **Session settings.** The proxy tracks, per client, its startup parameters and each session-level `SET` it can read
   (`SET [SESSION] name = value`, `SET name TO value`, `SET TIME ZONE`, `SET NAMES`,
   `SET SESSION CHARACTERISTICS AS TRANSACTION ...`), whether sent as a query or prepared and executed, and applies
