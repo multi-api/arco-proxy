@@ -2139,6 +2139,65 @@ async fn a_text_has_the_path_of_its_place_in_the_batch() {
     }
 }
 
+/// PostgreSQL leaves out the schemas of a `search_path` that the role may not use. So behind a `SET ROLE` a path the client
+/// sets, or goes back to, does not say what a text means: not until the transaction ends.
+#[tokio::test]
+async fn behind_a_set_role_a_known_path_is_not_shared() {
+    let Some(env) = setup_sized("rolepath", "", 1).await else {
+        return;
+    };
+    two_schemas(&env).await;
+    // It may not use schema `a`.
+    let (name, role) = (&env.name, format!("{}_other", env.name));
+    let admin = admin_client(&env.pg, "postgres").await;
+    for sql in [
+        format!("drop role if exists {role}"),
+        format!("create role {role}"),
+        format!("grant {role} to {name}"),
+        // For the connection of the pool, which there is not yet.
+        format!("alter role {name} set search_path = a, b"),
+    ] {
+        admin.batch_execute(&sql).await.expect("prepare the role");
+    }
+    migrate(&env, &format!("grant usage on schema b to {role}")).await;
+    migrate(&env, &format!("grant select on b.t to {role}")).await;
+
+    let set_role = format!("set role {role}");
+    let set_path = "set search_path = a, b";
+    let mut wrong = Vec::new();
+    for (i, (what, back)) in [("set search_path", set_path), ("reset all", "reset all")]
+        .into_iter()
+        .enumerate()
+    {
+        let sql = format!("select v from t /* {i} */");
+        let (mut one, mut two) = (env.raw().await, env.raw().await);
+        if back == set_path {
+            assert!(!tags(&two.query(set_path).await).contains('E'));
+        }
+        let mut batch: Vec<Frame> = ["begin", &set_role, back]
+            .iter()
+            .flat_map(|s| run("", s))
+            .collect();
+        batch.extend(run("q", &sql));
+        batch.push(sync());
+        let r = one.exchange(&batch).await;
+        assert!(!tags(&r).contains('E'), "{what}: {:?}", seen(&r));
+        assert_eq!(values(&r), ["2"], "{what}: the role sees b.t only");
+        assert_eq!(answers(&one.query("rollback").await), "CZ");
+        let got = prepared(&mut two, "q", &sql).await;
+        if got != ["of a"] {
+            wrong.push(format!("{what}: another client got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Its rights are in the tenant's database.
+    migrate(&env, &format!("drop owned by {role}")).await;
+    admin
+        .batch_execute(&format!("drop role {role}"))
+        .await
+        .expect("drop the role");
+}
+
 /// Every DataRow of `msgs`, all columns as text (`NULL` for null).
 fn rows(msgs: &[arco_proxy_core::protocol::Message]) -> Vec<Vec<String>> {
     msgs.iter()

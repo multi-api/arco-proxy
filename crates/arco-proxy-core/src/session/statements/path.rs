@@ -84,6 +84,9 @@ impl BatchPath {
 
     /// An `Execute` was planned that does `set` and `act`. Should it fail, nothing behind it runs. `failed`: in a failed
     /// transaction block, where a `COMMIT` is a `ROLLBACK`.
+    ///
+    /// Once the path is not known, a `SET` that could be read does not make it known: what was lost can be the role, on which
+    /// the schemas of a path depend. That ends with the transaction, which the next batch sees, or with a `DISCARD ALL`.
     pub(crate) fn ran(
         &mut self,
         key: &StatementKey,
@@ -104,6 +107,9 @@ impl BatchPath {
             (None, Act::Other | Act::ClearsStatements) => None,
         };
         if let Some(path) = next {
+            let known = self.unknown.is_none() || act == Act::DiscardsAll;
+            // Another than before, which is not known either.
+            let path = if known { path } else { PathInForce::unknown() };
             self.set(key, path);
             self.changed = true;
             self.moved = true;
@@ -146,7 +152,14 @@ mod tests {
             (&["reset all"], Some(None)),
             (&["discard all"], Some(None)),
             (&["set role x"], None),
-            (&["set role x", set], is("a, b")),
+            // The role decides which schemas of a path count, and stays.
+            (&["set role x", set], None),
+            (&["set role x", "reset all"], None),
+            (&["set role x", "reset search_path"], None),
+            (&["begin", "set role x", set, "commit"], None),
+            (&["begin", set, "rollback to s", set], None),
+            (&["set role x", "discard all"], Some(None)),
+            (&["set role x", "discard all", set], is("a, b")),
             // Nothing to go back to.
             (&["begin", "select 1", "rollback"], is("start")),
             (&["savepoint s", "rollback to s", "call p()"], is("start")),

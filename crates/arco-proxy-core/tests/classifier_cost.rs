@@ -352,7 +352,7 @@ fn what_a_transaction_keeps_of_its_sets_is_bounded() {
 }
 
 /// Batches of messages that take far more than their bytes.
-const BATCHES: [&str; 22] = [
+const BATCHES: [&str; 24] = [
     "Executes",
     "statements",
     "SET statements",
@@ -375,6 +375,8 @@ const BATCHES: [&str; 22] = [
     "rows of one statement, in 24,000 pairs",
     "statements cleared and used again",
     "statements cleared by an unnamed one",
+    "statements prepared again under other paths",
+    "short statements prepared again under unknown paths",
 ];
 
 fn parse_named(name: &str, sql: &str) -> Message {
@@ -463,6 +465,28 @@ fn one_batch_of(kind: &str) -> Vec<Message> {
         "statements closed and parsed again" => round(&long_text, true),
         "short statements of the same batch" => round(&|i| format!("select {i}"), false),
         "rows of one statement" => rows(MANY),
+        // Each time round, all of them are prepared again, under a path of its own: the client's entry of before is kept
+        // beside the new one until the batch is answered.
+        "statements prepared again under other paths" => {
+            let set = |i| format!("set search_path = p{i}");
+            let round = |i| {
+                let head = [parse_named("", &set(i)), bind_named(""), execute()];
+                let binds = (0..300).map(|i| bind_named(&format!("big{i}")));
+                head.into_iter().chain(binds).collect::<Vec<_>>()
+            };
+            (0..60).flat_map(round).collect()
+        }
+        "short statements prepared again under unknown paths" => {
+            let name = |i| format!("n{i}");
+            let mut batch: Vec<_> = (0..250)
+                .map(|i| parse_named(&name(i), &i.to_string()))
+                .collect();
+            for _ in 0..60 {
+                batch.extend([parse_named("", "set role x"), bind_named(""), execute()]);
+                batch.extend((0..250).map(|i| bind_named(&name(i))));
+            }
+            batch
+        }
         "statements cleared and used again" => {
             let one = |i| {
                 let clear = parse_named("d", "deallocate all");

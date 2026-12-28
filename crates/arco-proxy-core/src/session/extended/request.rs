@@ -15,7 +15,7 @@ use crate::session::params::{Act, Effect, SetStmt};
 use crate::session::startup::MAX_SHOWN_NAME;
 use crate::session::statements::{
     ClientStatements, ParseBody, PathInForce, STATEMENT_OVERHEAD, ServerStatements, StatementId,
-    StatementKey, kept_cost, split_cstr,
+    StatementKey, Stored, kept_cost, split_cstr,
 };
 
 /// A decoded frontend message of a batch.
@@ -128,8 +128,11 @@ const ERROR_COST: usize = 256;
 const PREPARE_COST: usize = 2 * (3 * (REPLY_COST + size_of::<Bytes>()) + size_of::<Undo>())
     + 3 * ALLOCATION
     + 2 * SHARED_TEXT;
-/// The part of it that is held until the messages are answered: the slots, and how to undo them.
-const PREPARE_HELD: usize = 2 * (REPLY_COST + ALLOCATION + 2 * size_of::<Undo>());
+/// The part of it that is held until the messages are answered: the slots, and how to undo them. Under another `search_path`
+/// that takes the client's entry of before, beside the new one. The two share the text.
+const PREPARE_HELD: usize =
+    2 * (REPLY_COST + ALLOCATION + 2 * size_of::<Undo>()) + size_of::<Stored>() + ALLOCATION;
+const _: () = assert!(PREPARE_HELD <= PREPARE_COST);
 /// A message answered with an error of the proxy: what makes the server fail there, and the error.
 const FAILURE_COST: usize = 256 + ERROR_COST;
 

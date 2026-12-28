@@ -135,7 +135,7 @@ const MAX_HELD: usize = 1024;
 /// Portals of `SET`s remembered per session until the transaction ends, with at most [`MAX_PARAM_BYTES`] of their names and
 /// statements. After a `SET` run through another one the transaction is in doubt.
 const MAX_PORTALS: usize = 1024;
-/// Portals of statements with an [`Act`] remembered besides. What another one does is found out from its reply.
+/// Portals of statements with an [`Act`] remembered besides. After one more, what any other does is found out from its reply.
 const MAX_ACT_PORTALS: usize = 64;
 /// PostgreSQL cuts the name of a portal to this length. A longer one is not remembered.
 const MAX_PORTAL_NAME: usize = 63;

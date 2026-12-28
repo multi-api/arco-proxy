@@ -11,6 +11,8 @@ pub(super) struct Acts {
     pub(super) unnamed: Act,
     /// Those that do something, by the name as PostgreSQL cuts it. There is no room for more than [`MAX_ACT_PORTALS`].
     portals: HashMap<Vec<u8>, Act>,
+    /// There was no room for one: what a portal does that is not among them is not known.
+    refused: bool,
 }
 
 fn cut(portal: &[u8]) -> &[u8] {
@@ -20,8 +22,13 @@ fn cut(portal: &[u8]) -> &[u8] {
 impl Acts {
     pub(super) fn bind(&mut self, portal: &[u8], act: Act) {
         self.close(portal);
-        if act != Act::Other && self.portals.len() < MAX_ACT_PORTALS {
+        if act == Act::Other {
+            return;
+        }
+        if self.portals.len() < MAX_ACT_PORTALS {
             self.portals.insert(cut(portal).to_vec(), act);
+        } else {
+            self.refused = true;
         }
     }
 
@@ -30,13 +37,17 @@ impl Acts {
     }
 
     pub(super) fn of(&self, portal: &[u8]) -> Act {
-        self.portals.get(cut(portal)).copied().unwrap_or_default()
+        let unlisted = match self.refused {
+            true => Act::Unforeseen,
+            false => Act::Other,
+        };
+        self.portals.get(cut(portal)).copied().unwrap_or(unlisted)
     }
 
     /// Whether any of them clears the statements, or may.
     pub(super) fn may_clear(&self) -> bool {
         let mut all = self.portals.values().chain([&self.unnamed]);
-        all.any(|a| a.clears() || *a == Act::Unforeseen)
+        self.refused || all.any(|a| a.clears() || *a == Act::Unforeseen)
     }
 }
 
@@ -57,10 +68,27 @@ mod tests {
         assert_eq!(a.portals.len(), MAX_ACT_PORTALS);
         assert_eq!(a.of(b"0"), EndsFailedBlock);
         let last = format!("{}", MAX_ACT_PORTALS - 1);
-        assert_eq!(a.of(last.as_bytes()), Other, "no room");
+        assert_eq!(a.of(last.as_bytes()), Unforeseen, "no room");
         a.close(&[b'p'; 65]);
         a.bind(b"0", Other);
+        assert_eq!(a.of(b"1"), EndsFailedBlock, "known all the same");
+        assert_eq!(a.of(b"0"), Unforeseen, "or the one there was no room for");
+        assert!(a.may_clear(), "the one there was no room for may");
+    }
+
+    #[test]
+    fn portals_that_do_nothing_need_no_room() {
+        let mut a = Acts::default();
+        for i in 0..2 * MAX_ACT_PORTALS {
+            a.bind(format!("{i}").as_bytes(), Other);
+        }
+        for i in 0..MAX_ACT_PORTALS {
+            a.bind(format!("{i}").as_bytes(), EndsFailedBlock);
+        }
+        assert_eq!(a.of(b"none"), Other);
         assert!(!a.may_clear());
-        assert_eq!(a.of(b"0"), Other);
+        // One of them bound again.
+        a.bind(b"0", RollsBackTo);
+        assert_eq!((a.of(b"0"), a.of(b"none")), (RollsBackTo, Other));
     }
 }
