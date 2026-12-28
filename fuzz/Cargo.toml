@@ -15,7 +15,9 @@ cargo-fuzz = true
 arco-proxy-core = { path = "../crates/arco-proxy-core" }
 base64 = "0.22"
 bytes = "1"
-libfuzzer-sys = "0.4"
+# These two are not in the root Cargo.lock, which gives the versions of the others. The first uses the second.
+libfuzzer-sys = "=0.4.13"
+arbitrary = "=1.5.0"
 zeroize = "1"
 
 [[bin]]

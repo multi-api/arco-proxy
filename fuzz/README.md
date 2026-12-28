@@ -23,10 +23,11 @@ scripts/fuzz.sh statement 60   # one target, for 60 seconds
 scripts/fuzz.sh all 60         # every target in turn, 60 seconds each
 ```
 
-The script makes an image with a nightly compiler and cargo-fuzz, both of a fixed version, and builds with the versions in
-the root `Cargo.lock`. It runs each target with `-timeout=5 -rss_limit_mb=1024`. What is worth keeping stays in
-`fuzz/corpus/<target>` (not in git) and the next run starts from it. The build and the crates are kept in the Docker
-volumes `arco-fuzz-target` and `arco-fuzz-cargo-registry`; `docker volume rm` them to start afresh.
+The script makes an image with a nightly compiler and cargo-fuzz, both of a fixed version, and builds with the versions
+in the root `Cargo.lock`; what only fuzzing needs has its version in `Cargo.toml`. Do not start two runs at once. It
+runs each target with `-timeout=5 -rss_limit_mb=1024`. What is worth keeping stays in `fuzz/corpus/<target>` (not in
+git) and the next run starts from it. The build and the crates are kept in the Docker volumes `arco-fuzz-target` and
+`arco-fuzz-cargo-registry`; `docker volume rm` them to start afresh.
 
 An input that fails is written to `fuzz/artifacts/<target>/`, and the script names it and exits non-zero. To repeat it,
 copy it into `fuzz/corpus/<target>/` and run the target again: the corpus is run first. Once it is understood, add it to

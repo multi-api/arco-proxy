@@ -4,6 +4,7 @@
 # fuzz/artifacts/<target>/. Exits non-zero if a target fails, after naming the input; with `all`, the others still run.
 # Needs only Docker. The crate registry and the build are kept in the volumes arco-fuzz-cargo-registry and
 # arco-fuzz-target. CARGO_BUILD_JOBS is passed on.
+# One run at a time: two share those volumes, also from two checkouts, and one could run what the other has built.
 set -euo pipefail
 
 # rust:1-bookworm, for amd64 and arm64. It has rustup, which adds the nightly compiler of a fixed date.
@@ -47,6 +48,11 @@ cleanup() {
   local status=$?
   trap '' HUP INT TERM
   docker rm -f -v "$container" >/dev/null 2>&1 || true
+  # Stopped before it could give its files back (see below).
+  if [ "$status" -gt 128 ]; then
+    docker run --rm --pull never -v "$root/fuzz/corpus":/out/corpus -v "$root/fuzz/artifacts":/out/artifacts \
+      "$image" chown -R "$(id -u):$(id -g)" /out/corpus /out/artifacts >/dev/null 2>&1 || true
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -82,7 +88,8 @@ shift
 for target in "$@"; do
   cargo "+$NIGHTLY" fuzz build "$target"
 done
-failed=()
+failed=() said=()
+failure() { said+=("$1"); echo "$1" >&2; }
 for target in "$@"; do
   echo "=== $target, $seconds s"
   status=0
@@ -94,13 +101,15 @@ for target in "$@"; do
   input="$(sed -n "s|.*Test unit written to /work/fuzz/artifacts/||p" /tmp/run.log | grep -v '/slow-unit-' || true)"
   if [ -n "$input" ]; then
     while read -r path; do
-      echo "FAILED $target, the input is $HOST_ROOT/fuzz/artifacts/$path" >&2
+      failure "FAILED $target, the input is $HOST_ROOT/fuzz/artifacts/$path"
     done <<<"$input"
   else
-    echo "FAILED $target with status $status and wrote no input" >&2
+    failure "FAILED $target with status $status and wrote no input"
   fi
 done
 if [ "${#failed[@]}" != 0 ]; then
+  # Again, as with several targets the lines above are far up by now.
+  [ "$#" = 1 ] || printf '%s\n' "${said[@]}" >&2
   echo "failed: ${failed[*]}" >&2
   exit 1
 fi
