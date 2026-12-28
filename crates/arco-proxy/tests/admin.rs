@@ -201,17 +201,19 @@ async fn show_pools_lists_every_pool() {
             "sv_idle",
             "sv_closing",
             "maxwait_us",
-            "memory_bytes"
+            "memory_bytes",
+            "clients",
+            "max_clients"
         ]
     );
     assert_eq!(
         rows,
         [
             [
-                a, a, "main", "2", "f", "1", "0", "1", "1", "1", "0", "0", "0"
+                a, a, "main", "2", "f", "1", "0", "1", "1", "1", "0", "0", "0", "2", "NULL"
             ],
             [
-                b, b, "main", "2", "f", "0", "0", "0", "0", "0", "0", "0", "0"
+                b, b, "main", "2", "f", "0", "0", "0", "0", "0", "0", "0", "0", "0", "NULL"
             ],
         ]
     );
@@ -225,6 +227,52 @@ async fn show_pools_lists_every_pool() {
         rows[0][6] == "1" && rows[0][11].parse::<u64>().unwrap() > 0
     })
     .await;
+}
+
+#[tokio::test]
+async fn show_pools_has_the_client_limit() {
+    let Some(pg) = skip() else { return };
+    let (limited, free) = ("t21_admin_limited", "t21_admin_free");
+    let pw = create_tenant(&pg, limited).await;
+    let free_pw = create_tenant(&pg, free).await;
+    let door = Door::new();
+    let toml = config(&pg, "", &[])
+        + &pool(limited, &pw)
+        + "max_clients = 1\n"
+        + &pool(free, &free_pw)
+        + &door.unix();
+    let proxy = start(&toml).await;
+    let _one = login(&proxy, limited, &pw).await;
+    let _two = login(&proxy, free, &free_pw).await;
+    let _three = login(&proxy, free, &free_pw).await;
+    let refused = RawClient::connect(proxy.port, limited, limited, &pw).await;
+    assert!(refused.is_err());
+
+    let c = door.console().await;
+    let at = |columns: &[String], row: &[String], column: &str| {
+        let i = columns.iter().position(|c| c == column);
+        row[i.unwrap_or_else(|| panic!("no {column}"))].clone()
+    };
+    let (columns, rows) = show(&c, "SHOW POOLS").await;
+    let shown: Vec<_> = rows
+        .iter()
+        .map(|r| ["database", "clients", "max_clients"].map(|c| at(&columns, r, c)))
+        .collect();
+    assert_eq!(shown, [[free, "2", "NULL"], [limited, "1", "1"]]);
+
+    // The refusals are of the pools only.
+    let (columns, rows) = show(&c, "SHOW STATS").await;
+    let refused: Vec<_> = rows
+        .iter()
+        .map(|r| at(&columns, r, "clients_refused_total"))
+        .collect();
+    assert_eq!(refused, ["0", "1", "NULL"]);
+
+    assert_eq!(
+        setting(&c, "pools[0].max_clients").await.as_deref(),
+        Some("1")
+    );
+    assert_eq!(setting(&c, "pools[1].max_clients").await, None);
 }
 
 #[tokio::test]

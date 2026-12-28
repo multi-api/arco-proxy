@@ -174,6 +174,10 @@ const poolsTable = new Table(byId("pools"), Infinity, [
   words("User", (p) => p.user),
   words("Upstream", (p) => p.upstream),
   words("State", (p) => (p.paused ? "Paused" : "Serving"), { mark: (p) => (p.paused ? "warn" : "") }),
+  number("Clients", (p) => p.clients, {
+    text: (p) => (p.max_clients === null ? count(p.clients) : `${count(p.clients)} of ${count(p.max_clients)}`),
+    mark: (p) => (p.max_clients !== null && p.clients >= 0.9 * p.max_clients ? "warn" : ""),
+  }),
   number("Clients active", (p) => p.clients_active),
   number("Clients waiting", (p) => p.clients_waiting, { mark: alarm((p) => p.clients_waiting) }),
   time("Oldest wait", (p) => p.oldest_wait_seconds, {

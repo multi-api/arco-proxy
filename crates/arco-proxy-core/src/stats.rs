@@ -472,6 +472,10 @@ pub struct PoolSnapshot {
     pub pool_size: usize,
     /// Whether an operator paused it.
     pub paused: bool,
+    /// Clients logged in, as `max_clients` counts them.
+    pub clients: usize,
+    /// The setting `max_clients` of the pool; `None` if it is not set.
+    pub max_clients: Option<usize>,
     /// Clients that hold a server connection.
     pub clients_active: usize,
     /// Clients waiting for a server connection: queued for one, or having one opened. `wait_seconds` measures this.
@@ -517,6 +521,8 @@ pub struct PoolSnapshot {
     pub login_failures_total: u64,
     /// Logins refused because their address had too many failures for this database and user.
     pub login_limited_total: u64,
+    /// Logins refused because `clients` had reached `max_clients`.
+    pub clients_refused_total: u64,
     /// Clients closed by a timeout, by kind: `write` (`client_write_timeout`), `idle_in_transaction`
     /// (`idle_in_transaction_timeout`), `idle_session` (`client_idle_timeout`), `message` (a message longer than 64 KiB
     /// did not arrive in the time its length allows).
@@ -646,6 +652,8 @@ impl<C: Connector> Shared<C> {
                 upstream: config.upstream.clone(),
                 pool_size: config.pool_size,
                 paused: pool.is_paused(),
+                clients: counters.clients.load(Ordering::Relaxed),
+                max_clients: config.max_clients,
                 clients_active: tally.active,
                 clients_waiting: tally.waiting,
                 oldest_wait_seconds: tally.oldest_wait,
@@ -665,6 +673,7 @@ impl<C: Connector> Shared<C> {
                 server_close_timeouts_total: counters.server_close_timeouts.get(),
                 login_failures_total: counters.login_failures.get(),
                 login_limited_total: counters.login_limited.get(),
+                clients_refused_total: counters.clients_refused.get(),
                 client_timeouts_total: TimeoutKind::ALL
                     .map(|kind| (kind.name(), counters.client_timeouts[kind as usize].get())),
                 stale_statements_total: counters.stale_statements.get(),

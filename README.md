@@ -523,11 +523,11 @@ psql -h /run/arco-proxy -p 6432 -U arco arco -c 'SHOW POOLS'
 
 | Command | What it does |
 |---|---|
-| `SHOW POOLS` | One row per pool: `database`, `user`, `upstream`, `pool_size`, `paused`; clients that hold a server connection, wait for one, or neither (`cl_active`, `cl_waiting`, `cl_idle`); server connections in use or being opened, free, and closed or given up by the proxy but not yet by PostgreSQL (`sv_active`, `sv_idle`, `sv_closing`); `maxwait_us`, how long the client that waits longest has waited, in microseconds; `memory_bytes`, what its clients have of `memory_limit` |
+| `SHOW POOLS` | One row per pool: `database`, `user`, `upstream`, `pool_size`, `paused`; clients that hold a server connection, wait for one, or neither (`cl_active`, `cl_waiting`, `cl_idle`); server connections in use or being opened, free, and closed or given up by the proxy but not yet by PostgreSQL (`sv_active`, `sv_idle`, `sv_closing`); `maxwait_us`, how long the client that waits longest has waited, in microseconds; `memory_bytes`, what its clients have of `memory_limit`; `clients`, the clients logged in, and `max_clients`, the limit of the pool, null if it has none |
 | `SHOW CLIENTS` | One row per logged-in client: `pid` (the one it was given for cancel requests; no process has it), `database`, `user`, `source`, `state` (`idle`, `active`, `waiting`, `in_transaction`), `connected_seconds`, `state_seconds`, `tls` |
 | `SHOW SERVERS` | One row per open server connection: `database`, `user`, `backend_pid`, `state` (`idle`, `active`, `closing`: closed by the proxy but not yet by PostgreSQL), `age_seconds`, `idle_seconds`, `statements` (prepared ones the proxy keeps on it) |
 | `SHOW STATS` | Counters since the start, one row per pool and a last one for the node, whose `database` and `user` are empty. See below |
-| `SHOW CONFIG` | `key` and `value` of every setting in force, except that passwords, certificates and keys are left out; `node.tls` and `ca_file` say `true` if there is one. A timeout of `0s` is off. Then `config_generation` (1 at the start, one more for each reload) and `config_error`, why the last reload was refused (empty if it was not) |
+| `SHOW CONFIG` | `key` and `value` of every setting in force, except that passwords, certificates and keys are left out; `node.tls` and `ca_file` say `true` if there is one, and a pool without a `max_clients` has no row for it. A timeout of `0s` is off. Then `config_generation` (1 at the start, one more for each reload) and `config_error`, why the last reload was refused (empty if it was not) |
 | `SHOW VERSION`, `SHOW HELP` | The version, and the list of commands |
 | `PAUSE [database]` | Stops serving the pools of the database (all its users), or all pools, and answers when no server connection of theirs is open, which takes as long as their running transactions. After `query_wait_timeout` it gives up waiting with `57014`, and **the pools stay paused**: `PAUSE` again to go on waiting, or `RESUME`. They also stay paused if the client disconnects meanwhile, which is the way to stop waiting (Ctrl-C does nothing). If someone resumes one of them meanwhile, or a reload adds one, it ends with `57014` too: `PAUSE` as the answer means that at that moment all of them are paused and none has a server connection |
 | `RESUME [database]` | Ends a pause |
@@ -546,7 +546,8 @@ The columns of `SHOW STATS`:
   `server_close_timeouts_total`,
   `client_timeouts_write_total`, `client_timeouts_idle_in_transaction_total`, `client_timeouts_idle_session_total`,
   `client_timeouts_message_total`,
-  `stale_statements_total`, `reprepared_total`, `cancels_total`.
+  `stale_statements_total`, `reprepared_total`, `cancels_total`, `clients_refused_total` (logins refused by the
+  `max_clients` of the pool).
 - the node only: connections refused by reason (`refused_max_clients_total`, `refused_max_unauthenticated_total`,
   `refused_tls_required_total`, `refused_protocol_total`), `startup_timeouts_total`, `memory_refusals_total`,
   `accept_errors_total`, `log_dropped_total`.
@@ -638,6 +639,8 @@ Metrics of each pool, with the labels `database`, `user` and `upstream`:
 | Metric | Meaning |
 |---|---|
 | `arco_proxy_pool_size`, `arco_proxy_paused` | The setting, and 1 while the pool is paused |
+| `arco_proxy_pool_clients`, `arco_proxy_pool_max_clients` | Clients logged in to the pool, and its `max_clients`; no sample of the latter for a pool without one |
+| `arco_proxy_pool_clients_refused_total` | Logins refused because the pool had `max_clients` of them. They are not in `arco_proxy_refused_total` |
 | `arco_proxy_clients_active`, `arco_proxy_clients_waiting`, `arco_proxy_clients_idle` | Clients that hold a server connection, wait for one (queued, or having one opened), or neither |
 | `arco_proxy_oldest_wait_seconds` | How long the client that has waited longest for a server connection has waited so far; 0 if none waits. The first thing to look at in a spike |
 | `arco_proxy_servers_active`, `arco_proxy_servers_idle`, `arco_proxy_servers_closing` | Server connections in use or being opened, free, and closed or given up by the proxy but not yet by PostgreSQL. All of them count against the limits |

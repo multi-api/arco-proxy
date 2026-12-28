@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -241,7 +241,9 @@ async fn metrics_are_prometheus_text() {
     let odd = pool("ODD", "x")
         .replacen("database = \"ODD\"", "database = \"a\\\"b\\\\c\\nd<i>\"", 1)
         .replacen("user = \"ODD\"", "user = \"é\"", 1);
-    let proxy = start(&(config(&pg, "", &[(name, &pw)]) + &odd + &http(port, ""))).await;
+    // The first pool has a limit of its own, the second none.
+    let limited = config(&pg, "", &[(name, &pw)]) + "max_clients = 9\n";
+    let proxy = start(&(limited + &odd + &http(port, ""))).await;
     let mut client = login(&proxy, name, &pw).await;
     for sql in ["begin", "select 1", "commit"] {
         client.query(sql).await;
@@ -282,12 +284,23 @@ async fn metrics_are_prometheus_text() {
     // Every number of the snapshot is there, by the name it has in `/status`.
     let status = status(port).await;
     let mut expected = BTreeSet::from(["arco_proxy_build_info".to_string()]);
+    // Of a pool, those of its clients: without the prefix they would be, or look like, numbers of the node.
+    for name in keys(&status["pools"][0]) {
+        if ["clients", "max_clients", "clients_refused_total"].contains(&name) {
+            expected.insert(format!("arco_proxy_pool_{name}"));
+        }
+    }
     let objects = [
-        &status["node"],
-        &status["pools"][0],
-        &status["node"]["upstreams"][0],
+        (&status["node"], false),
+        (&status["pools"][0], true),
+        (&status["node"]["upstreams"][0], false),
     ];
-    for name in objects.into_iter().flat_map(keys) {
+    let names = objects.into_iter().flat_map(|(object, pool)| {
+        let clients = ["clients", "max_clients", "clients_refused_total"];
+        let prefixed = move |name: &&str| pool && clients.contains(name);
+        keys(object).into_iter().filter(move |n| !prefixed(n))
+    });
+    for name in names {
         let texts = [
             "version",
             "upstreams",
@@ -438,6 +451,54 @@ async fn the_oldest_wait_is_the_same_everywhere() {
     first.until_ready().await;
     second.until_ready().await;
     assert_eq!(shown().await, [[0.0; 2]; 3]);
+}
+
+#[tokio::test]
+async fn the_client_limit_is_in_status_and_metrics() {
+    let Some(pg) = skip() else { return };
+    let (limited, free) = ("t21_http_limited", "t21_http_free");
+    let pw = create_tenant(&pg, limited).await;
+    let port = free_port();
+    let toml = config(&pg, "", &[(limited, &pw)])
+        + "max_clients = 2\n"
+        + &pool(free, "x")
+        + &http(port, "");
+    let proxy = start(&toml).await;
+    let _one = login(&proxy, limited, &pw).await;
+    let two = login(&proxy, limited, &pw).await;
+    let refused = RawClient::connect(proxy.port, limited, limited, &pw).await;
+    assert!(refused.is_err());
+    drop(two);
+
+    let s = status_when(port, "one left", |s| s["pools"][1]["clients"] == 1).await;
+    let shown = |i: usize| {
+        [
+            "database",
+            "clients",
+            "max_clients",
+            "clients_refused_total",
+        ]
+        .map(|key| s["pools"][i].get(key).cloned().expect(key))
+    };
+    assert_eq!(shown(0), [json!(free), json!(0), json!(null), json!(0)]);
+    assert_eq!(shown(1), [json!(limited), json!(1), json!(2), json!(1)]);
+
+    let families = parse_metrics(&get(port, "/metrics", "").await.body);
+    let of = |name: &str| labels(&[("database", name), ("user", name), ("upstream", "main")]);
+    let samples = |family: &str| -> Vec<_> {
+        let found = families.get(family);
+        let samples = &found.unwrap_or_else(|| panic!("no {family}")).samples;
+        samples.iter().map(|(_, l, v)| (l.clone(), *v)).collect()
+    };
+    assert_eq!(
+        samples("arco_proxy_pool_clients"),
+        [(of(free), 0.0), (of(limited), 1.0)]
+    );
+    assert_eq!(samples("arco_proxy_pool_max_clients"), [(of(limited), 2.0)]);
+    assert_eq!(
+        samples("arco_proxy_pool_clients_refused_total"),
+        [(of(free), 0.0), (of(limited), 1.0)]
+    );
 }
 
 /// The members of a JSON object, in the order of the text.

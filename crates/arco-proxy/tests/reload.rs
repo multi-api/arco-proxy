@@ -701,7 +701,12 @@ async fn places_survive_a_pool_that_comes_back() {
     };
     let sql = format!("alter role {} password '{}'", back.name, back.pw);
     env.admin.batch_execute(&sql).await.unwrap();
-    loaded(&reload(&proxy, &env.toml("", &[&back, &stays])).await, 3);
+    // It comes back to another database on the server, too.
+    let sql = format!("grant connect on database {} to public", stays.name);
+    env.admin.batch_execute(&sql).await.unwrap();
+    let elsewhere = format!("upstream_database = \"{}\"\n", stays.name);
+    let toml = env.toml("", &[&stays, &back]) + &elsewhere;
+    loaded(&reload(&proxy, &toml).await, 3);
     assert_eq!(try_login(&proxy, &back).await.err().unwrap(), "53300");
 
     ask(&mut one, "commit").await;
@@ -712,7 +717,10 @@ async fn places_survive_a_pool_that_comes_back() {
     expect_goodbye(&mut two, POOL_REMOVED).await;
     let mut fourth = login(&proxy, &back).await;
     ask(&mut third, "select 1").await;
-    ask(&mut fourth, "select 1").await;
+    assert_eq!(
+        ask(&mut fourth, "select current_database()").await,
+        std::slice::from_ref(&stays.name)
+    );
     // Each place came back once: the two are the count.
     drop((one, two));
     assert_eq!(try_login(&proxy, &back).await.err().unwrap(), "53300");

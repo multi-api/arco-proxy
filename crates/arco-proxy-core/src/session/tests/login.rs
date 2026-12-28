@@ -270,11 +270,15 @@ async fn the_places_of_a_pool_outlive_its_removal() {
     let (mut old, _) = login_with(&shared, "pw").await.unwrap();
     assert_eq!(answer(&mut old, b"BEGIN\0").await.1, b'T');
     let whole = shared.config();
-    for password in ["pw", "new"] {
+    // The second time it comes back to another database on the server, too.
+    for (password, database) in [("pw", None), ("new", Some("elsewhere"))] {
         reconfigure(&shared, |c| c.pools.clear()).await;
         reconfigure(&shared, |c| {
             *c = Config::clone(&whole);
             c.pools[0].password = Secret::new(password.into());
+            if let Some(database) = database {
+                c.pools[0].upstream_database = database.into();
+            }
         })
         .await;
         assert_eq!(places(&pool_of(&shared)), 1);

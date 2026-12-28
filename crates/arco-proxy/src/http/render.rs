@@ -94,6 +94,8 @@ object!(PoolSnapshot {
     upstream,
     pool_size,
     paused,
+    clients,
+    max_clients,
     clients_active,
     clients_waiting,
     oldest_wait_seconds,
@@ -113,6 +115,7 @@ object!(PoolSnapshot {
     server_close_timeouts_total,
     login_failures_total,
     login_limited_total,
+    clients_refused_total,
     client_timeouts_total,
     stale_statements_total,
     reprepared_total,
@@ -202,10 +205,10 @@ impl Json for SystemTime {
     }
 }
 
-impl Json for Option<String> {
+impl<T: Json> Json for Option<T> {
     fn json(&self, out: &mut String) {
         match self {
-            Some(text) => text.json(out),
+            Some(value) => value.json(out),
             None => out.push_str("null"),
         }
     }
@@ -449,6 +452,18 @@ pub fn metrics(snapshot: &Snapshot) -> String {
         |p| p.pool_memory_bytes,
     );
     m.pools(
+        "pool_clients",
+        "gauge",
+        "Clients logged in to the pool, as its max_clients counts them.",
+        |p| p.clients,
+    );
+    m.pools_where(
+        "pool_max_clients",
+        "gauge",
+        "The setting max_clients of the pool; no sample if it is not set.",
+        |p| p.max_clients,
+    );
+    m.pools(
         "transactions_total",
         "counter",
         "Transactions ended, by a commit, a rollback, the end of a statement outside a transaction block or the loss \
@@ -522,6 +537,12 @@ pub fn metrics(snapshot: &Snapshot) -> String {
         "Logins refused because their address had too many failures for this database and user.",
         |p| p.login_limited_total,
     );
+    m.pools(
+        "pool_clients_refused_total",
+        "counter",
+        "Logins refused because the pool had max_clients of them.",
+        |p| p.clients_refused_total,
+    );
     m.family(
         "client_timeouts_total",
         "counter",
@@ -587,9 +608,22 @@ impl Metrics<'_> {
         help: &str,
         value: impl Fn(&PoolSnapshot) -> D,
     ) {
+        self.pools_where(name, kind, help, |pool| Some(value(pool)));
+    }
+
+    /// A family with a number for each pool that has one.
+    fn pools_where<D: Display>(
+        &mut self,
+        name: &str,
+        kind: &str,
+        help: &str,
+        value: impl Fn(&PoolSnapshot) -> Option<D>,
+    ) {
         self.family(name, kind, help);
         for (labels, pool) in &self.pools {
-            let _ = writeln!(self.out, "arco_proxy_{name}{{{labels}}} {}", value(pool));
+            if let Some(value) = value(pool) {
+                let _ = writeln!(self.out, "arco_proxy_{name}{{{labels}}} {value}");
+            }
         }
     }
 

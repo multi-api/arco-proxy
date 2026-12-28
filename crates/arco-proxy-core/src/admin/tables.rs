@@ -50,6 +50,8 @@ pub(super) const POOLS: Columns = {
         ("sv_closing", Int8),
         ("maxwait_us", Int8),
         ("memory_bytes", Int8),
+        ("clients", Int8),
+        ("max_clients", Int8),
     ]
 };
 
@@ -68,6 +70,8 @@ pub(super) fn pool_row(p: &PoolSnapshot) -> Vec<Cell> {
         number(p.servers_closing),
         micros(p.oldest_wait_seconds),
         number(p.pool_memory_bytes),
+        number(p.clients),
+        p.max_clients.map(|n| n.to_string().into()),
     ]
 }
 
@@ -167,6 +171,7 @@ pub(super) const STATS: Columns = {
         ("stale_statements_total", Int8),
         ("reprepared_total", Int8),
         ("cancels_total", Int8),
+        ("clients_refused_total", Int8),
         ("refused_max_clients_total", Int8),
         ("refused_max_unauthenticated_total", Int8),
         ("refused_tls_required_total", Int8),
@@ -178,7 +183,7 @@ pub(super) const STATS: Columns = {
     ]
 };
 const SHARED_STATS: usize = 4;
-const POOL_STATS: usize = 18;
+const POOL_STATS: usize = 19;
 const NODE_STATS: usize = STATS.len() - SHARED_STATS - POOL_STATS;
 
 pub(super) fn pool_stats(p: &PoolSnapshot) -> Vec<Cell> {
@@ -202,6 +207,7 @@ pub(super) fn pool_stats(p: &PoolSnapshot) -> Vec<Cell> {
         number(p.stale_statements_total),
         number(p.reprepared_total),
         number(p.cancels_total),
+        number(p.clients_refused_total),
     ];
     let mut row = vec![
         text(p.database.clone()),
@@ -375,8 +381,7 @@ pub(super) fn settings(config: &Config) -> Vec<(String, String)> {
             upstream_database,
             password: _,
             pool_size,
-            // Not shown yet.
-            max_clients: _,
+            max_clients,
         } = pool;
         for (key, value) in [
             ("database", database.clone()),
@@ -386,6 +391,9 @@ pub(super) fn settings(config: &Config) -> Vec<(String, String)> {
             ("pool_size", pool_size.to_string()),
         ] {
             add(format!("pools[{i}].{key}"), value);
+        }
+        if let Some(max_clients) = max_clients {
+            add(format!("pools[{i}].max_clients"), max_clients.to_string());
         }
     }
     if let Some(AdminConfig {
