@@ -21,7 +21,8 @@ include real credentials or production data in it.
 - A client or a server can crash or stall the proxy.
 
 The cases listed in [Limitations](docs/limitations.md) are known and documented, and are not security defects by
-themselves. Anything else that passes from one client to another is a defect, also between clients of the same database and user. If in doubt, report it privately.
+themselves. Anything else that passes from one client to another is a defect, also between clients of the same database
+and user. If in doubt, report it privately.
 
 ## Supported versions
 

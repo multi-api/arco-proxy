@@ -87,8 +87,8 @@ scripts/dev cargo build --release -p arco-proxy
 ```
 
 `scripts/dev` uses a Rust toolchain image, and the binary it makes is a Linux one, in the Docker volume
-`arco-proxy-target` as `release/arco-proxy`. With Rust 1.95 or later on the machine, `cargo build --release -p arco-proxy`
-works too.
+`arco-proxy-target` as `release/arco-proxy`. With Rust 1.95 or later on the machine,
+`cargo build --release -p arco-proxy` works too.
 
 A minimal configuration file:
 
@@ -139,6 +139,8 @@ If the burst of 1,000 clients misses on a `t4g.nano`, `t4g.micro` becomes the de
 - The CI workflow has never run.
 - A password change has no grace period: the old password stops working at the reload.
 - The configuration comes only from a file.
+- A session-level advisory lock that a client leaves behind can block clients of other pools of the same database, up to
+  `server_lifetime` or longer: see [Limitations](docs/limitations.md#what-transaction-pooling-breaks).
 - Vulnerability reports are not yet accepted: see [SECURITY.md](SECURITY.md).
 
 What the proxy does not do or does otherwise by design, such as `LISTEN`, `lastval()` and settings made by functions, is

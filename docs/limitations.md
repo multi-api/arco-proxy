@@ -53,9 +53,14 @@ advisory lock does goes further, see there. For what needs any of this, connect 
   transaction. Laravel's `insertGetId()`, and so Eloquent's saving of a new model with an incrementing key, adds
   `returning` on PostgreSQL (read in the source of `laravel/framework` 12.x, not tested here); a `lastInsertId()` of
   your own after a `DB::insert()` is affected
-- session-level advisory locks (`pg_advisory_lock`; transaction-level ones work). One that is left behind stays with
-  the server connection until that is reset or closed. PostgreSQL has these locks per database, not per user, so it
-  can block clients of **other pools** of the same database too
+- **session-level advisory locks** (`pg_advisory_lock`). One that is left behind stays with the server connection until
+  that is closed (`server_idle_timeout`, `server_lifetime`), or a client that gets the connection releases it, for
+  example with `DISCARD ALL`. The reset the proxy does between clients does not release it. PostgreSQL has these locks
+  per database, not per user, so for that long it can block clients of **other pools** of the same database too. A pool
+  that is always busy keeps its connections up to `server_lifetime` (1 hour by default), and longer while a
+  transaction runs. Use transaction-level locks (`pg_advisory_xact_lock`), which end with the transaction. Do not rely on
+  a `pg_advisory_unlock`: after the transaction it can run on another server connection, and an error before it leaves
+  the lock in place
 - `WITH HOLD` cursors, and temporary tables kept across transactions
 - `SET SESSION AUTHORIZATION` and `SET ROLE` across transactions
 - SQL-level `PREPARE` / `EXECUTE` across transactions, and `DEALLOCATE` outside a transaction of a name made by SQL

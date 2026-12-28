@@ -46,6 +46,7 @@ docker run -d --name arco-proxy --stop-timeout 45 --ulimit nofile=16384:16384 \
   -v /etc/arco-proxy:/etc/arco-proxy:ro -e SHOP_DB_PASSWORD -p 5432:5432 arco-proxy:<version>
 ```
 
+- **This line has not been run as written**: try it first.
 - The files must be readable by user 65532.
 - Mount the directory, not the file: a file mounted by itself stays the old one when it is [replaced by
   rename](#reload). `docker kill -s HUP arco-proxy` reloads.
@@ -53,6 +54,15 @@ docker run -d --name arco-proxy --stop-timeout 45 --ulimit nofile=16384:16384 \
 - The port to publish is the one in `node.listen`.
 
 ### A systemd unit
+
+The unit needs a user of its own:
+
+```sh
+useradd --system --no-create-home --shell /usr/sbin/nologin arco
+```
+
+It has a fixed user and not `DynamicUser=`, because the configuration has to be readable by it and by nobody else, and
+because only that user and root can connect to the socket of the [admin console](#admin-console).
 
 ```ini
 [Unit]
@@ -80,7 +90,7 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-**No test runs this unit**: try it on your system first. The configuration and the files it names should be readable
+**Neither this command nor the unit has been run**: try them on your system first. The configuration and the files it names should be readable
 by the user `arco` and nobody else. `systemctl reload` only sends the signal; whether the new configuration was taken
 is [in the log](#logs). For passwords that change while the proxy runs use `file`, not `env`: a process keeps the
 environment it was started with.
@@ -309,9 +319,14 @@ For a node whose clients do not all do their worst at once, add up
 ```
 memory_limit
   + the process without connections
-  + for each client, idle or not                48 KiB, or 128 KiB with TLS on both sides
+  + for each idle client                       48 KiB, or 128 KiB with TLS on both sides
+  + for each client whose last reply was long  up to 64 KiB
+  + for each client that is not idle           up to about 1 MiB
   + the sum of upstream_max x                  256 KiB, or 384 KiB with TLS on both sides
 ```
+
+The 1 MiB is that of the first row of the table in [Memory](#memory): a client that makes the most of everything. Most
+take less.
 
 The figures below are bounds and measurements from tests on an arm64 laptop. **They are not benchmark results**: those are
 [not measured yet](../bench/RESULTS.md). Where nothing else is said, they are of the static release binary (musl) that
@@ -320,11 +335,13 @@ The figures below are bounds and measurements from tests on an arm64 laptop. **T
 - **The process without connections**: 3.4 MiB, and 4.6 MiB with TLS on both sides. A release build with glibc takes
   about 1.5 MiB more.
 - **An idle client and a free server connection, together**: about 48 KiB, and about 128 KiB with TLS on both sides
-  (20 of each, a release build with glibc). The share of the client alone has not been measured, so the
-  sum above counts a pair for each client. That is on the safe side as long as there are more clients than server
-  connections; otherwise count a pair for each server connection. With 20 of each the
-  static binary took 4.2 MiB in all, and 6.7 MiB with TLS on both sides.
-- **An idle client whose last reply was long** can keep a buffer of up to 64 KiB more.
+  (20 of each, a release build with glibc), measured once with a variant of `tests/limits.rs` that is not in the
+  repository. The share of the client alone has not been measured, so the sum above counts a pair for each idle client.
+  Only this pairing is on the safe side, and only as long as there are more idle clients than free server connections;
+  otherwise count a pair for each free server connection. The figure says nothing about clients that are at work. With
+  20 of each the static binary took 4.2 MiB in all, and 6.7 MiB with TLS on both sides.
+- **An idle client whose last reply was long** can keep a buffer of up to 64 KiB until its next reply. With many
+  clients this can be more than the pairs without TLS.
 - **Twenty rows of 64 MiB at once**, on 20 server connections and all stopped halfway, may make the process grow by no
   more than 5,532 KiB, and 8,092 KiB with TLS on both sides: `twenty_large_rows_at_once_stay_small` in
   [`tests/limits.rs`](../crates/arco-proxy/tests/limits.rs) fails beyond that. The most seen was 1.3 and 3.7 MiB, and
@@ -401,24 +418,24 @@ error ([why](#pools-and-limits)).
 | SQLSTATE | When | What the client sees | What to do |
 |---|---|---|---|
 | `00000` | the admin console: `RELOAD` names a setting that does not change yet | a `NOTICE`, not an error | Restart if it says so; see [Reload](#reload) |
-| `08006` | a server connection could not be opened (the server is down, refuses the pool's password, or its certificate fails), or was lost while the client used it, ended by PostgreSQL included, or sent a message that is too large ([Pools and limits](#pools-and-limits)). An opening that is merely slow ends in `53300` if `query_wait_timeout` comes first | `FATAL` | Look for `server_connect_failed` or `server_lost` in the [log](#logs), which has the reason. Let applications connect again and retry; what ran outside a transaction may have been committed |
-| `08P01` | a message that is not valid, not expected (during a `COPY`), or larger than 64 MiB | `FATAL` | A driver that breaks the protocol, something else on the port, or a value that is too long: send less at once |
-| `0A000` | the function call protocol; `COPY BOTH`; a `replication` parameter at login that asks for replication; an `options` parameter other than `-c name=value` and `--name=value`; more than 256 parameters at login, or 64 KiB of them, or one that cannot be replayed or that no `RESET` undoes (`role`, `seed`, `transaction_isolation`, ...); in the admin console, the extended query protocol | At login `FATAL`. The function call `ERROR`, or `FATAL` in the middle of a batch; `COPY BOTH` `ERROR`, or `FATAL` in a transaction | Not supported: connect to PostgreSQL directly for it, or leave the parameter out. PostgreSQL has this code for errors of its own as well, such as `cached plan must not change result type` ([Prepared statements](limitations.md#prepared-statements)) |
+| `08006` | a server connection could not be opened (the server is down, refuses the pool's password or refuses the login for another reason, such as being at its `max_connections`, or its certificate fails), or was lost while the client used it, ended by PostgreSQL included, or sent a message that is too large ([Pools and limits](#pools-and-limits)). An opening that is merely slow ends in `53300` if `query_wait_timeout` comes first | `FATAL` | Look for `server_connect_failed` or `server_lost` in the [log](#logs), which has the reason, and the server's own SQLSTATE if it refused the login: the client does not get that one. Let applications connect again and retry; what ran outside a transaction may have been committed |
+| `08P01` | a message that is not valid, not expected (during a `COPY`), or larger than 64 MiB; in the admin console, one that is not valid | `FATAL`. During a `COPY`, one that is not valid or too large closes the connection without an error | A driver that breaks the protocol, something else on the port, or a value that is too long: send less at once |
+| `0A000` | the function call protocol; `COPY BOTH`; a `replication` parameter at login that asks for replication; an `options` parameter other than `-c name=value` and `--name=value`; more than 256 parameters at login, or 64 KiB of them, or one that cannot be replayed or that no `RESET` undoes (`role`, `seed`, `transaction_isolation`, ...); in the admin console, the extended query protocol | At login `FATAL`. The function call `ERROR`, or `FATAL` in the middle of a batch; `COPY BOTH` `ERROR`, or `FATAL` in a transaction or a batch. In the admin console `ERROR` | Not supported: connect to PostgreSQL directly for it, or leave the parameter out. PostgreSQL has this code for errors of its own as well, such as `cached plan must not change result type` ([Prepared statements](limitations.md#prepared-statements)) |
 | `25P02` | a command that the proxy answers itself (`DEALLOCATE`, `Parse`), in a transaction that has failed | `ERROR` | Roll back, as with PostgreSQL |
 | `25P03` | `idle_in_transaction_timeout`: the client was silent while it held a server connection; or a message longer than 64 KiB took too long to arrive then | `FATAL`; the transaction is rolled back | Find what the application does between the statements of a transaction; raise the setting if it is right |
 | `26000` | a statement the client did not prepare, such as `DEALLOCATE` of an unknown name outside a transaction, or whose record the proxy had to give up ([Prepared statements](limitations.md#prepared-statements)) | `ERROR` | Prepare it again. With SQL `PREPARE`, stay in one transaction |
-| `28000` | TLS is required and the client does not use it; the startup packet has no user name; in the admin console, a user other than `arco` | `FATAL` | Connect with TLS (`sslmode=require` or stricter), or as `arco` |
-| `28P01` | wrong password, or no pool for this database and user (the two look the same) | `FATAL` | `login_failed` in the log says which. The database and user are those of a `[[pools]]` section |
+| `28000` | TLS is required and the client does not use it; the startup packet has no user name; in the admin console, a user other than `arco`, or a password that could not be made ready for the check | `FATAL` | Connect with TLS (`sslmode=require` or stricter), or as `arco` |
+| `28P01` | wrong password, or no pool for this database and user (the two look the same); in the admin console, a wrong password | `FATAL` | `login_failed` in the log says which (`admin_refused` for the console). The database and user are those of a `[[pools]]` section |
 | `3D000` | the admin console: no pool has this database | `ERROR` | `SHOW POOLS` lists them; the case of the letters counts |
 | `42601` | the admin console: not a command | `ERROR` | `SHOW HELP` |
 | `42939` | SQL that prepares or deallocates a name of the proxy's form `ARCO_...`, or that has a literal or comment without end and contains `ARCO_`, or a `U&"` with `PREPARE` or `DEALLOCATE` | `ERROR` | Use another name |
 | `42P05` | a `Parse` with a name the client already has | `ERROR` | Close the statement first, or use another name |
-| `53200` | `memory_limit`, or the pool's half of it, is reached | `ERROR`; the transaction fails, the session goes on | See [Memory](#memory): `memory_limit` in the log says which of the two. Raise it, or find the client that sends or prepares so much |
-| `53300` | `max_clients` of the node or of the pool; too many failed logins; no server connection within `query_wait_timeout`; in the admin console, too many connections or failed logins | At login `FATAL`. For a statement that got no server connection `ERROR`, and the session goes on | The text says which. For server connections: shorter transactions, a larger `pool_size` or `upstream_max`. For failed logins: stop the deployment with the old password |
+| `53200` | `memory_limit`, or the pool's half of it, is reached | `ERROR`; an open transaction fails, the session goes on | See [Memory](#memory): `memory_limit` in the log says which of the two. Raise it, or find the client that sends or prepares so much |
+| `53300` | `max_clients` of the node or of the pool; too many failed logins; no server connection within `query_wait_timeout`; in the admin console, too many connections or failed logins | At login and in the admin console `FATAL`. For a statement that got no server connection `ERROR`, and the session goes on | The text says which. For server connections: shorter transactions, a larger `pool_size` or `upstream_max`. For failed logins: stop the deployment with the old password |
 | `53400` | more than 10,000 named statements, or 64 MiB of their text, for one client | `ERROR` | Let the application close statements, or not name them |
 | `54000` | an extended-protocol batch of more than 64 MiB before `Sync` or `Flush`; in the admin console, a message of more than 4 KiB | `FATAL` | Send a `Sync` more often |
-| `57014` | the admin console: `PAUSE` was not complete within `query_wait_timeout`, or a pool was resumed or added meanwhile | `ERROR`; the pools stay paused | `PAUSE` again to go on waiting, or `RESUME` |
-| `57P01` | the proxy is shutting down, or the client's pool was removed | `FATAL` | Connect again |
+| `57014` | the admin console: `PAUSE` was not complete within `query_wait_timeout`, or a pool was resumed or added meanwhile | `ERROR`; the pools stay paused, but for one that was resumed or added | `PAUSE` again to go on waiting, or `RESUME` |
+| `57P01` | the proxy is shutting down (in the admin console as well), or the client's pool was removed | `FATAL` | Connect again |
 | `57P05` | `client_idle_timeout`: the client was silent and held no server connection; or a message longer than 64 KiB took too long to arrive then; the admin console, after 10 minutes of silence | `FATAL` | Connect again. Raise the setting, or let the application's own pool close its connections earlier |
 | `F0000` | the admin console: `RELOAD` was refused | `ERROR`; the running configuration stays | The text is the reason; correct the file |
 | `XX000` | the server refused a parameter of the login, or a `SET` of the client's when it was applied again, with something that is no SQLSTATE | `FATAL`, `could not apply session parameters` | Not to be expected of PostgreSQL. Look at the server's log |
@@ -436,21 +453,21 @@ with it, so alert on their increase.
 
 | Look at | Alert when | What it means |
 |---|---|---|
-| `arco_proxy_oldest_wait_seconds` | it stays above a small part of `query_wait_timeout` | **The first sign of a spike**: clients queue for server connections. At `query_wait_timeout` they get `53300`. It is 0 as long as nobody waits |
-| `arco_proxy_wait_timeouts_total` | it increases | Statements were refused with `53300` |
+| `arco_proxy_oldest_wait_seconds` | it stays above a small part of `query_wait_timeout` | **The first sign of a spike**: clients wait for a server connection, because all are taken, one is being opened, or the pool is paused. At `query_wait_timeout` they get `53300`. It is 0 as long as nobody waits |
+| `arco_proxy_wait_timeouts_total` | it increases | Statements, or logins that need a server connection, were refused with `53300` |
 | `arco_proxy_oldest_transaction_seconds` | it is above your longest legitimate transaction | A transaction left open, or a statement nobody waits for any more: see [Timeouts](#timeouts-and-what-a-client-sees) |
-| `arco_proxy_servers` against `arco_proxy_upstream_max` | they stay equal | The upstream's budget is used up, and pools take connections from each other |
+| `arco_proxy_servers` against `arco_proxy_upstream_max` | they stay equal | The upstream's budget is used up: a pool that needs one more connection waits until one is given back or closed |
 | `arco_proxy_clients` against `arco_proxy_max_clients`; `arco_proxy_pool_clients` against `arco_proxy_pool_max_clients` | they come close | Logins will be refused |
-| `arco_proxy_refused_total`, `arco_proxy_pool_clients_refused_total` | they increase | Connections or logins were refused; the label `reason` says why |
-| `arco_proxy_server_connect_errors_total` | it increases with no wait timeouts beside it | The server is down, refuses the password, or its certificate fails |
-| `arco_proxy_server_lost_total` | it increases | Clients lost their connection to `08006` |
-| `arco_proxy_memory_refusals_total`; `arco_proxy_pool_memory_bytes` against half of `arco_proxy_memory_limit` | the first increases; the second comes close | Statements are refused with `53200` |
-| `arco_proxy_login_limited_total` | it increases | Somebody guesses passwords, or a deployment has an old one and may lock out the others behind its address |
+| `arco_proxy_refused_total`, `arco_proxy_pool_clients_refused_total` | they increase | Connections or logins were refused: for the first the label `reason` says why, and `protocol` also counts sessions that ended over a message that was not valid; the second is the pool's `max_clients` |
+| `arco_proxy_server_connect_errors_total` | it increases | Without wait timeouts beside it: the server is down, refuses the password or the connection (`max_connections`), or its certificate fails; `server_connect_failed` in the log says which. With them: the server does not answer, or the pool is saturated; for these attempts, given up at `query_wait_timeout`, `server_connect_failed` is not logged |
+| `arco_proxy_server_lost_total` | it increases | Server connections were closed while in use; `reason` in the log says why. For `connection_failed`, `unexpected_reply` and `reply_too_large` the client lost its connection too (`08006`). For `statements_changed` and `settings_unanswered` its session goes on. For `copy_both` it got `0A000`, and lost its connection only in a transaction or a batch |
+| `arco_proxy_memory_refusals_total`; `arco_proxy_pool_memory_bytes` against half of `arco_proxy_memory_limit` | the first increases; the second comes close | Statements and batches are refused with `53200` |
+| `arco_proxy_login_limited_total`, `arco_proxy_login_limited_unknown_total` | they increase | Somebody guesses passwords, or a deployment has an old one and may lock out the others behind its address |
 | `arco_proxy_client_timeouts_total` | it increases for `idle_in_transaction` or `write` | Applications leave transactions open, or read too slowly |
 | `arco_proxy_server_close_timeouts_total` | it increases | PostgreSQL may for a while have more connections than `upstream_max` |
 | `arco_proxy_config_error` | it is 1 | The last reload was refused; the proxy runs with the configuration from before |
 | `arco_proxy_paused` | it is 1 for longer than your maintenance | A `PAUSE` nobody ended |
-| `arco_proxy_accept_errors_total`, `arco_proxy_log_dropped_total` | they increase | Too few [open files](#open-files); nobody reads the log |
+| `arco_proxy_accept_errors_total`, `arco_proxy_log_dropped_total` | they increase | The operating system refuses connections, as a rule for want of [open files](#open-files); nobody reads the log |
 | `arco_proxy_started_at_seconds` | it changes | The process was restarted |
 
 An event `internal` in the log is a defect of the proxy at any time.
