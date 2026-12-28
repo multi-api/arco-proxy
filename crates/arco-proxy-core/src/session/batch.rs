@@ -226,7 +226,8 @@ where
             }
         }
         let conn = self.checkout.as_mut().expect("checked out above");
-        let failed_tx = conn.tx_status() == b'E';
+        // The status is of the last ReadyForQuery, and a Flush brings none.
+        let failed_tx = conn.tx_status() == b'E' && !self.replies.block_ended();
         let Tags { sets, acts } = self.params.tag_batch(&reqs, &self.statements);
         let may_repeat = fresh && extended::repeatable(&reqs);
         let mut plan = extended::plan(

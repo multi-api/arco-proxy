@@ -398,6 +398,8 @@ impl<'a> Planner<'a> {
     fn act(&mut self) {
         match self.acts.next() {
             Some(Act::ClearsStatements) => self.clear(),
+            // Nothing to undo: if it fails, the rest is skipped.
+            Some(Act::EndsFailedBlock) => self.failed_tx = false,
             Some(Act::Other) | None => {}
         }
     }
@@ -758,6 +760,59 @@ mod tests {
             }
             assert_eq!(w.server.len(), 2);
         }
+    }
+
+    /// What follows a `ROLLBACK` is planned for a block that is not failed, in the same batch or after a Flush.
+    #[test]
+    fn a_parse_after_the_end_of_a_failed_block_is_answered() {
+        for exit in ["rollback", "commit and chain", "rollback to a"] {
+            for flushed in [false, true] {
+                let mut w = World::new(10);
+                w.failed_tx = true;
+                w.server.insert(body("select 1").id());
+                w.client.insert(b"dup", body("select 1"));
+                let mut end = vec![parse("", exit), bind(""), execute()];
+                let next = [parse("s1", "select 1"), bind("s1"), ok(b'S')];
+                if flushed {
+                    end.push(ok(b'H'));
+                    assert_eq!(tags(&w.send(end)), "PBEH");
+                    w.reply(vec![ok(b'1'), ok(b'2'), done("ROLLBACK")]);
+                    assert!(w.replies.block_ended());
+                    w.failed_tx = false;
+                    assert_eq!(tags(&w.send(next.into())), "BS");
+                } else {
+                    end.extend(next);
+                    assert_eq!(tags(&w.send(end)), "PBEBS");
+                    w.reply(vec![ok(b'1'), ok(b'2'), done("ROLLBACK")]);
+                }
+                w.reply(vec![ok(b'2'), rfq()]);
+                assert_eq!(tags(&w.seen()), "12C12Z", "{exit}");
+                assert!(!w.replies.block_ended(), "ReadyForQuery tells");
+                // A name in use is that, and not the fault of the block.
+                w.failed_tx = true;
+                w.send(vec![
+                    parse("", exit),
+                    bind(""),
+                    execute(),
+                    parse("dup", "select 1"),
+                    ok(b'S'),
+                ]);
+                w.reply(vec![ok(b'1'), ok(b'2'), done("ROLLBACK"), err(), rfq()]);
+                assert_eq!(w.seen()[3], ('E', "42P05".into()));
+            }
+        }
+        // Another statement ends nothing.
+        let mut w = World::new(10);
+        w.failed_tx = true;
+        w.server.insert(body("select 1").id());
+        let to_server = w.send(vec![
+            parse("", "rollback prepared 'x'"),
+            bind(""),
+            execute(),
+            parse("s1", "select 1"),
+            ok(b'S'),
+        ]);
+        assert_eq!(tags(&to_server), "PBEES", "a probe");
     }
 
     #[test]

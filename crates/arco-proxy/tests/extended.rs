@@ -1417,6 +1417,81 @@ async fn a_discard_all_that_fails_forgets_nothing() {
     }
 }
 
+/// Once a statement of a batch has ended the failed block (or gone back to a savepoint), the next ones run.
+#[tokio::test]
+async fn a_parse_after_rollback_in_the_batch_runs() {
+    let Some(env) = setup_sized("afterrollback", "", 1).await else {
+        return;
+    };
+    let failed = || {
+        vec![
+            run("b", "begin"),
+            run("sp", "savepoint a"),
+            run("bad", "select 1/0"),
+        ]
+    };
+    for exit in [
+        "rollback",
+        "rollback and chain",
+        "commit",
+        "rollback to savepoint a",
+    ] {
+        for name in ["", "x"] {
+            let what = format!("{exit} as {name:?}");
+            let after = || run("s2", "select 2");
+            // In one go; with a Flush between them; from a portal of the batch before.
+            let batches = [
+                vec![[run(name, exit), after()].concat()],
+                vec![[run(name, exit), vec![flush()], after()].concat()],
+                vec![
+                    vec![parse(name, exit, &[]), bind("p", name, &[])],
+                    [vec![execute("p", 0)], after()].concat(),
+                ],
+            ];
+            for batch in batches {
+                let mut all = failed();
+                all.extend(batch);
+                all.extend([run_again("s2"), run("end", "rollback")]);
+                let r = same_as_direct(&env, &what, &all).await;
+                assert_eq!(r[r.len() - 2], "2DCZ", "{what}");
+                assert!(r[r.len() - 3].ends_with("C12DCZ"), "{what}");
+            }
+        }
+        // A name in use is reported as such, no more as the fault of the block.
+        let mut all = failed();
+        all.push([run("x", exit), run("sp", "select 2")].concat());
+        all.push(run("end", "rollback"));
+        same_as_direct(&env, exit, &all).await;
+    }
+}
+
+/// A `ROLLBACK` that did not run changes nothing: what follows is skipped, and the block stays failed.
+#[tokio::test]
+async fn a_rollback_that_is_skipped_ends_nothing() {
+    let Some(env) = setup_sized("skippedrollback", "", 1).await else {
+        return;
+    };
+    let batches = [
+        run("b", "begin"),
+        run("bad", "select 1/0"),
+        [
+            run("s1", "select 1"),
+            run("x", "rollback"),
+            run("s2", "select 2"),
+        ]
+        .concat(),
+        run("s2", "select 2"),
+        // No such savepoint.
+        [run("y", "rollback to savepoint a"), run("s2", "select 2")].concat(),
+        run("s2", "select 2"),
+        run("x", "rollback"),
+        run("s2", "select 2"),
+        run_again("s2"),
+    ];
+    let r = same_as_direct(&env, "skipped", &batches).await;
+    assert_eq!(r[2..], ["EZ", "EZ", "12EZ", "EZ", "12CZ", "12DCZ", "2DCZ"]);
+}
+
 /// Every DataRow of `msgs`, all columns as text (`NULL` for null).
 fn rows(msgs: &[arco_proxy_core::protocol::Message]) -> Vec<Vec<String>> {
     msgs.iter()

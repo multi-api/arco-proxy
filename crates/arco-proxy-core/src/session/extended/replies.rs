@@ -115,6 +115,8 @@ pub(crate) struct Replies {
     slots: VecDeque<Slot>,
     discarding: bool,
     poisoned: bool,
+    /// An `Execute` completed since the last ReadyForQuery.
+    executed: bool,
     /// The server refused a shared statement as stale and the client was told.
     stale_reported: bool,
     /// The batch may be sent again.
@@ -235,6 +237,12 @@ impl Replies {
     /// Whether the `Execute` whose replies come next was planned to leave no prepared statements.
     pub(crate) fn head_clears(&self) -> bool {
         self.slots.front().is_some_and(|s| s.clears)
+    }
+
+    /// Whether the transaction block that the last ReadyForQuery reported as failed is failed no more: in such a block
+    /// nothing completes but a statement that ends it, or goes back to a savepoint.
+    pub(crate) fn block_ended(&self) -> bool {
+        self.executed
     }
 
     /// An error was reported and nothing up to the next `Sync` will be answered.
@@ -389,8 +397,10 @@ impl Replies {
                 Step::End => {
                     write_message(out, msg.tag, &msg.payload);
                     self.pass_head();
+                    self.executed |= expect == Expect::Execute && msg.tag == b'C';
                     if msg.tag == b'Z' {
                         self.discarding = false;
+                        self.executed = false;
                         Event::Ready(*msg.payload.first().ok_or(Violation)?)
                     } else {
                         Event::Relayed

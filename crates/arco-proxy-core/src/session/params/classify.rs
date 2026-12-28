@@ -73,12 +73,16 @@ pub(crate) enum Act {
     Other,
     /// `DISCARD ALL` or `DEALLOCATE ALL`: no prepared statement is left.
     ClearsStatements,
+    /// `ROLLBACK`, `COMMIT` and the like, also `ROLLBACK TO SAVEPOINT`: a failed transaction block is failed no more.
+    EndsFailedBlock,
 }
 
 impl Act {
     pub(crate) fn of(sql: &[u8]) -> Self {
         if statements::clears_all(sql) {
             Self::ClearsStatements
+        } else if statements::is_transaction_exit(sql) == Some(true) {
+            Self::EndsFailedBlock
         } else {
             Self::Other
         }
