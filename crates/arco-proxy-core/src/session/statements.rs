@@ -403,7 +403,7 @@ pub enum Deallocate {
 
 /// A token of SQL text, as far as the proxy needs to tell statements apart.
 #[derive(Debug, PartialEq, Eq)]
-enum Tok {
+pub(crate) enum Tok {
     /// An unquoted identifier or key word, ASCII letters folded to lower case.
     Word(Vec<u8>),
     /// A double-quoted identifier, `""` unescaped.
@@ -429,9 +429,19 @@ fn is_ident_char(c: u8) -> bool {
 /// byte in every `'...'` literal (`standard_conforming_strings = off`); in `E'...'` it always does. `None` if a
 /// literal, identifier or comment is not terminated (the server rejects such text).
 fn lex(sql: &[u8], backslash_quotes: bool) -> Option<Vec<Tok>> {
+    lex_spans(sql, backslash_quotes).map(|(toks, _)| toks)
+}
+
+/// [`lex`], with the byte range of `sql` each token covers (`spans[i]` belongs to `toks[i]`).
+pub(crate) fn lex_spans(
+    sql: &[u8],
+    backslash_quotes: bool,
+) -> Option<(Vec<Tok>, Vec<std::ops::Range<usize>>)> {
     let mut toks = Vec::new();
+    let mut spans = Vec::new();
     let mut i = 0;
     while i < sql.len() {
+        let start = i;
         let c = sql[i];
         let next = sql.get(i + 1).copied();
         if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
@@ -518,8 +528,11 @@ fn lex(sql: &[u8], backslash_quotes: bool) -> Option<Vec<Tok>> {
             i += 1;
             toks.push(Tok::Other);
         }
+        if toks.len() > spans.len() {
+            spans.push(start..i);
+        }
     }
-    Some(toks)
+    Some((toks, spans))
 }
 
 /// The index after the literal quoted by `q` that starts at `start`; `''` (doubled) continues it.

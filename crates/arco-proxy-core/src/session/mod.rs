@@ -24,6 +24,7 @@
 
 mod extended;
 mod limiter;
+pub mod params;
 mod startup;
 pub mod statements;
 mod stream;
@@ -60,6 +61,7 @@ use crate::protocol::{
 use crate::server::WritePos;
 use crate::server::{ServerConn, ServerError};
 use extended::{Event, IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Replies, Request};
+use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams};
 use statements::{
     ClientStatements, Deallocate, StatementKey, parse_deallocate, touches_server_names,
 };
@@ -341,6 +343,7 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         return Ok(());
     };
 
+    let startup_params = params::startup_state(&login.params);
     let mut session = Session {
         stream: login.stream,
         reader: login.reader,
@@ -354,7 +357,12 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         replies: Replies::default(),
         unsynced: false,
         poisoned: false,
+        params: SessionParams::new(startup_params.clone().unwrap_or_default()),
     };
+    if let Err(message) = startup_params {
+        session.farewell("0A000", message).await;
+        return Err(SessionError::Refused(message));
+    }
     let params = match shared.client_params(&session.pool).await {
         Ok(p) => p,
         Err(CheckoutError::WaitTimeout) => {
@@ -405,6 +413,8 @@ struct Session<S, C: Connector> {
     /// The held connection's prepared statements are not what the proxy recorded: discard it instead of releasing
     /// it when its transaction ends.
     poisoned: bool,
+    /// The client's session parameters, replayed on each connection it checks out.
+    params: SessionParams,
 }
 
 enum Next {
@@ -531,6 +541,7 @@ where
             Ok(conn) => {
                 self.shared.note_params(&conn);
                 self.checkout = Some(conn);
+                self.replay_params().await?;
                 Ok(true)
             }
             Err(CheckoutError::WaitTimeout) => {
@@ -543,6 +554,35 @@ where
                 self.farewell("08006", UPSTREAM_UNAVAILABLE).await;
                 Err(SessionError::Server("could not open a server connection"))
             }
+        }
+    }
+
+    /// Brings the connection just checked out to the client's session parameters, before anything of the client's
+    /// runs on it: one simple query whose replies are not relayed. If the server rejects it (a startup parameter it
+    /// does not accept), the client is closed with FATAL and the server's SQLSTATE, as PostgreSQL refuses such a
+    /// startup packet; the connection is reset before it goes back to its pool.
+    async fn replay_params(&mut self) -> Result<(), SessionError> {
+        let conn = self.checkout.as_mut().expect("replay needs a connection");
+        let Some(sql) = self.params.diff_sql(conn.session()) else {
+            return Ok(());
+        };
+        match conn.simple(&sql).await {
+            Ok(()) => {
+                self.params.replayed(conn.session_mut());
+                Ok(())
+            }
+            Err(ServerError::Fatal { sqlstate }) => {
+                conn.session_mut().mark_dirty();
+                if let Some(conn) = self.checkout.take() {
+                    put_back(conn).await;
+                }
+                let valid =
+                    sqlstate.len() == 5 && sqlstate.bytes().all(|c| c.is_ascii_alphanumeric());
+                self.farewell(if valid { &sqlstate } else { "XX000" }, PARAMS_REJECTED)
+                    .await;
+                Err(SessionError::Server(PARAMS_REJECTED))
+            }
+            Err(_) => self.server_lost().await,
         }
     }
 
@@ -561,6 +601,7 @@ where
             self.out.extend_from_slice(&ready_for_query(b'I'));
             return self.flush().await;
         }
+        self.params.start_query(sql);
         let mut framed = BytesMut::with_capacity(5 + msg.payload.len());
         write_message(&mut framed, b'Q', &msg.payload);
         let conn = self.checkout.as_mut().expect("checked out above");
@@ -628,6 +669,7 @@ where
                 // The server is closing this connection; its text is not passed on.
                 return self.server_lost().await;
             }
+            self.params.on_query_reply(&msg, conn.session_mut());
             if msg.tag == b'W' {
                 return self.refuse_copy_both(in_transaction).await;
             }
@@ -635,7 +677,7 @@ where
             match msg.tag {
                 b'Z' => {
                     if conn.tx_status() == b'I' {
-                        self.release();
+                        self.release().await;
                     }
                     return self.flush_or_drop().await;
                 }
@@ -701,7 +743,9 @@ where
         }
         let conn = self.checkout.as_mut().expect("checked out above");
         let failed_tx = conn.tx_status() == b'E';
-        let plan = extended::plan(reqs, &mut self.statements, conn.statements_mut(), failed_tx);
+        let sets = self.params.tag_batch(&reqs, &self.statements);
+        let mut plan = extended::plan(reqs, &mut self.statements, conn.statements_mut(), failed_tx);
+        plan.tag_executes(sets);
         self.send_plan(plan).await
     }
 
@@ -757,6 +801,8 @@ where
             self.statements.clear();
             conn.statements_mut().clear();
         }
+        self.params
+            .on_batch_reply(&msg, conn.session_mut(), &self.replies);
         let event = self.replies.on_server(
             &msg,
             &mut self.out,
@@ -794,7 +840,7 @@ where
                     return self.desync().await.map(|()| false);
                 }
                 if conn.tx_status() == b'I' {
-                    self.release();
+                    self.release().await;
                 }
                 self.flush_or_drop().await?;
                 Ok(false)
@@ -895,14 +941,15 @@ where
 
     fn drop_connection(&mut self) {
         self.poisoned = false;
+        self.params.forget_transaction();
         if let Some(c) = self.checkout.take() {
             c.discard();
         }
     }
 
-    /// Returns the held connection to its pool at the end of a transaction, or closes it if its prepared statements
-    /// are out of step with the proxy's record.
-    fn release(&mut self) {
+    /// Returns the held connection to its pool at the end of a transaction (see [`put_back`]), or closes it if its
+    /// prepared statements are out of step with the proxy's record.
+    async fn release(&mut self) {
         let Some(conn) = self.checkout.take() else {
             return;
         };
@@ -910,7 +957,7 @@ where
             log_poisoned(self.pool.key());
             conn.discard();
         } else {
-            conn.release();
+            put_back(conn).await;
         }
     }
 
@@ -950,14 +997,29 @@ where
             }
         }
         if conn.tx_status() == b'I' {
-            conn.release();
+            put_back(conn).await;
             return;
         }
         match tokio::time::timeout(ROLLBACK_TIMEOUT, conn.simple("ROLLBACK")).await {
-            Ok(Ok(())) if conn.tx_status() == b'I' => conn.release(),
+            Ok(Ok(())) if conn.tx_status() == b'I' => put_back(conn).await,
             _ => conn.discard(),
         }
     }
+}
+
+/// Returns an idle connection to its pool. One whose session parameters the proxy lost track of (dirty) runs
+/// [`RESET_SESSION`] first, in one round trip, and is closed if that fails.
+async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) {
+    if conn.session().is_dirty() {
+        match tokio::time::timeout(ROLLBACK_TIMEOUT, conn.simple(RESET_SESSION)).await {
+            Ok(Ok(())) if conn.tx_status() == b'I' => conn.session_mut().clear(),
+            _ => {
+                conn.discard();
+                return;
+            }
+        }
+    }
+    conn.release();
 }
 
 fn log_poisoned(key: &PoolKey) {

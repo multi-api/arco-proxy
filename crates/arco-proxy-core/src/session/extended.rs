@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 
+use super::params::SetStmt;
 use super::statements::{
     ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, ServerStatements, StatementId,
     StatementKey, is_transaction_exit, rewrite_bind_parts, rewrite_describe, split_cstr,
@@ -197,6 +198,8 @@ pub(crate) struct Slot {
     /// The message names one of the proxy's shared server-side statements: an error saying it is missing (or
     /// already there) means the proxy's record of the connection's statements is wrong.
     shared: bool,
+    /// For an `Execute`: what its statement does to session parameters, set by [`Plan::tag_executes`].
+    set: Option<SetStmt>,
 }
 
 /// How to take back a change to the statement maps made while planning. Records taken before a `clear` (whose
@@ -250,6 +253,19 @@ pub(crate) struct Plan {
     pub(crate) slots: Vec<Slot>,
 }
 
+impl Plan {
+    /// Records, for each `Execute` of the batch in order, what its statement does to session parameters.
+    pub(crate) fn tag_executes(&mut self, sets: Vec<Option<SetStmt>>) {
+        let executes = self
+            .slots
+            .iter_mut()
+            .filter(|s| matches!(s.kind, Kind::Server(Expect::Execute)));
+        for (slot, set) in executes.zip(sets) {
+            slot.set = set;
+        }
+    }
+}
+
 /// Plans `reqs` against the client's statements and those of the server connection that will run them. Changes both
 /// maps as if every message succeeds; [`Replies`] undoes what fails or is skipped. `failed_tx`: the connection's
 /// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`.
@@ -296,6 +312,7 @@ fn probe(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &st
         kind: Kind::Replace(error_response("ERROR", sqlstate, message)),
         undo: Vec::new(),
         shared: false,
+        set: None,
     });
 }
 
@@ -307,6 +324,7 @@ fn refusal(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &
         kind: Kind::Server(Expect::Sync),
         undo: Vec::new(),
         shared: false,
+        set: None,
     });
 }
 
@@ -424,6 +442,7 @@ impl Planner<'_> {
             kind,
             undo,
             shared: false,
+            set: None,
         });
     }
 
@@ -432,6 +451,7 @@ impl Planner<'_> {
             kind,
             undo,
             shared: true,
+            set: None,
         });
     }
 
@@ -574,6 +594,11 @@ impl Replies {
                 Kind::Server(Expect::Sync | Expect::Query) | Kind::Flush
             )
         })
+    }
+
+    /// What the statement of the `Execute` whose replies come next does to session parameters.
+    pub(crate) fn head_set(&self) -> Option<&SetStmt> {
+        self.slots.front().and_then(|s| s.set.as_ref())
     }
 
     /// An error was reported and nothing up to the next `Sync` will be answered.

@@ -1,0 +1,1489 @@
+//! Session parameters in transaction pooling.
+//!
+//! Clients of a pool take turns on its server connections, so a `SET` by one would leak to the next. Each client
+//! session keeps its own [`ParamState`] (lower-cased name -> SQL text of the value), seeded from its startup
+//! parameters; each server connection keeps a [`ServerSession`]: the state it was last brought to, and whether
+//! something the proxy could not read changed it (`dirty`). At checkout the proxy sends [`ParamState::diff_sql`] of
+//! the two as one simple query whose replies the client never sees. A dirty connection runs [`RESET_SESSION`] before
+//! it goes back to its pool.
+//!
+//! # What is tracked
+//!
+//! [`classify`] reads a statement with the proxy's tokenizer and tracks it only when that proves it is one `SET` or
+//! `RESET` whose name is made of `[a-z0-9_.]` and whose value is a comma-separated list of complete tokens: plain
+//! string literals, identifiers, key words, numbers. The statement must be ASCII with no backslash, comment, dollar
+//! quote or parameter, so it reads the same under every client encoding and every `standard_conforming_strings`, and
+//! its value replayed after `SET name = ` cannot become a second statement or another setting. Anything else that
+//! starts with `SET`/`RESET` is `Unreadable`: it runs, and the connection becomes dirty. Startup parameters are not
+//! SQL: their values are turned into `E'...'` literals here, all ASCII.
+//!
+//! # When a change counts
+//!
+//! A `SET` or `RESET` is held from its CommandComplete until its transaction ends: applied to the client and the
+//! connection when it commits (a `COMMIT` tag, or ReadyForQuery `I` ending an implicit transaction without error),
+//! dropped when it rolls back. After a `ROLLBACK` in a block that had a savepoint the proxy cannot tell which changes
+//! survived: the held changes are dropped and the connection is marked dirty.
+//!
+//! Nothing here logs or formats statement text or values: `Debug` shows names at most.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::fmt::Write as _;
+use std::ops::Range;
+
+use super::extended::{Replies, Request};
+use super::statements::{ClientStatements, Tok, lex_spans, split_cstr};
+use crate::protocol::Message;
+
+/// Parameters one client session may hold. A `SET` beyond it is treated as `Unreadable`.
+pub const MAX_PARAMS: usize = 256;
+/// Bytes of names and values one client session may hold. A `SET` beyond it is treated as `Unreadable`.
+pub const MAX_PARAM_BYTES: usize = 64 * 1024;
+/// Changes held in one transaction; beyond it a `SET` is treated as `Unreadable`.
+const MAX_HELD: usize = 1024;
+/// Portals remembered per session until the transaction ends.
+const MAX_PORTALS: usize = 1024;
+
+/// Run on a dirty connection before it goes back to its pool. `RESET ALL` leaves the session authorization and the
+/// role alone, so they are reset too. Prepared statements are not touched.
+pub(crate) const RESET_SESSION: &str = "RESET ALL; RESET SESSION AUTHORIZATION; RESET ROLE";
+pub(crate) const PARAMS_REJECTED: &str = "could not apply session parameters";
+pub(crate) const UNSUPPORTED_OPTIONS: &str =
+    "only -c name=value and --name=value are supported in the options startup parameter";
+pub(crate) const UNSUPPORTED_PARAMETER: &str = "unsupported startup parameter";
+
+/// Parameters whose string values PostgreSQL quotes as identifiers in `SET` (`GUC_LIST_QUOTE`): a startup value is a
+/// list and is replayed element by element.
+const LIST_QUOTE: [&str; 4] = [
+    "search_path",
+    "temp_tablespaces",
+    "local_preload_libraries",
+    "session_preload_libraries",
+];
+
+/// What a statement does to the session's parameters. `Debug` shows no value.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SetStmt {
+    /// `name` lower-cased; `value` the SQL text of the value, safe to replay after `SET name = `.
+    Set {
+        name: String,
+        value: String,
+    },
+    Reset {
+        name: String,
+    },
+    ResetAll,
+    /// `SET LOCAL` and settings that end with the transaction: nothing to track.
+    Local,
+    /// A `SET`/`RESET` the proxy cannot replay safely.
+    Unreadable,
+}
+
+impl fmt::Debug for SetStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Set { name, .. } => f
+                .debug_struct("Set")
+                .field("name", name)
+                .finish_non_exhaustive(),
+            Self::Reset { name } => f.debug_struct("Reset").field("name", name).finish(),
+            Self::ResetAll => f.write_str("ResetAll"),
+            Self::Local => f.write_str("Local"),
+            Self::Unreadable => f.write_str("Unreadable"),
+        }
+    }
+}
+
+/// Classifies one statement. `None`: not a `SET`/`RESET` statement.
+pub fn classify(sql: &str) -> Option<SetStmt> {
+    classify_bytes(sql.as_bytes())
+}
+
+/// [`classify`] for statement text as it comes off the wire.
+pub(crate) fn classify_bytes(sql: &[u8]) -> Option<SetStmt> {
+    // Cheap filter, so the text of other statements is not tokenized: a leading SET/RESET, or a leading comment.
+    let start = sql
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .unwrap_or(sql.len());
+    let rest = &sql[start..];
+    let word_end = rest
+        .iter()
+        .position(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') || *c >= 0x80))
+        .unwrap_or(rest.len());
+    let word = &rest[..word_end];
+    let set_like = word.eq_ignore_ascii_case(b"set") || word.eq_ignore_ascii_case(b"reset");
+    if !set_like && !matches!(rest.first(), Some(b'-' | b'/')) {
+        return None;
+    }
+    let Some((toks, spans)) = lex_spans(sql, false) else {
+        return set_like.then_some(SetStmt::Unreadable);
+    };
+    let is_set = match toks.iter().find(|t| **t != Tok::Comment) {
+        Some(Tok::Word(w)) if w == b"set" => true,
+        Some(Tok::Word(w)) if w == b"reset" => false,
+        _ => return None,
+    };
+    if toks.contains(&Tok::Comment) || !sql.is_ascii() || sql.contains(&b'\\') {
+        return Some(SetStmt::Unreadable);
+    }
+    let mut end = toks.len();
+    while end > 0 && toks[end - 1] == Tok::Semi {
+        end -= 1;
+    }
+    if toks[..end].contains(&Tok::Semi) {
+        return Some(SetStmt::Unreadable);
+    }
+    let stmt = Stmt {
+        sql,
+        toks: &toks[..end],
+        spans: &spans[..end],
+    };
+    let parsed = if is_set { stmt.set() } else { stmt.reset() };
+    Some(parsed.unwrap_or(SetStmt::Unreadable))
+}
+
+enum Value {
+    Default,
+    Text(String),
+}
+
+/// A change to `name`, or `Local` for the `transaction_*` parameters (a transaction ends them), or `None`
+/// (unreadable) for the role and the session authorization, which `RESET ALL` does not undo.
+fn tracked(name: &str, value: Value) -> Option<SetStmt> {
+    if matches!(name, "role" | "session_authorization") {
+        return None;
+    }
+    if name.starts_with("transaction_") {
+        return Some(SetStmt::Local);
+    }
+    let name = name.to_string();
+    Some(match value {
+        Value::Default => SetStmt::Reset { name },
+        Value::Text(value) => SetStmt::Set { name, value },
+    })
+}
+
+/// A lexed statement without its trailing semicolons, known to be ASCII.
+struct Stmt<'a> {
+    sql: &'a [u8],
+    toks: &'a [Tok],
+    spans: &'a [Range<usize>],
+}
+
+impl Stmt<'_> {
+    fn len(&self) -> usize {
+        self.toks.len()
+    }
+
+    fn word(&self, i: usize) -> Option<&[u8]> {
+        match self.toks.get(i) {
+            Some(Tok::Word(w)) => Some(w),
+            _ => None,
+        }
+    }
+
+    fn is(&self, i: usize, keyword: &str) -> bool {
+        self.word(i) == Some(keyword.as_bytes())
+    }
+
+    fn text(&self, i: usize) -> &str {
+        // The statement was checked to be ASCII.
+        std::str::from_utf8(&self.sql[self.spans[i].clone()]).unwrap_or("")
+    }
+
+    fn is_punct(&self, i: usize, p: &str) -> bool {
+        matches!(self.toks.get(i), Some(Tok::Other)) && self.text(i) == p
+    }
+
+    /// `SET` statements.
+    fn set(&self) -> Option<SetStmt> {
+        let mut i = 1;
+        if self.is(i, "local") {
+            return Some(SetStmt::Local);
+        }
+        if self.is(i, "session") {
+            if self.is(i + 1, "characteristics") {
+                return self.characteristics(i + 2);
+            }
+            if self.is(i + 1, "authorization") {
+                return None;
+            }
+            i += 1;
+        }
+        if self.is(i, "time") && self.is(i + 1, "zone") {
+            return self.time_zone(i + 2);
+        }
+        if self.is(i, "names") {
+            return self.names(i + 1);
+        }
+        if self.is(i, "transaction") || self.is(i, "constraints") {
+            return Some(SetStmt::Local);
+        }
+        let (name, i) = self.name(i)?;
+        if !(self.is(i, "to") || self.is_punct(i, "=")) {
+            return None;
+        }
+        tracked(&name, self.value(i + 1)?)
+    }
+
+    /// `RESET` statements.
+    fn reset(&self) -> Option<SetStmt> {
+        match self.len() {
+            2 if self.is(1, "all") => return Some(SetStmt::ResetAll),
+            3 if self.is(1, "time") && self.is(2, "zone") => {
+                return tracked("timezone", Value::Default);
+            }
+            4 if self.is(1, "transaction") && self.is(2, "isolation") && self.is(3, "level") => {
+                return Some(SetStmt::Local);
+            }
+            _ => {}
+        }
+        let (name, i) = self.name(1)?;
+        if i != self.len() {
+            return None;
+        }
+        tracked(&name, Value::Default)
+    }
+
+    /// A parameter name: identifiers joined by dots, lower-cased. Returns it and the index after it.
+    fn name(&self, mut i: usize) -> Option<(String, usize)> {
+        let mut name = String::new();
+        loop {
+            let w = self.word(i)?;
+            if !w.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                return None;
+            }
+            name.push_str(std::str::from_utf8(w).ok()?);
+            i += 1;
+            if !self.is_punct(i, ".") {
+                return Some((name, i));
+            }
+            name.push('.');
+            i += 1;
+        }
+    }
+
+    /// `DEFAULT`, or items separated by commas up to the end of the statement.
+    fn value(&self, mut i: usize) -> Option<Value> {
+        if i + 1 == self.len() && self.is(i, "default") {
+            return Some(Value::Default);
+        }
+        let mut items = Vec::new();
+        loop {
+            let (item, next) = self.item(i)?;
+            items.push(item);
+            if next == self.len() {
+                return Some(Value::Text(items.join(", ")));
+            }
+            if !self.is_punct(next, ",") {
+                return None;
+            }
+            i = next + 1;
+        }
+    }
+
+    /// One complete value token: a plain string literal, a quoted identifier, a word, or a number with an optional
+    /// sign. Returns its text and the index after it.
+    fn item(&self, i: usize) -> Option<(String, usize)> {
+        let text = self.text_at(i)?;
+        match self.toks[i] {
+            Tok::Word(_) if text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') => {
+                Some((text.to_string(), i + 1))
+            }
+            Tok::Quoted(_) => Some((text.to_string(), i + 1)),
+            Tok::Other if text.starts_with('\'') => Some((text.to_string(), i + 1)),
+            Tok::Other if is_number(text) => Some((text.to_string(), i + 1)),
+            Tok::Other if matches!(text, "-" | "+") => {
+                let digits = self.text_at(i + 1).filter(|t| is_number(t))?;
+                Some((format!("{text}{digits}"), i + 2))
+            }
+            _ => None,
+        }
+    }
+
+    fn text_at(&self, i: usize) -> Option<&str> {
+        (i < self.len()).then(|| self.text(i))
+    }
+
+    /// `SET TIME ZONE`: `LOCAL`, `DEFAULT`, or one string or identifier (not a number: as an interval of hours it
+    /// means something else than the same text given to `timezone`).
+    fn time_zone(&self, i: usize) -> Option<SetStmt> {
+        if i + 1 != self.len() {
+            return None;
+        }
+        if self.is(i, "local") || self.is(i, "default") {
+            return tracked("timezone", Value::Default);
+        }
+        let (item, _) = self.item(i)?;
+        if item.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+') {
+            return None;
+        }
+        tracked("timezone", Value::Text(item))
+    }
+
+    /// `SET NAMES [ 'encoding' | DEFAULT ]`.
+    fn names(&self, i: usize) -> Option<SetStmt> {
+        if i == self.len() || (i + 1 == self.len() && self.is(i, "default")) {
+            return tracked("client_encoding", Value::Default);
+        }
+        let text = self.text_at(i)?;
+        if i + 1 != self.len() || !matches!(self.toks[i], Tok::Other) || !text.starts_with('\'') {
+            return None;
+        }
+        tracked("client_encoding", Value::Text(text.to_string()))
+    }
+
+    /// `SET SESSION CHARACTERISTICS AS TRANSACTION` with exactly one mode.
+    fn characteristics(&self, i: usize) -> Option<SetStmt> {
+        if !(self.is(i, "as") && self.is(i + 1, "transaction")) {
+            return None;
+        }
+        let words = (i + 2..self.len())
+            .map(|j| self.word(j))
+            .collect::<Option<Vec<&[u8]>>>()?;
+        let (name, value) = match words.as_slice() {
+            [b"isolation", b"level", level @ ..] => (
+                "default_transaction_isolation",
+                match level {
+                    [b"serializable"] => "'serializable'",
+                    [b"repeatable", b"read"] => "'repeatable read'",
+                    [b"read", b"committed"] => "'read committed'",
+                    [b"read", b"uncommitted"] => "'read uncommitted'",
+                    _ => return None,
+                },
+            ),
+            [b"read", b"only"] => ("default_transaction_read_only", "on"),
+            [b"read", b"write"] => ("default_transaction_read_only", "off"),
+            [b"deferrable"] => ("default_transaction_deferrable", "on"),
+            [b"not", b"deferrable"] => ("default_transaction_deferrable", "off"),
+            _ => return None,
+        };
+        tracked(name, Value::Text(value.to_string()))
+    }
+}
+
+/// `digits` or `digits.digits`, the only numbers the proxy replays.
+fn is_number(t: &str) -> bool {
+    let (int, frac) = t.split_once('.').unwrap_or((t, ""));
+    !int.is_empty()
+        && int.bytes().all(|c| c.is_ascii_digit())
+        && frac.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Session parameters: lower-cased name -> SQL text of the value. `Debug` shows only the count.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ParamState(BTreeMap<String, String>);
+
+impl fmt::Debug for ParamState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParamState")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
+impl ParamState {
+    pub fn apply(&mut self, s: &SetStmt) {
+        self.apply_over(s, &Self::default());
+    }
+
+    /// [`ParamState::apply`] where `RESET` returns to `base` (a client's startup parameters), as in PostgreSQL.
+    pub(crate) fn apply_over(&mut self, s: &SetStmt, base: &ParamState) {
+        match s {
+            SetStmt::Set { name, value } => {
+                self.0.insert(name.clone(), value.clone());
+            }
+            SetStmt::Reset { name } => match base.0.get(name) {
+                Some(v) => {
+                    self.0.insert(name.clone(), v.clone());
+                }
+                None => {
+                    self.0.remove(name);
+                }
+            },
+            SetStmt::ResetAll => *self = base.clone(),
+            SetStmt::Local | SetStmt::Unreadable => {}
+        }
+    }
+
+    /// The SQL that brings a server connection in state `server` to this state: `SET a = ..; RESET b; ..`, or
+    /// `None` when they are equal.
+    pub fn diff_sql(&self, server: &ParamState) -> Option<String> {
+        let mut sql = String::new();
+        let sep = |sql: &mut String| {
+            if !sql.is_empty() {
+                sql.push_str("; ");
+            }
+        };
+        for (name, value) in &self.0 {
+            if server.0.get(name) != Some(value) {
+                sep(&mut sql);
+                let _ = write!(sql, "SET {name} = {value}");
+            }
+        }
+        for name in server.0.keys() {
+            if !self.0.contains_key(name) {
+                sep(&mut sql);
+                let _ = write!(sql, "RESET {name}");
+            }
+        }
+        (!sql.is_empty()).then_some(sql)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn within_limits(&self) -> bool {
+        let bytes: usize = self.0.iter().map(|(k, v)| k.len() + v.len()).sum();
+        self.0.len() <= MAX_PARAMS && bytes <= MAX_PARAM_BYTES
+    }
+}
+
+/// What the proxy knows of one server connection's session parameters.
+#[derive(Debug, Default)]
+pub struct ServerSession {
+    state: ParamState,
+    /// Something the proxy could not track changed the parameters: [`RESET_SESSION`] before reuse.
+    dirty: bool,
+}
+
+impl ServerSession {
+    pub fn state(&self) -> &ParamState {
+        &self.state
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// After `RESET ALL` or `DISCARD ALL`: the connection is back to its defaults.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// One client session's parameters, and the changes its current transaction made.
+pub(crate) struct SessionParams {
+    /// From the startup packet: what `RESET` returns to.
+    startup: ParamState,
+    client: ParamState,
+    /// Changes waiting for their transaction to end.
+    held: Vec<SetStmt>,
+    /// An error was reported since the last ReadyForQuery.
+    failed: bool,
+    /// A savepoint was created in the current transaction block.
+    savepoint: bool,
+    /// The simple Query being relayed.
+    query: Option<SetStmt>,
+    /// The unnamed prepared statement, and each portal, classified.
+    unnamed: Option<SetStmt>,
+    portals: HashMap<Vec<u8>, Option<SetStmt>>,
+}
+
+impl SessionParams {
+    pub(crate) fn new(startup: ParamState) -> Self {
+        Self {
+            client: startup.clone(),
+            startup,
+            held: Vec::new(),
+            failed: false,
+            savepoint: false,
+            query: None,
+            unnamed: None,
+            portals: HashMap::new(),
+        }
+    }
+
+    /// The SQL that brings `server` to the client's parameters, `None` if nothing differs.
+    pub(crate) fn diff_sql(&self, server: &ServerSession) -> Option<String> {
+        self.client.diff_sql(&server.state)
+    }
+
+    /// `server` ran [`SessionParams::diff_sql`].
+    pub(crate) fn replayed(&self, server: &mut ServerSession) {
+        server.state = self.client.clone();
+    }
+
+    /// A simple Query is about to be relayed.
+    pub(crate) fn start_query(&mut self, sql: &[u8]) {
+        self.query = classify_bytes(sql);
+    }
+
+    /// A server message relayed for a simple Query.
+    pub(crate) fn on_query_reply(&mut self, msg: &Message, server: &mut ServerSession) {
+        let stmt = if sets(msg) { self.query.clone() } else { None };
+        self.on_reply(msg, server, stmt);
+    }
+
+    /// A server message of an extended-protocol batch; call before `replies` takes it.
+    pub(crate) fn on_batch_reply(
+        &mut self,
+        msg: &Message,
+        server: &mut ServerSession,
+        replies: &Replies,
+    ) {
+        let stmt = if sets(msg) {
+            replies.head_set().cloned()
+        } else {
+            None
+        };
+        self.on_reply(msg, server, stmt);
+    }
+
+    /// Classifies what each `Execute` of `reqs` runs, in order, from the `Parse` behind its portal.
+    pub(crate) fn tag_batch(
+        &mut self,
+        reqs: &[Request],
+        statements: &ClientStatements,
+    ) -> Vec<Option<SetStmt>> {
+        let mut parsed: HashMap<&[u8], Option<SetStmt>> = HashMap::new();
+        let mut executes = Vec::new();
+        for r in reqs {
+            match r {
+                Request::Parse { name, body, .. } => {
+                    let s = classify_bytes(body.query());
+                    if name.is_empty() {
+                        self.unnamed = s;
+                    } else {
+                        parsed.insert(name, s);
+                    }
+                }
+                Request::Bind { stmt, msg } => {
+                    let s = if stmt.is_empty() {
+                        self.unnamed.clone()
+                    } else if let Some(s) = parsed.get(stmt.as_slice()) {
+                        s.clone()
+                    } else {
+                        statements
+                            .get(stmt)
+                            .and_then(|(_, body)| classify_bytes(body.query()))
+                    };
+                    let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
+                    if self.portals.len() < MAX_PORTALS || self.portals.contains_key(portal) {
+                        self.portals.insert(portal.to_vec(), s);
+                    }
+                }
+                Request::Close {
+                    kind: b'P', name, ..
+                } => {
+                    self.portals.remove(name);
+                }
+                Request::Execute(msg) => {
+                    let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
+                    executes.push(self.portals.get(portal).cloned().flatten());
+                }
+                _ => {}
+            }
+        }
+        executes
+    }
+
+    /// The connection is gone: whatever its transaction changed went with it.
+    pub(crate) fn forget_transaction(&mut self) {
+        self.held.clear();
+        self.failed = false;
+        self.savepoint = false;
+        self.portals.clear();
+    }
+
+    /// `stmt`: what the statement that a CommandComplete `SET`/`RESET` answers does (`None` if unknown).
+    fn on_reply(&mut self, msg: &Message, server: &mut ServerSession, stmt: Option<SetStmt>) {
+        match msg.tag {
+            b'C' => match command_tag(msg) {
+                b"SET" | b"RESET" => match stmt.unwrap_or(SetStmt::Unreadable) {
+                    SetStmt::Local => {}
+                    SetStmt::Unreadable => server.mark_dirty(),
+                    _ if self.held.len() >= MAX_HELD => server.mark_dirty(),
+                    s => self.held.push(s),
+                },
+                b"COMMIT" => self.commit(server),
+                b"ROLLBACK" => {
+                    // A ROLLBACK TO SAVEPOINT has the same tag and leaves the block open.
+                    if self.savepoint && !self.held.is_empty() {
+                        server.mark_dirty();
+                    }
+                    self.held.clear();
+                }
+                b"SAVEPOINT" => self.savepoint = true,
+                b"PREPARE TRANSACTION" => {
+                    if !self.held.is_empty() {
+                        server.mark_dirty();
+                    }
+                    self.held.clear();
+                }
+                b"DISCARD ALL" => {
+                    self.held.clear();
+                    self.client = self.startup.clone();
+                    server.clear();
+                }
+                _ => {}
+            },
+            b'E' => self.failed = true,
+            b'Z' => {
+                if msg.payload.first() == Some(&b'I') {
+                    // The transaction ended: an implicit one commits unless it failed.
+                    if self.failed {
+                        self.held.clear();
+                    } else {
+                        self.commit(server);
+                    }
+                    self.savepoint = false;
+                    self.portals.clear();
+                }
+                self.failed = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn commit(&mut self, server: &mut ServerSession) {
+        for s in std::mem::take(&mut self.held) {
+            let mut next = self.client.clone();
+            next.apply_over(&s, &self.startup);
+            if next.within_limits() {
+                self.client = next;
+                server.state.apply(&s);
+            } else {
+                server.mark_dirty();
+            }
+        }
+    }
+}
+
+fn command_tag(msg: &Message) -> &[u8] {
+    msg.payload.strip_suffix(&[0]).unwrap_or(&msg.payload)
+}
+
+/// CommandComplete of a `SET` or `RESET`.
+fn sets(msg: &Message) -> bool {
+    msg.tag == b'C' && matches!(command_tag(msg), b"SET" | b"RESET")
+}
+
+/// The client's parameters from its startup packet: every pair but `user`, `database`, `replication`, `options` and
+/// `_pq_.*`, after the pairs of `options` (later pairs win, as in PostgreSQL). `Err` is fixed text for FATAL 0A000.
+pub(crate) fn startup_state(params: &[(String, String)]) -> Result<ParamState, &'static str> {
+    let mut pairs = Vec::new();
+    for (_, v) in params.iter().filter(|(k, _)| k == "options") {
+        pairs.extend(parse_options(v).ok_or(UNSUPPORTED_OPTIONS)?);
+    }
+    pairs.extend(
+        params
+            .iter()
+            .filter(|(k, _)| {
+                !matches!(k.as_str(), "user" | "database" | "replication" | "options")
+                    && !k.starts_with("_pq_.")
+            })
+            .cloned(),
+    );
+    let mut state = ParamState::default();
+    for (name, raw) in pairs {
+        let name = name.to_ascii_lowercase();
+        if !valid_name(&name) || matches!(name.as_str(), "role" | "session_authorization") {
+            return Err(UNSUPPORTED_PARAMETER);
+        }
+        let value = startup_literal(&name, &raw).ok_or(UNSUPPORTED_PARAMETER)?;
+        state.apply(&SetStmt::Set { name, value });
+        if !state.within_limits() {
+            return Err(UNSUPPORTED_PARAMETER);
+        }
+    }
+    Ok(state)
+}
+
+/// Identifiers of `[a-z_][a-z0-9_]*` joined by single dots.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        })
+}
+
+/// The `-c name=value` and `--name=value` pairs of an `options` startup parameter, split at white space with
+/// backslash escapes as libpq writes them; dashes in names become underscores, as in PostgreSQL. `None` if it holds
+/// anything else.
+pub(crate) fn parse_options(options: &str) -> Option<Vec<(String, String)>> {
+    let mut words = split_options(options).into_iter();
+    let mut pairs = Vec::new();
+    while let Some(w) = words.next() {
+        let pair = if w == "-c" {
+            words.next()?
+        } else {
+            w.strip_prefix("--")?.to_string()
+        };
+        let (name, value) = pair.split_once('=')?;
+        if name.is_empty() {
+            return None;
+        }
+        pairs.push((name.replace('-', "_"), value.to_string()));
+    }
+    Some(pairs)
+}
+
+fn split_options(options: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = options.chars();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_whitespace() {
+            words.extend(word.take());
+            continue;
+        }
+        let w = word.get_or_insert_with(String::new);
+        if c == '\\' {
+            w.extend(chars.next());
+        } else {
+            w.push(c);
+        }
+    }
+    words.extend(word);
+    words
+}
+
+/// The SQL text of a startup value, for `SET name = `. A list parameter ([`LIST_QUOTE`]) is split as PostgreSQL
+/// splits it and each element becomes a literal. `None` if the value contains NUL or the list does not parse.
+fn startup_literal(name: &str, raw: &str) -> Option<String> {
+    if LIST_QUOTE.contains(&name) && !raw.trim().is_empty() {
+        let elements = split_identifiers(raw)?;
+        let literals = elements
+            .iter()
+            .map(|e| e_literal(e))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(literals.join(", "));
+    }
+    e_literal(raw)
+}
+
+/// `E'...'` holding `raw`, in ASCII only: `'` doubled, `\` escaped, and anything outside printable ASCII as `\u`
+/// or `\U` escapes. It reads the same under every client encoding and every `standard_conforming_strings`.
+fn e_literal(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len() + 3);
+    out.push_str("E'");
+    for c in raw.chars() {
+        match c {
+            '\0' => return None,
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            ' '..='~' => out.push(c),
+            c if (c as u32) <= 0xFFFF => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => {
+                let _ = write!(out, "\\U{:08X}", c as u32);
+            }
+        }
+    }
+    out.push('\'');
+    Some(out)
+}
+
+/// A comma-separated list of identifiers as PostgreSQL's `SplitIdentifierString` reads it: double quotes keep case
+/// (`""` for a quote), unquoted names fold to lower case.
+fn split_identifiers(raw: &str) -> Option<Vec<String>> {
+    let b = raw.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut out = Vec::new();
+    let mut i = skip_ws(0);
+    loop {
+        if b.get(i) == Some(&b'"') {
+            let mut name = Vec::new();
+            i += 1;
+            loop {
+                match b.get(i) {
+                    None => return None,
+                    Some(b'"') if b.get(i + 1) == Some(&b'"') => {
+                        name.push(b'"');
+                        i += 2;
+                    }
+                    Some(b'"') => {
+                        i += 1;
+                        break;
+                    }
+                    Some(&c) => {
+                        name.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            if name.is_empty() {
+                return None;
+            }
+            out.push(String::from_utf8(name).ok()?);
+        } else {
+            let start = i;
+            while i < b.len() && b[i] != b',' && !b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            out.push(raw[start..i].to_ascii_lowercase());
+        }
+        i = skip_ws(i);
+        match b.get(i) {
+            None => return Some(out),
+            Some(b',') => i = skip_ws(i + 1),
+            Some(_) => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(name: &str, value: &str) -> Option<SetStmt> {
+        Some(SetStmt::Set {
+            name: name.into(),
+            value: value.into(),
+        })
+    }
+
+    fn reset(name: &str) -> Option<SetStmt> {
+        Some(SetStmt::Reset { name: name.into() })
+    }
+
+    #[test]
+    fn classify_forms() {
+        let table: &[(&str, Option<SetStmt>)] = &[
+            (
+                "set search_path to \"public\"",
+                set("search_path", "\"public\""),
+            ),
+            ("SET TIME ZONE 'UTC'", set("timezone", "'UTC'")),
+            (
+                "set session characteristics as transaction isolation level read committed",
+                set("default_transaction_isolation", "'read committed'"),
+            ),
+            ("set local x = 1", Some(SetStmt::Local)),
+            ("SET a = $1", Some(SetStmt::Unreadable)),
+            ("select 1", None),
+            (
+                "SET statement_timeout = 1234",
+                set("statement_timeout", "1234"),
+            ),
+            (
+                "SET SESSION statement_timeout TO 1234;",
+                set("statement_timeout", "1234"),
+            ),
+            (
+                "  set Statement_Timeout=1234 ; ;",
+                set("statement_timeout", "1234"),
+            ),
+            ("set names 'utf8'", set("client_encoding", "'utf8'")),
+            ("SET NAMES", reset("client_encoding")),
+            ("set names default", reset("client_encoding")),
+            (
+                "set application_name to 'laravel'",
+                set("application_name", "'laravel'"),
+            ),
+            (
+                "set synchronous_commit to 'off'",
+                set("synchronous_commit", "'off'"),
+            ),
+            ("SET myapp.tenant_id = 42", set("myapp.tenant_id", "42")),
+            (
+                "SET search_path = a, \"B c\", 'd'",
+                set("search_path", "a, \"B c\", 'd'"),
+            ),
+            (
+                "SET extra_float_digits = -1",
+                set("extra_float_digits", "-1"),
+            ),
+            ("SET seed = 0.5", set("seed", "0.5")),
+            ("SET x TO DEFAULT", reset("x")),
+            ("SET x = default", reset("x")),
+            ("SET TIME ZONE LOCAL", reset("timezone")),
+            ("set time zone default", reset("timezone")),
+            ("SET TIME ZONE UTC", set("timezone", "UTC")),
+            ("SET TIME ZONE -8", Some(SetStmt::Unreadable)),
+            (
+                "SET TIME ZONE INTERVAL '-08:00' HOUR TO MINUTE",
+                Some(SetStmt::Unreadable),
+            ),
+            (
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+                set("default_transaction_read_only", "on"),
+            ),
+            (
+                "set session characteristics as transaction not deferrable",
+                set("default_transaction_deferrable", "off"),
+            ),
+            (
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY",
+                Some(SetStmt::Unreadable),
+            ),
+            ("SET LOCAL statement_timeout = 5", Some(SetStmt::Local)),
+            (
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                Some(SetStmt::Local),
+            ),
+            ("SET CONSTRAINTS ALL DEFERRED", Some(SetStmt::Local)),
+            ("SET transaction_read_only = on", Some(SetStmt::Local)),
+            ("RESET statement_timeout", reset("statement_timeout")),
+            ("reset ALL;", Some(SetStmt::ResetAll)),
+            ("RESET TIME ZONE", reset("timezone")),
+            ("RESET TRANSACTION ISOLATION LEVEL", Some(SetStmt::Local)),
+            // Role and session authorization are not undone by RESET ALL: never tracked.
+            ("SET ROLE admin", Some(SetStmt::Unreadable)),
+            ("SET role = 'admin'", Some(SetStmt::Unreadable)),
+            ("RESET ROLE", Some(SetStmt::Unreadable)),
+            ("SET SESSION AUTHORIZATION 'x'", Some(SetStmt::Unreadable)),
+            ("RESET SESSION AUTHORIZATION", Some(SetStmt::Unreadable)),
+            (
+                "SET statement_timeout = 1; SELECT 1",
+                Some(SetStmt::Unreadable),
+            ),
+            ("SET", Some(SetStmt::Unreadable)),
+            ("SET x =", Some(SetStmt::Unreadable)),
+            ("SET x y", Some(SetStmt::Unreadable)),
+            ("SET \"quoted\" = 1", Some(SetStmt::Unreadable)),
+            ("RESET", Some(SetStmt::Unreadable)),
+            ("RESET a b", Some(SetStmt::Unreadable)),
+            ("settings_table", None),
+            ("UPDATE t SET a = 1", None),
+            ("select 1; set x = 1", None),
+            ("", None),
+        ];
+        for (sql, want) in table {
+            assert_eq!(&classify(sql), want, "{sql}");
+        }
+    }
+
+    /// Text a client controls never becomes a second statement or another setting in the replayed SQL: each hostile
+    /// input is either tracked with a value that is one complete token list, or `Unreadable`.
+    #[test]
+    fn hostile_values_are_unreadable_or_safe() {
+        for sql in [
+            "SET a = 'x'; DROP TABLE t",
+            "SET a = 'x'; DROP TABLE t; --",
+            "SET a = 'x''; DROP TABLE t; --'",
+            "SET a = 'unterminated",
+            "SET a = $$x$$",
+            "SET a = $q$'; DROP TABLE t; $q$",
+            "SET a = /* c */ 'x'",
+            "SET a = 'x' -- c",
+            "SET a = 'x' /* ; DROP TABLE t */",
+            "/* c */ SET a = 1",
+            "SET a = E'x\\'; DROP TABLE t; --'",
+            "SET a = E'\\\\'",
+            "SET a = 'x\\'; DROP TABLE t; --'",
+            "SET a = 'x\\'",
+            "SET a = U&'d\\0061t'",
+            "SET a = B'0101'",
+            "SET a = 'x' 'y'",
+            "SET a = 'x' || 'y'",
+            "SET a = (1)",
+            "SET a = 1, , 2",
+            "SET a = 1,",
+            "SET a = 'caf\u{e9}'",
+            "SET a = \"x\"\"y\"; RESET ALL",
+            "SET a.b; = 1",
+            "SET a$b = 1",
+            "SET a = b$c",
+            "SET a = 1e5",
+            "SET a = - - 1",
+        ] {
+            match classify(sql) {
+                Some(SetStmt::Unreadable) => {}
+                Some(SetStmt::Set { name, value }) => {
+                    let replay = format!("SET {name} = {value}");
+                    assert!(
+                        is_single_set(&replay),
+                        "{sql} became unsafe replay text {replay}"
+                    );
+                }
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+        // A doubled quote stays inside one literal: tracked, value intact.
+        assert_eq!(
+            classify("SET application_name = 'it''s; RESET ALL'"),
+            set("application_name", "'it''s; RESET ALL'")
+        );
+        assert_eq!(classify("SET a = \"x\"\"y\""), set("a", "\"x\"\"y\""));
+    }
+
+    /// The replayed text lexes as exactly one `SET name = item, ...` with no comment and no second statement.
+    fn is_single_set(sql: &str) -> bool {
+        use crate::session::statements::{Tok, lex_spans};
+        let (toks, _) = lex_spans(sql.as_bytes(), true).expect("lexes with backslashes");
+        let (plain, _) = lex_spans(sql.as_bytes(), false).expect("lexes without");
+        toks == plain
+            && !toks.iter().any(|t| matches!(t, Tok::Semi | Tok::Comment))
+            && toks.first() == Some(&Tok::Word(b"set".to_vec()))
+    }
+
+    fn state(pairs: &[(&str, &str)]) -> ParamState {
+        let mut s = ParamState::default();
+        for (n, v) in pairs {
+            s.apply(&SetStmt::Set {
+                name: n.to_string(),
+                value: v.to_string(),
+            });
+        }
+        s
+    }
+
+    #[test]
+    fn diff_is_none_when_equal() {
+        assert_eq!(ParamState::default().diff_sql(&ParamState::default()), None);
+        let a = state(&[("search_path", "\"public\""), ("timezone", "'UTC'")]);
+        let b = state(&[("timezone", "'UTC'"), ("search_path", "\"public\"")]);
+        assert_eq!(a.diff_sql(&b), None);
+    }
+
+    #[test]
+    fn diff_sets_and_resets() {
+        let client = state(&[("a", "1"), ("b", "'x'"), ("c", "3")]);
+        let server = state(&[("b", "'y'"), ("c", "3"), ("d", "4")]);
+        assert_eq!(
+            client.diff_sql(&server).as_deref(),
+            Some("SET a = 1; SET b = 'x'; RESET d")
+        );
+        assert_eq!(
+            ParamState::default().diff_sql(&server).as_deref(),
+            Some("RESET b; RESET c; RESET d")
+        );
+        let mut s = client.clone();
+        s.apply(&SetStmt::Reset { name: "a".into() });
+        s.apply(&SetStmt::Local);
+        s.apply(&SetStmt::Unreadable);
+        assert_eq!(s, state(&[("b", "'x'"), ("c", "3")]));
+        s.apply(&SetStmt::ResetAll);
+        assert_eq!(s, ParamState::default());
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn options_parser() {
+        assert_eq!(
+            parse_options("-c statement_timeout=5  --lock-timeout=1s -c search_path=a,b"),
+            Some(pairs(&[
+                ("statement_timeout", "5"),
+                ("lock_timeout", "1s"),
+                ("search_path", "a,b")
+            ]))
+        );
+        // Backslash-escaped spaces, as libpq writes them; dashes in names become underscores.
+        assert_eq!(
+            parse_options(r"-c application_name=my\ app\\x --my-app.x=a=b"),
+            Some(pairs(&[
+                ("application_name", r"my app\x"),
+                ("my_app.x", "a=b")
+            ]))
+        );
+        assert_eq!(parse_options(""), Some(vec![]));
+        assert_eq!(parse_options("  "), Some(vec![]));
+        for bad in [
+            "-c",
+            "-c x",
+            "-cx=1",
+            "--x",
+            "--=1",
+            "-c =1",
+            "x=1",
+            "-x",
+            "-c a=1 -P",
+            "-c a=1 b=2",
+        ] {
+            assert_eq!(parse_options(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn startup_parameters_become_ascii_literals() {
+        let s = startup_state(&pairs(&[
+            ("user", "u"),
+            ("database", "d"),
+            ("replication", "database"),
+            ("_pq_.x", "1"),
+            ("options", "-c statement_timeout=5 -c datestyle=SQL"),
+            ("DateStyle", "ISO, MDY"),
+            ("application_name", "it's \\ caf\u{e9} \u{1F600}"),
+            ("search_path", "\"$user\", Public,\"My \"\"S\"\"\""),
+        ]))
+        .unwrap();
+        assert_eq!(s.len(), 4);
+        assert_eq!(s.get("statement_timeout"), Some("E'5'"));
+        // A later pair wins over the options string; names fold to lower case.
+        assert_eq!(s.get("datestyle"), Some("E'ISO, MDY'"));
+        assert_eq!(
+            s.get("application_name"),
+            Some(r"E'it''s \\ caf\u00E9 \U0001F600'")
+        );
+        assert_eq!(
+            s.get("search_path"),
+            Some("E'$user', E'public', E'My \"S\"'")
+        );
+        for v in s.0.values() {
+            assert!(v.is_ascii());
+        }
+        assert_eq!(
+            startup_literal("search_path", "a,,b"),
+            None,
+            "empty element"
+        );
+        assert_eq!(startup_literal("search_path", ""), Some("E''".into()));
+        assert_eq!(e_literal("a\0b"), None);
+        // Hostile values stay one literal, whatever standard_conforming_strings is.
+        assert_eq!(
+            e_literal("x'; DROP TABLE t; --"),
+            Some("E'x''; DROP TABLE t; --'".into())
+        );
+        assert_eq!(e_literal(r"x\'"), Some(r"E'x\\'''".into()));
+
+        assert_eq!(
+            startup_state(&pairs(&[("options", "-P")])),
+            Err(UNSUPPORTED_OPTIONS)
+        );
+        for bad in [
+            "role",
+            "session_authorization",
+            "a b",
+            "x;y",
+            "1x",
+            "a..b",
+            "",
+        ] {
+            assert_eq!(
+                startup_state(&pairs(&[(bad, "1")])),
+                Err(UNSUPPORTED_PARAMETER),
+                "{bad}"
+            );
+        }
+        let many: Vec<(String, String)> = (0..=MAX_PARAMS)
+            .map(|i| (format!("x.p{i}"), "1".into()))
+            .collect();
+        assert_eq!(startup_state(&many), Err(UNSUPPORTED_PARAMETER));
+    }
+
+    fn cc(tag: &str) -> Message {
+        let mut p = tag.as_bytes().to_vec();
+        p.push(0);
+        Message {
+            tag: b'C',
+            payload: p.into(),
+        }
+    }
+
+    fn err() -> Message {
+        Message {
+            tag: b'E',
+            payload: bytes::Bytes::from_static(b"SERROR\0C22012\0Mx\0\0"),
+        }
+    }
+
+    fn rfq(status: u8) -> Message {
+        Message {
+            tag: b'Z',
+            payload: vec![status].into(),
+        }
+    }
+
+    fn timeout(v: &str) -> SetStmt {
+        SetStmt::Set {
+            name: "statement_timeout".into(),
+            value: v.into(),
+        }
+    }
+
+    /// Feeds a simple Query `sql` and its replies.
+    fn run(p: &mut SessionParams, server: &mut ServerSession, sql: &str, replies: &[Message]) {
+        p.start_query(sql.as_bytes());
+        for m in replies {
+            p.on_query_reply(m, server);
+        }
+    }
+
+    #[test]
+    fn changes_count_when_their_transaction_commits() {
+        let mut p = SessionParams::new(ParamState::default());
+        let mut srv = ServerSession::default();
+        run(
+            &mut p,
+            &mut srv,
+            "set statement_timeout = 1",
+            &[cc("SET"), rfq(b'I')],
+        );
+        assert_eq!(p.client.get("statement_timeout"), Some("1"));
+        assert_eq!(srv.state(), &p.client);
+
+        // Held in a block until COMMIT.
+        run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+        run(
+            &mut p,
+            &mut srv,
+            "set statement_timeout = 2",
+            &[cc("SET"), rfq(b'T')],
+        );
+        assert_eq!(p.client.get("statement_timeout"), Some("1"));
+        run(&mut p, &mut srv, "COMMIT", &[cc("COMMIT"), rfq(b'I')]);
+        assert_eq!(p.client.get("statement_timeout"), Some("2"));
+
+        // Dropped on ROLLBACK, and on a COMMIT of a failed block (tag ROLLBACK).
+        for end in ["ROLLBACK", "COMMIT"] {
+            run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+            run(
+                &mut p,
+                &mut srv,
+                "set statement_timeout = 3",
+                &[cc("SET"), rfq(b'T')],
+            );
+            run(&mut p, &mut srv, "select 1/0", &[err(), rfq(b'E')]);
+            run(&mut p, &mut srv, end, &[cc("ROLLBACK"), rfq(b'I')]);
+            assert_eq!(p.client.get("statement_timeout"), Some("2"), "{end}");
+        }
+        assert_eq!(srv.state(), &p.client);
+        assert!(!srv.is_dirty());
+
+        // A SET whose text the proxy does not know is unreadable.
+        p.on_batch_reply(&cc("SET"), &mut srv, &Replies::default());
+        assert!(srv.is_dirty());
+        srv.clear();
+        // An implicit transaction that fails after the SET undoes it.
+        p.held.push(timeout("4"));
+        p.on_query_reply(&err(), &mut srv);
+        p.on_query_reply(&rfq(b'I'), &mut srv);
+        assert_eq!(p.client.get("statement_timeout"), Some("2"));
+
+        // SET LOCAL is ignored; a multi-statement query is unreadable.
+        run(
+            &mut p,
+            &mut srv,
+            "set local statement_timeout = 5",
+            &[cc("SET"), rfq(b'I')],
+        );
+        assert!(!srv.is_dirty());
+        run(
+            &mut p,
+            &mut srv,
+            "set statement_timeout = 6; select 1",
+            &[cc("SET"), cc("SELECT 1"), rfq(b'I')],
+        );
+        assert!(srv.is_dirty());
+        assert_eq!(p.client.get("statement_timeout"), Some("2"));
+    }
+
+    #[test]
+    fn rollback_after_a_savepoint_marks_dirty() {
+        let mut p = SessionParams::new(ParamState::default());
+        let mut srv = ServerSession::default();
+        run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+        run(
+            &mut p,
+            &mut srv,
+            "SAVEPOINT s",
+            &[cc("SAVEPOINT"), rfq(b'T')],
+        );
+        run(
+            &mut p,
+            &mut srv,
+            "set statement_timeout = 1",
+            &[cc("SET"), rfq(b'T')],
+        );
+        run(
+            &mut p,
+            &mut srv,
+            "ROLLBACK TO s",
+            &[cc("ROLLBACK"), rfq(b'T')],
+        );
+        assert!(srv.is_dirty());
+        run(
+            &mut p,
+            &mut srv,
+            "set lock_timeout = 2",
+            &[cc("SET"), rfq(b'T')],
+        );
+        run(&mut p, &mut srv, "COMMIT", &[cc("COMMIT"), rfq(b'I')]);
+        assert_eq!(p.client.get("statement_timeout"), None);
+        assert_eq!(p.client.get("lock_timeout"), Some("2"));
+        // The next block starts without the savepoint.
+        srv.clear();
+        run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+        run(
+            &mut p,
+            &mut srv,
+            "set lock_timeout = 3",
+            &[cc("SET"), rfq(b'T')],
+        );
+        run(&mut p, &mut srv, "ROLLBACK", &[cc("ROLLBACK"), rfq(b'I')]);
+        assert!(!srv.is_dirty());
+    }
+
+    #[test]
+    fn reset_returns_to_startup_values_and_discard_all_clears() {
+        let startup = startup_state(&pairs(&[("application_name", "app")])).unwrap();
+        let mut p = SessionParams::new(startup.clone());
+        let mut srv = ServerSession::default();
+        assert_eq!(
+            p.diff_sql(&srv).as_deref(),
+            Some("SET application_name = E'app'")
+        );
+        p.replayed(&mut srv);
+        assert_eq!(p.diff_sql(&srv), None);
+        run(
+            &mut p,
+            &mut srv,
+            "set application_name = 'x'",
+            &[cc("SET"), rfq(b'I')],
+        );
+        run(
+            &mut p,
+            &mut srv,
+            "set statement_timeout = 1",
+            &[cc("SET"), rfq(b'I')],
+        );
+        run(
+            &mut p,
+            &mut srv,
+            "RESET application_name",
+            &[cc("RESET"), rfq(b'I')],
+        );
+        assert_eq!(p.client.get("application_name"), Some("E'app'"));
+        assert_eq!(srv.state().get("application_name"), None, "server default");
+        run(&mut p, &mut srv, "RESET ALL", &[cc("RESET"), rfq(b'I')]);
+        assert_eq!(p.client, startup);
+        assert!(srv.state().is_empty());
+        run(
+            &mut p,
+            &mut srv,
+            "set statement_timeout = 1",
+            &[cc("SET"), rfq(b'I')],
+        );
+        srv.mark_dirty();
+        run(
+            &mut p,
+            &mut srv,
+            "DISCARD ALL",
+            &[cc("DISCARD ALL"), rfq(b'I')],
+        );
+        assert_eq!(p.client, startup);
+        assert!(srv.state().is_empty() && !srv.is_dirty());
+    }
+
+    #[test]
+    fn limits_make_a_set_unreadable() {
+        let mut p = SessionParams::new(ParamState::default());
+        let mut srv = ServerSession::default();
+        for i in 0..MAX_PARAMS {
+            run(
+                &mut p,
+                &mut srv,
+                &format!("set x.p{i} = 1"),
+                &[cc("SET"), rfq(b'I')],
+            );
+        }
+        assert!(!srv.is_dirty());
+        run(
+            &mut p,
+            &mut srv,
+            "set x.one_more = 1",
+            &[cc("SET"), rfq(b'I')],
+        );
+        assert!(srv.is_dirty());
+        assert_eq!(p.client.len(), MAX_PARAMS);
+        // Replacing a value keeps the count; a value too large does not fit.
+        srv.clear();
+        let big = format!("set x.p0 = '{}'", "v".repeat(MAX_PARAM_BYTES));
+        run(&mut p, &mut srv, &big, &[cc("SET"), rfq(b'I')]);
+        assert!(srv.is_dirty());
+        assert_eq!(p.client.get("x.p0"), Some("1"));
+    }
+
+    #[test]
+    fn executes_are_tagged_from_the_parse_behind_their_portal() {
+        use crate::session::extended::decode;
+        use crate::session::statements::{ParseBody, StatementKey};
+        let key = StatementKey::from_bytes([1; 32]);
+        let msg = |tag: u8, payload: Vec<u8>| Message {
+            tag,
+            payload: payload.into(),
+        };
+        let parse = |name: &str, sql: &str| {
+            let mut v = format!("{name}\0{sql}\0").into_bytes();
+            v.extend_from_slice(&[0, 0]);
+            msg(b'P', v)
+        };
+        let bind = |portal: &str, stmt: &str| {
+            let mut v = format!("{portal}\0{stmt}\0").into_bytes();
+            v.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            msg(b'B', v)
+        };
+        let exec = |portal: &str| {
+            let mut v = format!("{portal}\0").into_bytes();
+            v.extend_from_slice(&[0, 0, 0, 0]);
+            msg(b'E', v)
+        };
+        let mut statements = ClientStatements::new();
+        let body = ParseBody::decode(&parse("old", "set lock_timeout = 1").payload, &key)
+            .unwrap()
+            .1;
+        statements.insert(b"old", body);
+        let reqs: Vec<Request> = [
+            parse("", "set statement_timeout = 1"),
+            bind("", ""),
+            exec(""),
+            parse("s1", "select 1"),
+            bind("p", "s1"),
+            bind("", "old"),
+            exec("p"),
+            exec(""),
+            exec("nope"),
+        ]
+        .into_iter()
+        .map(|m| decode(m, &key).unwrap())
+        .collect();
+        let mut p = SessionParams::new(ParamState::default());
+        let lock = SetStmt::Set {
+            name: "lock_timeout".into(),
+            value: "1".into(),
+        };
+        assert_eq!(
+            p.tag_batch(&reqs, &statements),
+            vec![Some(timeout("1")), None, Some(lock), None]
+        );
+        // The unnamed statement carries over to the next batch.
+        let next: Vec<Request> = [bind("", ""), exec("")]
+            .into_iter()
+            .map(|m| decode(m, &key).unwrap())
+            .collect();
+        assert_eq!(p.tag_batch(&next, &statements), vec![Some(timeout("1"))]);
+    }
+
+    #[test]
+    fn debug_shows_no_values() {
+        let s = classify("set application_name = 'secret'").unwrap();
+        assert!(!format!("{s:?}").contains("secret"));
+        let mut st = ParamState::default();
+        st.apply(&s);
+        assert!(!format!("{st:?}").contains("secret"));
+        assert!(!format!("{st:?}").contains("application_name"));
+    }
+}

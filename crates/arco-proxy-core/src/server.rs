@@ -30,6 +30,7 @@ use tokio_rustls::rustls::{
 use crate::auth::{ScramClient, md5_response};
 use crate::config::{NodeConfig, PoolConfig, PoolKey, Upstream, UpstreamTls};
 use crate::protocol::{CodecError, MAX_MESSAGE_LEN, Message, read_message_limited, write_message};
+use crate::session::params::ServerSession;
 use crate::session::statements::ServerStatements;
 
 /// Payloads at least this large are sent by reference instead of being copied into the outgoing buffer.
@@ -180,6 +181,8 @@ pub struct ServerConn {
     tx_status: u8,
     /// Prepared statements this connection has; they go away with it.
     statements: ServerStatements,
+    /// Session parameters the proxy brought this connection to, and whether something unknown changed them.
+    session: ServerSession,
 }
 
 impl fmt::Debug for ServerConn {
@@ -246,6 +249,7 @@ impl ServerConn {
             last_used: now,
             tx_status: conn_info.tx_status,
             statements: ServerStatements::new(NodeConfig::default().prepared_cache_size),
+            session: ServerSession::default(),
         })
     }
 
@@ -263,6 +267,16 @@ impl ServerConn {
     /// For the session, which keeps the cache in step with what it sends.
     pub(crate) fn statements_mut(&mut self) -> &mut ServerStatements {
         &mut self.statements
+    }
+
+    /// The session parameters this connection has, as far as the proxy knows.
+    pub fn session(&self) -> &ServerSession {
+        &self.session
+    }
+
+    /// For the session, which keeps the record in step with what runs on the connection.
+    pub(crate) fn session_mut(&mut self) -> &mut ServerSession {
+        &mut self.session
     }
 
     /// Writes `bytes` (already framed messages) to the server and flushes.

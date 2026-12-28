@@ -31,6 +31,8 @@ pub(super) struct Login<S, C: Connector> {
     pub pool: Arc<Pool<C>>,
     /// Cancel key length for the negotiated protocol version.
     pub key_len: usize,
+    /// The startup packet's parameters, as sent.
+    pub params: Vec<(String, String)>,
 }
 
 pub(super) async fn write_flush<S: AsyncRead + AsyncWrite + Unpin>(
@@ -256,6 +258,7 @@ where
                 reader,
                 pool,
                 key_len,
+                params,
             }))
         }
         (Verdict::Limited, _, _) => {
