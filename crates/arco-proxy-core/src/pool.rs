@@ -360,9 +360,10 @@ impl<C: Connector> Pool<C> {
 
     /// Takes an idle connection, opens one if the pool and the upstream have room, or queues (FIFO).
     ///
-    /// `wait` bounds only the time spent queued for a slot or a budget unit. Opening a connection once a slot is
-    /// held is bounded by the connector (`connect_timeout`), not by `wait`: a paused upstream may need that long
-    /// to resume. Safe to drop at any await point.
+    /// `wait` is one deadline for the whole checkout: time queued for a slot or budget unit plus the connect
+    /// (the spec binds a client waiting on a connection being opened to `query_wait_timeout`). On expiry the
+    /// connect future is dropped, its slot and budget unit are returned and dispatched, and `WaitTimeout` is
+    /// returned. Safe to drop at any await point.
     pub async fn checkout(self: &Arc<Self>, wait: Duration) -> Result<Checkout<C>, CheckoutError> {
         let deadline = Instant::now() + wait;
         let mut expired = Vec::new();
@@ -426,8 +427,9 @@ impl<C: Connector> Pool<C> {
                 }
             }
         };
-        match self.connector.connect(&self.config).await {
-            Ok(conn) => {
+        match tokio::time::timeout_at(deadline, self.connector.connect(&self.config)).await {
+            Err(_) => Err(CheckoutError::WaitTimeout),
+            Ok(Ok(conn)) => {
                 slot.disarm();
                 let now = Instant::now();
                 Ok(self.checked_out(Entry {
@@ -436,7 +438,7 @@ impl<C: Connector> Pool<C> {
                     released: now,
                 }))
             }
-            Err(e) => Err(CheckoutError::Connect(e)),
+            Ok(Err(e)) => Err(CheckoutError::Connect(e)),
         }
     }
 
@@ -655,6 +657,7 @@ mod tests {
         drops: Arc<AtomicUsize>,
         fail: Arc<AtomicBool>,
         gate: Option<Arc<Notify>>,
+        delay_ms: Arc<std::sync::atomic::AtomicU64>,
     }
     impl Connector for Fake {
         type Conn = FakeConn;
@@ -664,6 +667,10 @@ mod tests {
         async fn connect(&self, pool: &PoolConfig) -> Result<FakeConn, ServerError> {
             if let Some(g) = &self.gate {
                 g.notified().await;
+            }
+            let delay = self.delay_ms.load(SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
             }
             if self.fail.load(SeqCst) {
                 return Err(ServerError::Timeout);
@@ -1304,5 +1311,55 @@ mod tests {
         assert_eq!(a.stats().active + b.stats().active, 0);
         assert_books(&fake, &a);
         assert!(a.checkout(W).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_deadline_bounds_the_connect() {
+        let (reg, fake) = setup(&[("a", 1)], 1);
+        let pool = reg.pool(&key("a")).unwrap();
+        fake.delay_ms.store(10_000, SeqCst);
+        let start = tokio::time::Instant::now();
+        let r = pool.checkout(Duration::from_secs(1)).await;
+        assert!(matches!(r, Err(CheckoutError::WaitTimeout)));
+        let e = start.elapsed();
+        assert!(
+            e >= Duration::from_secs(1) && e < Duration::from_millis(1100),
+            "{e:?}"
+        );
+        assert_eq!(
+            pool.stats(),
+            PoolStats {
+                idle: 0,
+                active: 0,
+                waiting: 0
+            }
+        );
+        assert_eq!(pool.books(), (0, 0));
+        fake.delay_ms.store(0, SeqCst);
+        assert!(pool.checkout(W).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_queued_counts_against_the_connect() {
+        let (reg, fake) = setup(&[("a", 1)], 1);
+        let pool = reg.pool(&key("a")).unwrap();
+        let held = pool.checkout(W).await.unwrap();
+        fake.delay_ms.store(600, SeqCst);
+        let p = pool.clone();
+        let start = tokio::time::Instant::now();
+        let waiter = tokio::spawn(async move {
+            let r = p.checkout(Duration::from_secs(1)).await;
+            (r.is_err(), start.elapsed())
+        });
+        yield_now().await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        held.discard(); // slot granted at 600 ms, connect would end at 1200 ms
+        let (timed_out, elapsed) = waiter.await.unwrap();
+        assert!(timed_out);
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_millis(1100),
+            "{elapsed:?}"
+        );
+        assert_eq!(pool.books(), (0, 0));
     }
 }
