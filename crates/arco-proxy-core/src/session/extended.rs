@@ -33,7 +33,8 @@ use bytes::{Bytes, BytesMut};
 
 use super::statements::{
     ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, ServerStatements, StatementId,
-    StatementKey, rewrite_bind_parts, rewrite_describe, split_cstr, touches_server_names,
+    StatementKey, is_transaction_exit, rewrite_bind_parts, rewrite_describe, split_cstr,
+    touches_server_names,
 };
 use crate::protocol::{
     Message, close_complete, error_response, parse_complete, ready_for_query, write_message,
@@ -384,9 +385,13 @@ impl Planner<'_> {
     fn parse(&mut self, name: Vec<u8>, body: ParseBody) {
         let id = body.id();
         let duplicate = self.client.contains(&name);
-        if self.failed_tx && (duplicate || self.server.contains(id)) {
-            // PostgreSQL refuses a Parse in a failed transaction before looking at the name. A statement the
-            // server lacks is sent and refused there.
+        // In a failed transaction PostgreSQL refuses a Parse before looking at the name, unless the statement ends
+        // the transaction. A statement the server lacks is sent and the server decides; one it has is classified
+        // here, and anything that cannot be classified is refused.
+        let refused = self.failed_tx
+            && (duplicate || self.server.contains(id))
+            && is_transaction_exit(body.query()) != Some(true);
+        if refused {
             self.fail("25P02", IN_FAILED_TRANSACTION);
         } else if duplicate {
             self.fail(
@@ -1225,6 +1230,20 @@ mod tests {
         w.reply(vec![error_with("25P02"), rfq_with(b'E')]);
         assert!(w.client.get(b"s2").is_none());
         assert!(!w.server.contains(body("select 4").id()));
+        assert_eq!(tags(&w.seen()), "EZ");
+        // A transaction-exit statement the server has is accepted, as PostgreSQL accepts it.
+        w.server.insert(body("ROLLBACK").id());
+        let to_server = w.send(vec![parse("rb", "ROLLBACK"), ok(b'S')]);
+        assert_eq!(tags(&to_server), "S");
+        assert_eq!(tags(&w.seen()), "1");
+        w.reply(vec![rfq_with(b'E')]);
+        assert!(w.client.get(b"rb").is_some());
+        // One it lacks is forwarded, and recorded only on the server's ParseComplete.
+        let to_server = w.send(vec![parse("c", "COMMIT"), ok(b'S')]);
+        assert_eq!(tags(&to_server), "PS");
+        w.reply(vec![ok(b'1'), rfq_with(b'E')]);
+        assert!(w.client.get(b"c").is_some());
+        assert!(w.server.contains(body("COMMIT").id()));
     }
 
     #[test]

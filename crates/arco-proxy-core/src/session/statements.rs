@@ -665,6 +665,25 @@ fn scan_server_names(sql: &[u8], backslash_quotes: bool) -> bool {
     })
 }
 
+/// Whether statement text is one PostgreSQL accepts in an aborted transaction (its `IsTransactionExitStmt`):
+/// `COMMIT`/`END`, `ROLLBACK`/`ABORT` (also `ROLLBACK TO [SAVEPOINT]`), and `PREPARE TRANSACTION`. Not `COMMIT
+/// PREPARED` or `ROLLBACK PREPARED`. Decided by the leading key words, comments skipped. `None` if the text does not
+/// lex, so the caller cannot tell.
+pub fn is_transaction_exit(sql: &[u8]) -> Option<bool> {
+    let toks = lex(sql, false)?;
+    let mut words = toks.iter().filter(|t| **t != Tok::Comment);
+    let word = |t: Option<&Tok>| match t {
+        Some(Tok::Word(w)) => Some(w.clone()),
+        _ => None,
+    };
+    let (first, second) = (word(words.next()), word(words.next()));
+    Some(match first.as_deref() {
+        Some(b"commit" | b"end" | b"rollback" | b"abort") => second.as_deref() != Some(b"prepared"),
+        Some(b"prepare") => second.as_deref() == Some(b"transaction"),
+        _ => false,
+    })
+}
+
 /// The C string at the start of `b` and what follows its NUL.
 pub(crate) fn split_cstr(b: &[u8]) -> Option<(&[u8], &[u8])> {
     let end = b.iter().position(|&c| c == 0)?;
@@ -882,6 +901,38 @@ mod tests {
             c.insert(format!("s{i}").as_bytes(), body("select 1", &[]));
         }
         assert!(!c.fits(b"one_more", &body("select 1", &[])));
+    }
+
+    #[test]
+    fn transaction_exit_statements_are_recognised() {
+        for sql in [
+            "rollback",
+            "  /* c */ ROLLBACK TO sp",
+            "ROLLBACK TO SAVEPOINT sp",
+            "rollback work",
+            "end",
+            "END TRANSACTION",
+            "abort",
+            "commit",
+            "COMMIT AND CHAIN",
+            "-- c\ncommit;",
+            "PREPARE TRANSACTION 'x'",
+        ] {
+            assert_eq!(is_transaction_exit(sql.as_bytes()), Some(true), "{sql}");
+        }
+        for sql in [
+            "select 1",
+            "rollbackx",
+            "ROLLBACK PREPARED 'x'",
+            "COMMIT PREPARED 'x'",
+            "PREPARE p AS select 1",
+            "begin",
+            "",
+            "/* only a comment */",
+        ] {
+            assert_eq!(is_transaction_exit(sql.as_bytes()), Some(false), "{sql}");
+        }
+        assert_eq!(is_transaction_exit(b"rollback /* unterminated"), None);
     }
 
     #[test]

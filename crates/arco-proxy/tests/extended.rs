@@ -72,6 +72,11 @@ impl Env {
 
 /// Creates tenant `t7_<test>` and starts a proxy with one pool of size 2 for it. `node` holds extra `[node]` lines.
 async fn setup(test: &str, node: &str) -> Option<Env> {
+    setup_sized(test, node, 2).await
+}
+
+/// [`setup`] with a pool of `pool_size` connections.
+async fn setup_sized(test: &str, node: &str, pool_size: usize) -> Option<Env> {
     let Some(pg) = test_pg() else {
         println!("skipped: ARCO_TEST_PG is not set");
         return None;
@@ -82,7 +87,7 @@ async fn setup(test: &str, node: &str) -> Option<Env> {
     let toml = format!(
         "[node]\n{node}\n\n[upstreams.main]\nhost = \"{}\"\nport = {}\nupstream_max = 10\ntls = \"disable\"\n\n\
          [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
-         pool_size = 2\n",
+         pool_size = {pool_size}\n",
         pg.host, pg.port
     );
     let proxy = spawn_proxy(Path::new(BIN), &toml).await;
@@ -1081,4 +1086,57 @@ async fn statement_names_are_bytes() {
             .await;
         assert_eq!(values(&r), vec![want]);
     }
+}
+
+/// Drivers such as tokio-postgres send transaction control as a named prepared statement. In a failed transaction
+/// PostgreSQL accepts the Parse of a transaction-exit statement, also when the proxy already has its text prepared on
+/// the backend (one connection: the second time it is cached).
+#[tokio::test]
+async fn named_rollback_in_failed_transaction_works() {
+    let Some(env) = setup_sized("namedrollback", "", 1).await else {
+        return;
+    };
+    let c = env.client().await;
+    for round in 0..2 {
+        c.batch_execute("BEGIN").await.unwrap();
+        assert!(c.batch_execute("select 1/0").await.is_err());
+        assert!(
+            c.execute("select 1", &[]).await.is_err(),
+            "round {round}: aborted"
+        );
+        c.execute("ROLLBACK", &[])
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: ROLLBACK: {e}"));
+        assert_eq!(first(&c, "select 'ok'").await, "ok");
+    }
+    // COMMIT of a failed transaction rolls it back (tag ROLLBACK), cached or not.
+    for round in 0..2 {
+        c.batch_execute("BEGIN").await.unwrap();
+        assert!(c.batch_execute("select 1/0").await.is_err());
+        c.execute("COMMIT", &[])
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: COMMIT: {e}"));
+        assert_eq!(first(&c, "select 'ok'").await, "ok");
+    }
+    // The raw view: COMMIT in E answers ParseComplete, and its execution reports ROLLBACK.
+    let mut r = env.raw().await;
+    r.query("BEGIN").await;
+    assert_eq!(
+        &r.query("select 1/0").await.last().unwrap().payload[..],
+        b"E"
+    );
+    let mut frames = vec![parse("c1", "COMMIT", &[])];
+    frames.extend(bind_exec("c1", &[]));
+    let reply = r.exchange(&frames).await;
+    assert_eq!(tags(&reply), "12CZ");
+    assert_eq!(&reply[2].payload[..], b"ROLLBACK\0");
+    assert_eq!(&reply[3].payload[..], b"I");
+    // Not a transaction-exit statement: refused as PostgreSQL does.
+    r.query("BEGIN").await;
+    r.query("select 1/0").await;
+    let reply = r.exchange(&[parse("s1", "select 1", &[]), sync()]).await;
+    let reply2 = r.exchange(&[parse("s2", "select 1", &[]), sync()]).await;
+    assert_eq!(error_fields(&reply[0]).0, "25P02");
+    assert_eq!(error_fields(&reply2[0]).0, "25P02");
+    r.query("ROLLBACK").await;
 }
