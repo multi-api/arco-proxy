@@ -67,6 +67,9 @@ where
 
     /// The write behind [`Self::flush`]. `limit` bounds the wait for each [`FLUSH_AT`] bytes, so a very large message
     /// is not cut short for a client that keeps reading it.
+    ///
+    /// A whole chunk or more is a part of a result that goes on: one chunk of the buffer stays for what follows. Less is
+    /// the end of what there is to say, and a buffer of a chunk or more is given back, so that an idle client keeps little.
     pub(super) async fn write_out(
         &mut self,
         limit: Option<Duration>,
@@ -78,13 +81,17 @@ where
         {
             self.most_out = self.most_out.max(self.out.capacity());
         }
+        let goes_on = self.out.len() >= FLUSH_AT;
         for chunk in self.out.chunks(FLUSH_AT) {
             within(limit, setting, self.stream.write_all(chunk)).await?;
         }
         self.out.clear();
         within(limit, setting, self.stream.flush()).await?;
-        if self.out.capacity() > FLUSH_AT {
-            self.out = BytesMut::new();
+        let room = self.out.capacity();
+        if room > FLUSH_AT || (room == FLUSH_AT && !goes_on) {
+            // The new one is made before the old one is freed: the other way round the allocator tends to give the memory
+            // back to the system and ask for it again, for every chunk.
+            self.out = BytesMut::with_capacity(if goes_on { FLUSH_AT } else { 0 });
         }
         Ok(())
     }

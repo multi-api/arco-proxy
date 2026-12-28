@@ -486,3 +486,19 @@ async fn an_idle_connection_keeps_little() {
         }
     }
 }
+
+/// While a result runs its buffer is not allocated anew for each chunk, and nothing of it stays when the result is over.
+#[tokio::test]
+async fn a_result_keeps_one_chunk_while_it_runs() {
+    let end = [&command_complete("SELECT 1")[..], &ready_for_query(b'I')].concat();
+    let mut session = answered_with(false, end).await;
+    for len in [FLUSH_AT, 2 * FLUSH_AT] {
+        session.out.extend_from_slice(&vec![b'x'; len]);
+        session.write_out(None, "").await.unwrap();
+        assert!(session.out.is_empty());
+        assert_eq!(session.out.capacity(), FLUSH_AT, "after {len} bytes");
+    }
+    session.out.extend_from_slice(b"the end");
+    session.write_out(None, "").await.unwrap();
+    assert_eq!(session.out.capacity(), 0);
+}
