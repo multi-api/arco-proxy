@@ -18,8 +18,8 @@ impl Connector for UpstreamConnector {
         conn.is_usable()
     }
 
-    fn close(conn: ServerConn) {
-        conn.close();
+    fn close(conn: ServerConn, goodbye: bool) -> impl Future<Output = ()> + Send + 'static {
+        conn.close(goodbye)
     }
 
     fn backend_pid(conn: &ServerConn) -> i32 {

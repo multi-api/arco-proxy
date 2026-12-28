@@ -8,6 +8,9 @@
 //! Hand-off to waiters goes through one-shot channels. If the waiting future is dropped (client gone, timeout), the
 //! [`Waiting`] guard takes back whatever was sent to it and returns it, so no slot, budget unit or connection leaks.
 //!
+//! A connection that is closed keeps its place, in every count, until the server has let go of it, so that the server
+//! never has more of them than the limits say: see [`CLOSE_LIMIT`]. Nobody waits for that but a task of its own.
+//!
 //! # Changes while the proxy runs
 //!
 //! [`Registry::apply`] puts another configuration in force, one pool at a time. What a pool is at the moment is its
@@ -35,6 +38,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -47,13 +51,16 @@ use crate::secret::Secret;
 use crate::server::{IN_HOT_STANDBY, ServerError};
 use crate::stats;
 
-use books::{Entry, Load, PoolState, Seat, Shared, UpstreamState, lock};
+use books::{Closing, Entry, Load, PoolState, Seat, Shared, UpstreamState, lock};
 pub use checkout::Checkout;
 #[cfg(doc)]
 use checkout::Waiting;
 pub(crate) use registry::DERIVING_FAILED;
 pub use registry::Registry;
 use registry::{Place, Unsettled, pool_fields};
+
+/// How long a server gets to let go of a connection that the proxy closes. Past it the place is free all the same.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 /// The settings of the node that concern server connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,10 +97,13 @@ pub trait Connector: Send + Sync + 'static {
         true
     }
 
-    /// Closes a healthy connection the pool no longer wants (expired, superseded or given up to another pool). Must
-    /// not wait. A discarded connection is just dropped.
-    fn close(conn: Self::Conn) {
+    /// Ends a connection, before it returns and without waiting. `goodbye`: it works and the pool no longer wants it
+    /// (expired, superseded or given up to another pool), so the server is to be told; else it was discarded. The future
+    /// ends when the server has let go of the connection, and is dropped if that takes too long. It is asked at once: if
+    /// the connection was lost, it is to be ready then.
+    fn close(conn: Self::Conn, _goodbye: bool) -> impl Future<Output = ()> + Send + 'static {
         drop(conn);
+        std::future::ready(())
     }
 
     /// The process id of the server's backend, for snapshots.
@@ -146,7 +156,7 @@ impl std::error::Error for CheckoutError {
     }
 }
 
-/// Snapshot of a pool. `active` counts every connection that is not idle, including one being opened.
+/// Snapshot of a pool. `active` counts every connection that is not idle, including one being opened or closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolStats {
     pub idle: usize,
@@ -200,11 +210,62 @@ pub struct Pool<C: Connector> {
     server_params: Mutex<Option<ServerParams>>,
 }
 
-/// Closes healthy connections; never call it with the lock held.
-fn close_all<C: Connector>(entries: impl IntoIterator<Item = Entry<C::Conn>>) {
-    for e in entries {
-        C::close(e.conn);
+/// The place of a connection that is being closed. Dropping it, after the connection, gives the place to whoever waits.
+struct Leaving<C: Connector> {
+    seat: Seat<C::Conn>,
+    yielded: bool,
+    /// Keeps the connection in snapshots until then.
+    _server: Arc<stats::Server>,
+}
+
+impl<C: Connector> Drop for Leaving<C> {
+    fn drop(&mut self) {
+        let evicted = lock(&self.seat.upstream).let_go(self.seat.id, self.yielded);
+        close_all::<C>(evicted);
     }
+}
+
+/// [`close_one`] for each.
+fn close_all<C: Connector>(closing: impl IntoIterator<Item = Closing<C::Conn>>) {
+    for c in closing {
+        close_one::<C>(c);
+    }
+}
+
+/// Closes a connection and frees its place when the server has let go of it, or after [`CLOSE_LIMIT`]. Waits for
+/// neither: that is left to a task, unless the connection is gone already. There are never more such tasks than places.
+/// Never call it with the lock held.
+fn close_one<C: Connector>(closing: Closing<C::Conn>) {
+    let Closing {
+        entry,
+        seat,
+        goodbye,
+        yielded,
+    } = closing;
+    let counters = entry.counters;
+    let leaving = Leaving::<C> {
+        seat,
+        yielded,
+        _server: entry.server,
+    };
+    let deadline = Instant::now() + CLOSE_LIMIT;
+    let mut gone = Box::pin(C::close(entry.conn, goodbye));
+    let polled = gone.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    let rt = tokio::runtime::Handle::try_current();
+    let (true, Ok(rt)) = (polled.is_pending(), rt) else {
+        drop(gone);
+        drop(leaving);
+        return;
+    };
+    rt.spawn(async move {
+        let in_time = tokio::time::timeout_at(deadline, &mut gone).await.is_ok();
+        // The socket first.
+        drop(gone);
+        if !in_time {
+            counters.server_close_timeouts.inc();
+        }
+        drop(leaving);
+    });
 }
 
 impl<C: Connector> Pool<C> {
@@ -316,13 +377,14 @@ impl<C: Connector> Pool<C> {
         })
     }
 
-    /// The connections in use or being opened, and the idle ones: [`Self::stats`] without a walk through the queue.
-    pub(crate) fn connections(&self) -> (usize, usize) {
+    /// The connections in use or being opened, the idle ones and those being closed.
+    pub(crate) fn connections(&self) -> (usize, usize, usize) {
+        let count = |load: Load, idle| (load.units - load.closing - idle, idle, load.closing);
         self.with_books(|st, i, _| {
             let p = &st.pools[i];
-            (p.load.borrow().units - p.idle.len(), p.idle.len())
+            count(*p.load.borrow(), p.idle.len())
         })
-        .unwrap_or_else(|| (self.load.borrow().units, 0))
+        .unwrap_or_else(|| count(*self.load.borrow(), 0))
     }
 
     pub(crate) fn counters(&self) -> &Arc<stats::Pool> {
@@ -427,16 +489,12 @@ impl<C: Connector> Pool<C> {
             let mut keep = Vec::new();
             for e in std::mem::take(&mut st.pools[i].idle) {
                 if is_expired(settings, &e, now) {
-                    st.free_one(i);
-                    closing.push(e);
+                    closing.push(st.begin_close(i, e, true));
                 } else {
                     keep.push(e);
                 }
             }
             st.pools[i].idle = keep;
-            if !closing.is_empty() {
-                closing.extend(st.redistribute());
-            }
             let idle = st.pools[i].idle.iter();
             let next = idle.map(|e| expiry(settings, e)).min();
             if next.is_none() {
@@ -506,10 +564,10 @@ impl<C: Connector> Pool<C> {
 
     /// Stops serving: checkouts wait in the queue (and time out there as any), idle connections are closed, and so are
     /// the others when they are returned. Ends when no connection of this (database, user) is open, not even one being
-    /// opened for a checkout from before, so that the upstream can be restarted or replaced; or when the pool is
-    /// resumed meanwhile. If the pool was removed and added again, what its former self still has out counts. A pool that
-    /// is removed serves nobody anyway: this then only waits for its connections. Does nothing until it is awaited; if
-    /// it is dropped then, the pool stays paused.
+    /// opened for a checkout from before or one the server has yet to let go of, so that the upstream can be restarted
+    /// or replaced; or when the pool is resumed meanwhile. If the pool was removed and added again, what its former
+    /// self still has out counts. A pool that is removed serves nobody anyway: this then only waits for its
+    /// connections. Does nothing until it is awaited; if it is dropped then, the pool stays paused.
     pub async fn pause(&self) {
         self.begin_pause();
         self.until_drained().await;

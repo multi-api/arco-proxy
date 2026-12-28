@@ -69,8 +69,8 @@ async fn write_timeout_discards_the_connection_and_closes_the_session() {
     let (stalled, session) = stalled_client(&shared, query.as_bytes()).await;
     assert_cut(stalled, session, CLIENT_WRITE_TIMEOUT).await;
     assert!(start.elapsed() >= limit);
-    let stats = pool.stats();
-    assert_eq!((stats.active, stats.idle), (0, 0), "never returned");
+    let (active, idle, _closing) = pool.connections();
+    assert_eq!((active, idle), (0, 0), "never returned");
     assert_eq!(shared.clients(), 0);
     second_client_query(&shared).await;
     let queries = log.lock().unwrap().clone();

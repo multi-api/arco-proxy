@@ -6,8 +6,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::books::{Entry, Grant, Seat, lock};
-use super::{CheckoutError, Connector, Pool, close_all, is_expired};
+use super::books::{Closing, Entry, Grant, Seat, lock};
+use super::{CheckoutError, Connector, Pool, close_all, close_one, is_expired};
 
 /// A reserved slot and budget unit for a connection being opened. Dropping it returns both.
 struct SlotGuard<C: Connector> {
@@ -75,8 +75,24 @@ impl<C: Connector> Drop for Waiting<C> {
 /// How an attempt to open a connection ended.
 enum Opened<C: Connector> {
     Conn(Checkout<C>),
-    /// The pool changed since the attempt began: what it led to does not count, and the slot is left.
-    Superseded(SlotGuard<C>),
+    /// The pool changed since the attempt began: what it led to does not count.
+    Superseded(Unfit<C>),
+}
+
+/// What a checkout got before the pool changed.
+enum Unfit<C: Connector> {
+    Slot(SlotGuard<C>),
+    Conn(Checkout<C>),
+}
+
+impl<C: Connector> Unfit<C> {
+    /// Returns the place: at once, or when the server has let go of the connection.
+    fn give_up(self) {
+        match self {
+            Self::Slot(slot) => drop(slot),
+            Self::Conn(conn) => conn.close(),
+        }
+    }
 }
 
 impl<C: Connector> Pool<C> {
@@ -142,8 +158,8 @@ impl<C: Connector> Pool<C> {
                         }
                         // The pool changed after this was sent.
                         Grant::Conn(e, seat) => {
-                            C::close(e.conn);
-                            step = self.queue_again(SlotGuard::new(self, seat), ticket);
+                            let unfit = Unfit::Conn(self.checked_out(e, seat, now));
+                            step = self.queue_again(unfit, ticket);
                             continue;
                         }
                         Grant::Slot(seat) => SlotGuard::new(self, seat),
@@ -152,7 +168,7 @@ impl<C: Connector> Pool<C> {
             };
             match self.open(slot, deadline).await? {
                 Opened::Conn(conn) => return Ok(conn),
-                Opened::Superseded(slot) => step = self.queue_again(slot, ticket),
+                Opened::Superseded(unfit) => step = self.queue_again(unfit, ticket),
             }
         }
     }
@@ -173,7 +189,7 @@ impl<C: Connector> Pool<C> {
         let mut changes = self.setup.subscribe();
         let setup = changes.borrow_and_update().clone();
         if setup.retired || setup.seat != slot.seat {
-            return Ok(Opened::Superseded(slot));
+            return Ok(Opened::Superseded(Unfit::Slot(slot)));
         }
         let superseded = async {
             let _ = changes.wait_for(|s| s.epoch != setup.epoch).await;
@@ -182,7 +198,7 @@ impl<C: Connector> Pool<C> {
         let connect = connector.connect(&setup.upstream, &setup.pool, self.settings());
         let opened = tokio::select! {
             biased;
-            _ = superseded => return Ok(Opened::Superseded(slot)),
+            _ = superseded => return Ok(Opened::Superseded(Unfit::Slot(slot))),
             opened = tokio::time::timeout_at(deadline, connect) => opened,
         };
         let Ok(result) = opened else {
@@ -194,6 +210,7 @@ impl<C: Connector> Pool<C> {
         let now = Instant::now();
         let opened = result.map(|conn| Entry {
             server: self.opened(&conn, now),
+            counters: self.counters.clone(),
             conn,
             created: now,
             released: now,
@@ -208,10 +225,10 @@ impl<C: Connector> Pool<C> {
                 Ok(Opened::Conn(self.checked_out(entry, seat, now)))
             }
             Ok(entry) => {
-                C::close(entry.conn);
-                Ok(Opened::Superseded(slot))
+                let conn = self.checked_out(entry, slot.disarm(), now);
+                Ok(Opened::Superseded(Unfit::Conn(conn)))
             }
-            Err(_) if !current => Ok(Opened::Superseded(slot)),
+            Err(_) if !current => Ok(Opened::Superseded(Unfit::Slot(slot))),
             Err(e) => Err(CheckoutError::Connect(e)),
         }
     }
@@ -225,17 +242,11 @@ impl<C: Connector> Pool<C> {
             let mut found = None;
             while let Some(e) = st.pools[i].idle.pop() {
                 if is_expired(settings, &e, now) {
-                    st.free_one(i);
-                    closing.push(e);
+                    closing.push(st.begin_close(i, e, true));
                 } else {
                     found = Some(e);
                     break;
                 }
-            }
-            if !closing.is_empty() {
-                // Budget freed by expired entries goes through the normal round-robin before this checkout
-                // decides, so it cannot jump ahead of pools that were already waiting.
-                closing.extend(st.redistribute());
             }
             if let Some(e) = found {
                 Step::Ready(e, st.seat(i), now)
@@ -255,15 +266,15 @@ impl<C: Connector> Pool<C> {
         step.unwrap_or(Step::Removed)
     }
 
-    /// Gives up `slot`, whose connection cannot be used because the pool changed, and queues again: ahead of
-    /// those that began after this checkout.
-    fn queue_again(&self, slot: SlotGuard<C>, ticket: u64) -> Step<C::Conn> {
+    /// Gives up `unfit`, which cannot be used because the pool changed, and queues again: ahead of those that began after
+    /// this checkout.
+    fn queue_again(&self, unfit: Unfit<C>, ticket: u64) -> Step<C::Conn> {
         let queued = self.with_books(|st, i, _| {
             let rx = st.enqueue(i, ticket);
             (rx, st.redistribute())
         });
         // After queueing, so that a unit that goes back to this pool finds this checkout.
-        drop(slot);
+        unfit.give_up();
         match queued {
             Some((rx, evicted)) => {
                 close_all::<C>(evicted);
@@ -288,7 +299,7 @@ impl<C: Connector> Pool<C> {
         }
     }
 
-    /// Frees a slot and budget unit and offers the budget to waiting pools.
+    /// Frees a slot and budget unit that no connection has and offers the budget to waiting pools.
     fn free_slot(&self, seat: &Seat<C::Conn>) {
         let evicted = {
             let mut st = lock(&seat.upstream);
@@ -306,27 +317,23 @@ impl<C: Connector> Pool<C> {
     fn give_back(self: &Arc<Self>, mut entry: Entry<C::Conn>, seat: &Seat<C::Conn>, now: Instant) {
         if !C::belongs_to(&entry.conn, &self.key) {
             // Not this pool's connection (swapped through DerefMut): same as discard.
-            drop(entry);
-            self.free_slot(seat);
-            return;
+            return take_out::<C>(entry, seat, false);
         }
         entry.server.has_statements(C::statements(&entry.conn));
         let lifetime = self.settings().lifetime;
-        let mut closing = Vec::new();
+        let mut closing = None;
         let mut start_reaper = false;
         {
             let mut st = lock(&seat.upstream);
             let i = st.index(seat.id);
             if entry.created + lifetime <= now || st.is_unwanted(i, entry.epoch) {
-                st.free_one(i);
-                closing.push(entry);
-                closing.extend(st.redistribute());
-                st.leave(i);
+                closing = Some(st.begin_close(i, entry, true));
             } else if st.should_yield(i) {
                 // Another pool is starved of budget: give this unit back instead of keeping it.
-                st.yield_unit(i);
-                closing.push(entry);
-                closing.extend(st.rebalance());
+                closing = Some(Closing {
+                    yielded: true,
+                    ..st.begin_close(i, entry, true)
+                });
             } else {
                 entry.released = now;
                 if let Some(e) = st.hand_conn(i, entry) {
@@ -345,6 +352,16 @@ impl<C: Connector> Pool<C> {
             self.spawn_reaper();
         }
     }
+}
+
+/// Closes a connection that is checked out in `seat`.
+fn take_out<C: Connector>(entry: Entry<C::Conn>, seat: &Seat<C::Conn>, goodbye: bool) {
+    let closing = {
+        let mut st = lock(&seat.upstream);
+        let i = st.index(seat.id);
+        st.begin_close(i, entry, goodbye)
+    };
+    close_one::<C>(closing);
 }
 
 enum Step<T> {
@@ -392,14 +409,14 @@ impl<C: Connector> Checkout<C> {
         now
     }
 
-    /// Closes the connection and frees its slot and upstream budget.
+    /// Closes the connection. Its slot and upstream budget are free once the server has let go of it, which this does not
+    /// wait for.
     pub fn discard(self) {}
 
     /// [`Self::discard`], but the server is told, as for a connection the pool closes.
     pub(crate) fn close(mut self) {
         if let Some(entry) = self.entry.take() {
-            C::close(entry.conn);
-            self.pool.free_slot(&self.seat);
+            take_out::<C>(entry, &self.seat, true);
         }
     }
 }
@@ -407,8 +424,7 @@ impl<C: Connector> Checkout<C> {
 impl<C: Connector> Drop for Checkout<C> {
     fn drop(&mut self) {
         if let Some(entry) = self.entry.take() {
-            drop(entry);
-            self.pool.free_slot(&self.seat);
+            take_out::<C>(entry, &self.seat, false);
         }
     }
 }

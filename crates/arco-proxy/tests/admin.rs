@@ -199,6 +199,7 @@ async fn show_pools_lists_every_pool() {
             "cl_idle",
             "sv_active",
             "sv_idle",
+            "sv_closing",
             "maxwait_us",
             "memory_bytes"
         ]
@@ -206,8 +207,12 @@ async fn show_pools_lists_every_pool() {
     assert_eq!(
         rows,
         [
-            [a, a, "main", "2", "f", "1", "0", "1", "1", "1", "0", "0"],
-            [b, b, "main", "2", "f", "0", "0", "0", "0", "0", "0", "0"],
+            [
+                a, a, "main", "2", "f", "1", "0", "1", "1", "1", "0", "0", "0"
+            ],
+            [
+                b, b, "main", "2", "f", "0", "0", "0", "0", "0", "0", "0", "0"
+            ],
         ]
     );
 
@@ -217,7 +222,7 @@ async fn show_pools_lists_every_pool() {
     waiter.send_query("select 1").await;
     eventually("a waiter with its time", async || {
         let (_, rows) = show(&c, "SHOW POOLS").await;
-        rows[0][6] == "1" && rows[0][10].parse::<u64>().unwrap() > 0
+        rows[0][6] == "1" && rows[0][11].parse::<u64>().unwrap() > 0
     })
     .await;
 }

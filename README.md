@@ -178,6 +178,10 @@ sets the level of the log.
   and 15 stay for the others; it takes four such tenants to hold all 20.
 - **`max_clients` is one count for the whole node**, with no limit per pool: one tenant can take every client place, and
   the logins of all others are then refused with `53300`.
+- **A connection the proxy closes keeps its place until PostgreSQL has let go of it**, so that PostgreSQL never has more
+  of them than the limits say. That takes a few milliseconds. A server that has not let go after 1 second is not waited
+  for any longer: the place is given away, and `arco_proxy_server_close_timeouts_total` counts it. An opening that is
+  given up before the login has ended gives its place back at once.
 - A client that finds no free server connection waits, in order of arrival, for at most `query_wait_timeout`, and then
   gets `53300`. A full pool never closes or bans itself.
 - **`query_wait_timeout` bounds the whole wait**, the opening of a new connection included. A client waiting for an
@@ -448,9 +452,9 @@ psql -h /run/arco-proxy -p 6432 -U arco arco -c 'SHOW POOLS'
 
 | Command | What it does |
 |---|---|
-| `SHOW POOLS` | One row per pool: `database`, `user`, `upstream`, `pool_size`, `paused`; clients that hold a server connection, wait for one, or neither (`cl_active`, `cl_waiting`, `cl_idle`); server connections in use or being opened, and free (`sv_active`, `sv_idle`); `maxwait_us`, how long the client that waits longest has waited, in microseconds; `memory_bytes`, what its clients have of `memory_limit` |
+| `SHOW POOLS` | One row per pool: `database`, `user`, `upstream`, `pool_size`, `paused`; clients that hold a server connection, wait for one, or neither (`cl_active`, `cl_waiting`, `cl_idle`); server connections in use or being opened, free, and closed by the proxy but not yet by PostgreSQL (`sv_active`, `sv_idle`, `sv_closing`); `maxwait_us`, how long the client that waits longest has waited, in microseconds; `memory_bytes`, what its clients have of `memory_limit` |
 | `SHOW CLIENTS` | One row per logged-in client: `pid` (the one it was given for cancel requests; no process has it), `database`, `user`, `source`, `state` (`idle`, `active`, `waiting`, `in_transaction`), `connected_seconds`, `state_seconds`, `tls` |
-| `SHOW SERVERS` | One row per open server connection: `database`, `user`, `backend_pid`, `state` (`idle`, `active`), `age_seconds`, `idle_seconds`, `statements` (prepared ones the proxy keeps on it) |
+| `SHOW SERVERS` | One row per open server connection: `database`, `user`, `backend_pid`, `state` (`idle`, `active`, `closing`: closed by the proxy but not yet by PostgreSQL), `age_seconds`, `idle_seconds`, `statements` (prepared ones the proxy keeps on it) |
 | `SHOW STATS` | Counters since the start, one row per pool and a last one for the node, whose `database` and `user` are empty. See below |
 | `SHOW CONFIG` | `key` and `value` of every setting in force, except that passwords, certificates and keys are left out; `node.tls` and `ca_file` say `true` if there is one. A timeout of `0s` is off. Then `config_generation` (1 at the start, one more for each reload) and `config_error`, why the last reload was refused (empty if it was not) |
 | `SHOW VERSION`, `SHOW HELP` | The version, and the list of commands |
@@ -468,6 +472,7 @@ The columns of `SHOW STATS`:
 - pools only: `transactions_total`, `queries_total`, `bytes_received_total`, `bytes_sent_total` (from and to clients),
   `waits_total` and `wait_us_total` (how often a server connection was asked for, and the time that took in all),
   `wait_timeouts_total`, `server_connects_total`, `server_connect_errors_total`, `server_lost_total`,
+  `server_close_timeouts_total`,
   `client_timeouts_write_total`, `client_timeouts_idle_in_transaction_total`, `client_timeouts_idle_session_total`,
   `client_timeouts_message_total`,
   `stale_statements_total`, `reprepared_total`, `cancels_total`.
@@ -549,7 +554,7 @@ are gauges.
 | `arco_proxy_memory_used`, `arco_proxy_memory_limit` | Bytes of client data counted (see [Memory](#memory)), and the setting |
 | `arco_proxy_config_generation` | The number of the configuration in force: 1 is the one read at the start |
 | `arco_proxy_config_error` | 1 if the last reload was refused, else 0. The reason is in `/status` and in the log |
-| `arco_proxy_servers{upstream}`, `arco_proxy_upstream_max{upstream}` | Connections open or being opened to the upstream, all its pools together, and the setting |
+| `arco_proxy_servers{upstream}`, `arco_proxy_upstream_max{upstream}` | Connections open, being opened or being closed to the upstream, all its pools together, and the setting |
 | `arco_proxy_refused_total{reason}` | Connections refused: `max_clients`, `max_unauthenticated`, `tls_required`, `protocol` |
 | `arco_proxy_login_failures_unknown_total`, `arco_proxy_login_limited_unknown_total` | Failed logins, and logins refused after too many of them, for a database and user that have no pool |
 | `arco_proxy_startup_timeouts_total` | Connections that did not finish authentication within `startup_timeout` |
@@ -564,7 +569,7 @@ Metrics of each pool, with the labels `database`, `user` and `upstream`:
 | `arco_proxy_pool_size`, `arco_proxy_paused` | The setting, and 1 while the pool is paused |
 | `arco_proxy_clients_active`, `arco_proxy_clients_waiting`, `arco_proxy_clients_idle` | Clients that hold a server connection, wait for one (queued, or having one opened), or neither |
 | `arco_proxy_oldest_wait_seconds` | How long the client that has waited longest for a server connection has waited so far; 0 if none waits. The first thing to look at in a spike |
-| `arco_proxy_servers_active`, `arco_proxy_servers_idle` | Server connections in use or being opened, and free |
+| `arco_proxy_servers_active`, `arco_proxy_servers_idle`, `arco_proxy_servers_closing` | Server connections in use or being opened, free, and closed by the proxy but not yet by PostgreSQL. All of them count against the limits |
 | `arco_proxy_oldest_transaction_seconds` | How long the client that has held a server connection longest has had it; 0 if none is held |
 | `arco_proxy_pool_memory_bytes` | Bytes the pool's clients have reserved against `memory_limit`; at most half of it (see [Memory](#memory)) |
 | `arco_proxy_transactions_total`, `arco_proxy_queries_total` | Transactions ended, and queries forwarded to a server |
@@ -574,6 +579,7 @@ Metrics of each pool, with the labels `database`, `user` and `upstream`:
 | `arco_proxy_server_connects_total` | Server connections opened |
 | `arco_proxy_server_connect_errors_total` | Attempts to open one that failed. **Not by itself proof that the upstream is down**: an attempt given up at `query_wait_timeout` counts too, and when a pool is saturated that can be a client that got its turn with almost no time left. The log has no `server_connect_failed` for such an attempt, only the client's `query_wait_timeout` |
 | `arco_proxy_server_lost_total` | Server connections closed because they broke, could no longer be trusted, or sent a message larger than `max_server_message`, while a client was using them. The log has the reason |
+| `arco_proxy_server_close_timeouts_total` | Server connections that PostgreSQL had not let go of 1 second after the proxy closed them, as when a long statement goes on running there. Their places were given away, so for a while PostgreSQL could have more connections than `upstream_max` |
 | `arco_proxy_login_failures_total`, `arco_proxy_login_limited_total` | Wrong passwords, and logins refused after too many of them |
 | `arco_proxy_client_timeouts_total{kind}` | Clients closed by a timeout: `write`, `idle_in_transaction`, `idle_session`, `message` (a long message took too long to arrive) |
 | `arco_proxy_stale_statements_total`, `arco_proxy_reprepared_total` | Prepared statements a server refused after a schema change, and batches repeated because of it unseen by the client |
@@ -592,7 +598,8 @@ running at that moment, a `COMMIT` included, may still complete there). A second
 is ignored meanwhile. While the proxy is still starting, `SIGTERM` or `SIGINT` ends it at once, also with code 0.
 
 A client that was told to go and does not close its connection (a suspended Lambda) is waited for up to 1 second, so that
-it does not lose the end of its last reply.
+it does not lose the end of its last reply. PostgreSQL is told that the connections end; the proxy exits without waiting
+until it has let go of them.
 
 ## Logs
 

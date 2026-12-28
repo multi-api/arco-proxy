@@ -193,7 +193,7 @@ const poolsTable = new Table(byId("pools"), Infinity, [
   }),
 ]);
 
-const STATES = { idle: "Idle", active: "Active", waiting: "Waiting", in_transaction: "In transaction" };
+const STATES = { idle: "Idle", active: "Active", closing: "Closing", waiting: "Waiting", in_transaction: "In transaction" };
 const stateColumn = words("State", (row) => STATES[row.state] || row.state, {
   short: true,
   mark: (row) => (row.state === "waiting" ? "warn" : ""),
@@ -271,12 +271,14 @@ function showUpstreams(upstreams, pools) {
     ...upstreams.map((upstream) => {
       const mine = pools.filter((pool) => pool.upstream === upstream.name);
       const sum = (field) => mine.reduce((total, pool) => total + pool[field], 0);
-      // What is open beyond the idle ones is in use, whichever pool it belongs to by now.
+      // What is open beyond the idle and closing ones is in use, whichever pool it belongs to by now.
       const idle = Math.min(sum("servers_idle"), upstream.servers);
-      const busy = upstream.servers - idle;
+      const taken = upstream.servers - idle;
+      const closing = Math.min(sum("servers_closing"), taken);
       const waiting = sum("clients_waiting");
-      const [strip, each] = slots(busy, idle, upstream.upstream_max);
-      const text = `${count(busy)} in use, ${count(idle)} idle, at most ${count(upstream.upstream_max)}.`;
+      const [strip, each] = slots(taken, idle, upstream.upstream_max);
+      const leaving = closing > 0 ? `, ${count(closing)} closing` : "";
+      const text = `${count(taken - closing)} in use, ${count(idle)} idle${leaving}, at most ${count(upstream.upstream_max)}.`;
       const line = element("p", "", text);
       if (each > 1) line.append(` Each square is ${count(each)} connections.`);
       if (waiting > 0) line.append(" ", element("strong", "warn", `${some(waiting, "client is", "clients are")} waiting.`));

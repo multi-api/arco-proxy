@@ -1,4 +1,5 @@
 mod checkout;
+mod closing;
 mod reload;
 mod sharing;
 
@@ -8,7 +9,7 @@ use crate::config::ConfigError;
 use crate::config::{Config, NodeConfig, PoolConfig, PoolKey, Upstream, UpstreamTls};
 use crate::secret::Secret;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
@@ -24,6 +25,7 @@ struct FakeConn {
     a_drops: Arc<AtomicUsize>,
     dead: Arc<Mutex<Vec<usize>>>,
     closes: Arc<AtomicUsize>,
+    lingers: Arc<AtomicU64>,
 }
 
 impl Drop for FakeConn {
@@ -42,11 +44,18 @@ struct Fake {
     a_drops: Arc<AtomicUsize>,
     fail: Arc<AtomicBool>,
     gate: Option<Arc<Notify>>,
-    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    delay_ms: Arc<AtomicU64>,
+    /// How long the server takes to let go of a connection that is closed, in ms.
+    lingers: Arc<AtomicU64>,
     /// Ids of the connections that died.
     dead: Arc<Mutex<Vec<usize>>>,
     /// Connections closed on purpose (each is a drop as well).
     closes: Arc<AtomicUsize>,
+    /// The most connections that were open at once, those the server had yet to let go of included: of all pools, and of
+    /// `a`.
+    peak: Arc<AtomicUsize>,
+    a_opens: Arc<AtomicUsize>,
+    a_peak: Arc<AtomicUsize>,
 }
 
 impl Connector for Fake {
@@ -57,8 +66,17 @@ impl Connector for Fake {
     fn is_usable(conn: &mut FakeConn) -> bool {
         !conn.dead.lock().unwrap().contains(&conn.id)
     }
-    fn close(conn: FakeConn) {
-        conn.closes.fetch_add(1, SeqCst);
+    fn close(conn: FakeConn, goodbye: bool) -> impl Future<Output = ()> + Send + 'static {
+        if goodbye {
+            conn.closes.fetch_add(1, SeqCst);
+        }
+        let lingers = conn.lingers.load(SeqCst);
+        async move {
+            if lingers > 0 {
+                tokio::time::sleep(Duration::from_millis(lingers)).await;
+            }
+            drop(conn);
+        }
     }
     async fn connect(
         &self,
@@ -77,6 +95,12 @@ impl Connector for Fake {
             return Err(ServerError::Timeout);
         }
         let id = self.opens.fetch_add(1, SeqCst);
+        self.peak.fetch_max(self.live(), SeqCst);
+        if pool.key.database == "a" {
+            let opened = self.a_opens.fetch_add(1, SeqCst) + 1;
+            let live = opened - self.a_drops.load(SeqCst);
+            self.a_peak.fetch_max(live, SeqCst);
+        }
         Ok(FakeConn {
             id,
             key: pool.key.clone(),
@@ -91,6 +115,7 @@ impl Connector for Fake {
             a_drops: self.a_drops.clone(),
             dead: self.dead.clone(),
             closes: self.closes.clone(),
+            lingers: self.lingers.clone(),
         })
     }
 }
@@ -256,7 +281,13 @@ fn waiter<T>(ticket: u64, tx: oneshot::Sender<Grant<T>>) -> Waiter<T> {
 
 fn load_of(units: usize) -> Arc<watch::Sender<Load>> {
     let paused = false;
-    Arc::new(watch::Sender::new(Load { units, paused }))
+    let closing = 0;
+    let load = Load {
+        units,
+        closing,
+        paused,
+    };
+    Arc::new(watch::Sender::new(load))
 }
 
 fn stats(idle: usize, active: usize, waiting: usize) -> PoolStats {

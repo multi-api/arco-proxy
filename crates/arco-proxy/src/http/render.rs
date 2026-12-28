@@ -100,6 +100,7 @@ object!(PoolSnapshot {
     clients_idle,
     servers_active,
     servers_idle,
+    servers_closing,
     transactions_total,
     queries_total,
     bytes_received_total,
@@ -109,6 +110,7 @@ object!(PoolSnapshot {
     server_connects_total,
     server_connect_errors_total,
     server_lost_total,
+    server_close_timeouts_total,
     login_failures_total,
     login_limited_total,
     client_timeouts_total,
@@ -368,7 +370,7 @@ pub fn metrics(snapshot: &Snapshot) -> String {
     m.family(
         "servers",
         "gauge",
-        "Connections open or being opened to the upstream, all its pools together.",
+        "Connections open, being opened or being closed to the upstream, all its pools together.",
     );
     for upstream in &node.upstreams {
         m.sample(
@@ -427,6 +429,12 @@ pub fn metrics(snapshot: &Snapshot) -> String {
         "gauge",
         "Server connections open and free.",
         |p| p.servers_idle,
+    );
+    m.pools(
+        "servers_closing",
+        "gauge",
+        "Server connections the proxy has closed and the server has yet to let go of; they keep their places meanwhile.",
+        |p| p.servers_closing,
     );
     m.pools(
         "oldest_transaction_seconds",
@@ -495,6 +503,12 @@ pub fn metrics(snapshot: &Snapshot) -> String {
         "counter",
         "Server connections closed because they broke or could no longer be trusted while a client was using them.",
         |p| p.server_lost_total,
+    );
+    m.pools(
+        "server_close_timeouts_total",
+        "counter",
+        "Server connections the server had not let go of 1 second after the proxy closed them.",
+        |p| p.server_close_timeouts_total,
     );
     m.pools(
         "login_failures_total",

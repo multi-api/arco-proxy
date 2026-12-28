@@ -396,3 +396,41 @@ async fn a_snapshot_describes_node_and_clients_without_secrets() {
         );
     }
 }
+
+/// A connection the proxy has closed and the server has not is neither idle nor in use, and is counted until its time is
+/// over.
+#[tokio::test]
+async fn a_connection_being_closed_has_a_state_of_its_own() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        read_startup(&mut s).await.unwrap();
+        let mut out = BytesMut::new();
+        write_message(&mut out, b'R', &0i32.to_be_bytes());
+        out.extend_from_slice(&backend_key_data(1, &[0; 4]));
+        out.extend_from_slice(&ready_for_query(b'I'));
+        s.write_all(&out).await.unwrap();
+        // Holds its end whatever comes.
+        std::future::pending::<()>().await;
+        drop(s);
+    });
+    let shared = Shared::new(Arc::new(config(port)), UpstreamConnector);
+    let shared = Arc::new(shared.await.unwrap());
+    let (_client, _session) = logged_in(&shared).await;
+    shared.registry.close_idle();
+    let s = shared.snapshot();
+    let p = &s.pools[0];
+    let counts = (p.servers_active, p.servers_idle, p.servers_closing);
+    assert_eq!(counts, (0, 0, 1));
+    let row = &s.servers[0];
+    assert_eq!((row.state, row.idle_seconds), (ServerState::Closing, 0.0));
+    assert_eq!(row.state.name(), "closing");
+    assert_eq!(s.node.upstreams[0].servers, 1);
+    assert_eq!(p.server_close_timeouts_total, 0);
+    becomes(&shared, "given up", |s| s.node.upstreams[0].servers == 0).await;
+    let s = shared.snapshot();
+    assert_eq!((s.servers.len(), s.pools[0].servers_closing), (0, 0));
+    let p = &s.pools[0];
+    assert_eq!((p.server_close_timeouts_total, p.server_lost_total), (1, 0));
+}

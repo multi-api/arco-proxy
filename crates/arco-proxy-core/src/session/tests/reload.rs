@@ -79,7 +79,7 @@ async fn clients_of_a_removed_pool_are_closed_outside_a_transaction() {
     assert_eq!(answer(&mut busy, b"COMMIT\0").await, ("one".into(), b'I'));
     expect_removed(&mut busy).await;
     becomes(&shared, "forgotten", |s| s.pools.is_empty()).await;
-    assert_eq!(shared.snapshot().node.upstreams[0].servers, 0);
+    becomes(&shared, "let go of", |s| s.node.upstreams[0].servers == 0).await;
 }
 
 /// A pool that comes back while a client of its former self is in a transaction has one row, with the counters of

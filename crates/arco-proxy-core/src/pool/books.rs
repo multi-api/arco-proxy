@@ -19,6 +19,19 @@ pub(super) struct Entry<T> {
     pub(super) target: u64,
     /// What snapshots show of it: listed in [`Pool::servers`] until this is dropped.
     pub(super) server: Arc<stats::Server>,
+    /// Those of its pool.
+    pub(super) counters: Arc<stats::Pool>,
+}
+
+/// A connection taken out of use, for the caller to close outside the lock. Its place stays taken until that is done:
+/// see [`UpstreamState::let_go`].
+pub(super) struct Closing<T> {
+    pub(super) entry: Entry<T>,
+    pub(super) seat: Seat<T>,
+    /// Whether the server is told, as for a connection that works.
+    pub(super) goodbye: bool,
+    /// The pool gives the unit up for others, and is not to get it straight back.
+    pub(super) yielded: bool,
 }
 
 /// A pool's place in the books of an upstream. A connection or slot keeps the one it was counted in.
@@ -52,8 +65,10 @@ pub(super) enum Grant<T> {
 /// All that a pool has open, in whatever books it is counted, and whether it is paused. Kept for [`Pool::pause`].
 #[derive(Clone, Copy, Default)]
 pub(super) struct Load {
-    /// Idle + checked out + being opened.
+    /// Idle + checked out + being opened + being closed.
     pub(super) units: usize,
+    /// Those being closed.
+    pub(super) closing: usize,
     pub(super) paused: bool,
 }
 
@@ -68,8 +83,10 @@ pub(super) struct PoolState<T> {
     /// The seat's. Ascending in [`UpstreamState::pools`].
     pub(super) id: u64,
     pub(super) size: usize,
-    /// Idle + checked out + being opened, of this seat.
+    /// Idle + checked out + being opened + being closed, of this seat.
     pub(super) total: usize,
+    /// Those being closed: the server may still have them.
+    pub(super) closing: usize,
     /// Oldest first; reuse pops the newest (LIFO) so surplus connections age out. All of the present epoch.
     pub(super) idle: Vec<Entry<T>>,
     /// By ascending ticket, so in the order the checkouts began.
@@ -91,6 +108,7 @@ impl<T> PoolState<T> {
             id: 0,
             size,
             total: 0,
+            closing: 0,
             idle: Vec::new(),
             waiters: VecDeque::new(),
             reaper: false,
@@ -105,6 +123,11 @@ impl<T> PoolState<T> {
     pub(super) fn has_room(&self) -> bool {
         !self.paused && !self.closed && self.total < self.size
     }
+
+    /// What the pool will still have once those being closed are gone.
+    pub(super) fn kept(&self) -> usize {
+        self.total - self.closing
+    }
 }
 
 pub(super) struct UpstreamState<T> {
@@ -113,6 +136,8 @@ pub(super) struct UpstreamState<T> {
     pub(super) max: usize,
     /// Can be above `max` after that was lowered, until enough connections are returned.
     pub(super) used: usize,
+    /// Those of `used` that are being closed.
+    closing: usize,
     pub(super) pools: Vec<PoolState<T>>,
     next_id: u64,
     /// Round-robin position: the pool after the one that last received budget is served first.
@@ -126,6 +151,7 @@ impl<T> UpstreamState<T> {
                 me: me.clone(),
                 max,
                 used: 0,
+                closing: 0,
                 pools: Vec::new(),
                 next_id: 0,
                 cursor: 0,
@@ -200,6 +226,42 @@ impl<T> UpstreamState<T> {
         self.used -= 1;
     }
 
+    /// Takes `entry`, idle or checked out until now, out of use. Its place stays taken.
+    pub(super) fn begin_close(
+        &mut self,
+        pool: usize,
+        entry: Entry<T>,
+        goodbye: bool,
+    ) -> Closing<T> {
+        entry.server.closing();
+        self.closing += 1;
+        let p = &mut self.pools[pool];
+        p.closing += 1;
+        p.load.send_modify(|l| l.closing += 1);
+        Closing {
+            entry,
+            seat: self.seat(pool),
+            goodbye,
+            yielded: false,
+        }
+    }
+
+    /// The server has let go of a connection that was being closed: its place is free, and offered to those that wait.
+    /// Returns what is to be closed for that.
+    pub(super) fn let_go(&mut self, id: u64, yielded: bool) -> Vec<Closing<T>> {
+        let pool = self.index(id);
+        self.closing -= 1;
+        let p = &mut self.pools[pool];
+        p.closing -= 1;
+        p.load.send_modify(|l| l.closing -= 1);
+        self.free_one(pool);
+        let share = self.share();
+        self.hand_out(yielded.then_some(pool), share);
+        let evicted = self.rebalance();
+        self.leave(pool);
+        evicted
+    }
+
     pub(super) fn has_live_waiter(&mut self, pool: usize) -> bool {
         let w = &mut self.pools[pool].waiters;
         while w.front().is_some_and(|w| w.tx.is_closed()) {
@@ -230,10 +292,10 @@ impl<T> UpstreamState<T> {
     }
 
     /// Share of the budget a pool may keep when others want units: `max / D`, D being the pools that hold a
-    /// connection (idle, checked out or being opened) or have a live waiter. An idle connection keeps its pool's
-    /// claim until it expires; the waiters of a paused pool make none. Can be 0 when there are more pools than units;
-    /// "below share" then means holding fewer than one connection (see `cap`). Leftover units of an uneven split are
-    /// nobody's to take.
+    /// connection (idle, checked out, being opened or being closed) or have a live waiter. An idle connection keeps its
+    /// pool's claim until it expires; the waiters of a paused pool make none. Can be 0 when there are more pools than
+    /// units; "below share" then means holding fewer than one connection (see `cap`). Leftover units of an uneven split
+    /// are nobody's to take.
     fn share(&mut self) -> usize {
         let mut d = 0;
         for p in 0..self.pools.len() {
@@ -253,47 +315,58 @@ impl<T> UpstreamState<T> {
         }
     }
 
-    /// Whether some pool is owed a unit: the budget is exhausted and the pool has a live waiter and room, and holds
-    /// fewer than the share. Such a pool never holds more than the share, so it is never one that must give.
+    /// Whether some pool is owed a unit that no connection being closed will give: the budget is exhausted and the pool
+    /// has a live waiter and room, and holds fewer than the share. Such a pool never holds more than the share, so it is
+    /// never one that must give.
     fn someone_is_owed(&mut self, share: usize) -> bool {
-        self.used >= self.max
-            && (0..self.pools.len()).any(|p| {
-                self.pools[p].has_room()
-                    && self.pools[p].total < share.max(1)
-                    && self.has_live_waiter(p)
-            })
+        if self.used < self.max {
+            return false;
+        }
+        let coming = self.closing.saturating_sub(self.used - self.max);
+        let mut owed = 0;
+        (0..self.pools.len()).any(|p| {
+            if !self.pools[p].has_room()
+                || self.pools[p].total >= share.max(1)
+                || !self.has_live_waiter(p)
+            {
+                return false;
+            }
+            let p = &self.pools[p];
+            let lacks = share.max(1).min(p.size) - p.total;
+            let waiting = p.waiters.iter().filter(|w| !w.tx.is_closed());
+            owed += waiting.take(lacks).count();
+            owed > coming
+        })
     }
 
     /// Of the pools above the share that have an idle connection, the one that holds most.
     fn giver(&self, share: usize) -> Option<usize> {
         (0..self.pools.len())
-            .filter(|&p| !self.pools[p].idle.is_empty() && self.pools[p].total > share)
-            .max_by_key(|&p| self.pools[p].total)
+            .filter(|&p| !self.pools[p].idle.is_empty() && self.pools[p].kept() > share)
+            .max_by_key(|&p| self.pools[p].kept())
     }
 
-    /// Takes the oldest idle connection of a pool out of the books, for the caller to close outside the lock.
-    fn evict(&mut self, pool: usize) -> Entry<T> {
+    /// Takes the oldest idle connection of a pool out of use.
+    fn evict(&mut self, pool: usize) -> Closing<T> {
         let entry = self.pools[pool].idle.remove(0);
-        self.free_one(pool);
-        entry
+        self.begin_close(pool, entry, true)
     }
 
     /// [`Self::evict`] for all of them.
-    pub(super) fn evict_all(&mut self, pool: usize) -> Vec<Entry<T>> {
+    pub(super) fn evict_all(&mut self, pool: usize) -> Vec<Closing<T>> {
         let idle = std::mem::take(&mut self.pools[pool].idle);
-        for _ in &idle {
-            self.free_one(pool);
-        }
-        idle
+        idle.into_iter()
+            .map(|entry| self.begin_close(pool, entry, true))
+            .collect()
     }
 
     /// Moves units from idle connections to the pools that are owed one, as many as there are of both: each time
     /// the oldest idle connection of the pool furthest above the share. A pool at or below its share gives nothing.
-    /// Returns the connections for the caller to close outside the lock.
+    /// Returns the connections for the caller to close outside the lock; [`Self::let_go`] hands their units on.
     ///
     /// Called whenever a waiter is queued or a unit is freed, so that no waiter of a pool below the share is left
     /// behind an idle connection of a pool above it.
-    pub(super) fn rebalance(&mut self) -> Vec<Entry<T>> {
+    pub(super) fn rebalance(&mut self) -> Vec<Closing<T>> {
         let mut evicted = Vec::new();
         loop {
             let share = self.share();
@@ -304,13 +377,12 @@ impl<T> UpstreamState<T> {
                 return evicted;
             };
             evicted.push(self.evict(from));
-            self.hand_out(None, share);
         }
     }
 
     /// Offers free budget to the waiting pools, those below their share first, then settles what is still owed (see
     /// [`Self::rebalance`]).
-    pub(super) fn redistribute(&mut self) -> Vec<Entry<T>> {
+    pub(super) fn redistribute(&mut self) -> Vec<Closing<T>> {
         let share = self.share();
         self.hand_out(None, share);
         self.rebalance()
@@ -320,15 +392,15 @@ impl<T> UpstreamState<T> {
     /// taken out, for the caller to close, and what there is room for now is given to waiters. Connections in use
     /// follow as they are returned (see [`Self::is_unwanted`]). The seats of pools that left and have nothing open are
     /// forgotten.
-    pub(super) fn settle(&mut self) -> Vec<Entry<T>> {
+    pub(super) fn settle(&mut self) -> Vec<Closing<T>> {
         self.leave_all();
         let mut evicted = Vec::new();
         for p in 0..self.pools.len() {
-            while self.pools[p].total > self.pools[p].size && !self.pools[p].idle.is_empty() {
+            while self.pools[p].kept() > self.pools[p].size && !self.pools[p].idle.is_empty() {
                 evicted.push(self.evict(p));
             }
         }
-        while self.used > self.max {
+        while self.used - self.closing > self.max {
             let share = self.share();
             let Some(from) = self.giver(share) else {
                 break;
@@ -345,9 +417,9 @@ impl<T> UpstreamState<T> {
         p.epoch != epoch
             || p.closed
             || p.paused
-            || p.total > p.size
+            || p.kept() > p.size
             // Some pool is above the share as long as more is used than there is.
-            || (self.used > self.max && self.pools[pool].total > self.share())
+            || (self.used - self.closing > self.max && self.pools[pool].kept() > self.share())
     }
 
     /// Whether releasing a connection of pool `me` should give its budget unit back instead of keeping it: `me`
@@ -358,14 +430,7 @@ impl<T> UpstreamState<T> {
             return false;
         }
         let share = self.share();
-        self.pools[me].total > share && self.someone_is_owed(share)
-    }
-
-    /// Frees the unit of a yielding pool `me` and hands it to a pool below its share (never `me` first).
-    pub(super) fn yield_unit(&mut self, me: usize) {
-        let share = self.share();
-        self.free_one(me);
-        self.hand_out(Some(me), share);
+        self.pools[me].kept() > share && self.someone_is_owed(share)
     }
 
     /// Give free budget to waiting pools in round-robin order, FIFO within a pool. `skip` is a pool that just

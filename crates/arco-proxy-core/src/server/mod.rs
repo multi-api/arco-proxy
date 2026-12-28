@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use socket2::SockRef;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
 
 pub(crate) use auth::parse_any;
@@ -544,12 +544,35 @@ impl ServerConn {
         self.buf.is_empty() && !self.stream.has_pending()
     }
 
-    /// Closes a healthy connection, telling the server so with `Terminate` if the socket takes it at once. Never
-    /// waits. One that was left in the middle of a write is dropped without a word: the server would take the bytes for
+    /// Closes the connection, with `goodbye` telling the server so with `Terminate` if the socket takes it at once. Does
+    /// not wait. One that was left in the middle of a write is closed without a word: the server would take the bytes for
     /// the rest of the message.
-    pub fn close(mut self) {
-        if !self.writing {
+    ///
+    /// The future ends when the server has closed its end: PostgreSQL leaves that to the end of its process (over TLS it
+    /// says so just before, when the process has given up its place among `max_connections`). An error counts as the end.
+    /// What still comes is thrown away. It has no bound of its own; dropping it closes the socket.
+    pub fn close(mut self, goodbye: bool) -> impl Future<Output = ()> + Send + use<> {
+        if goodbye && !self.writing {
             self.stream.try_terminate();
+        }
+        // The rest of the connection is not needed for the wait.
+        let mut stream = self.stream;
+        async move {
+            let mut rest = vec![0; BY_REFERENCE];
+            let mut shut = false;
+            poll_fn(|cx| {
+                // The server sees the end of the stream, as if the socket were closed. Reading goes on meanwhile: it may
+                // take nothing before its own output is read.
+                shut = shut || Pin::new(&mut stream).poll_shutdown(cx).is_ready();
+                loop {
+                    let mut buf = ReadBuf::new(&mut rest);
+                    let read = ready!(Pin::new(&mut stream).poll_read(cx, &mut buf));
+                    if read.is_err() || buf.filled().is_empty() {
+                        return Poll::Ready(());
+                    }
+                }
+            })
+            .await;
         }
     }
 
@@ -788,7 +811,7 @@ mod tests {
     #[tokio::test]
     async fn close_says_goodbye_and_never_waits() {
         let (conn, mut server) = connected().await;
-        conn.close();
+        drop(conn.close(true));
         let mut got = Vec::new();
         server.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, [b'X', 0, 0, 0, 4]);
@@ -801,7 +824,7 @@ mod tests {
             .is_ok()
         {}
         let start = Instant::now();
-        conn.close();
+        drop(conn.close(true));
         assert!(start.elapsed() < Duration::from_millis(100));
         drop(server);
 
@@ -809,7 +832,7 @@ mod tests {
         let (mut conn, server) = connected().await;
         drop(server);
         assert!(becomes_unusable(&mut conn).await);
-        conn.close();
+        drop(conn.close(true));
     }
 
     /// After half a message, `Terminate` would be taken for its other half.
@@ -824,7 +847,7 @@ mod tests {
         let mut got = vec![0u8; 1 << 20];
         server.read_exact(&mut got).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        conn.close();
+        drop(conn.close(true));
         got.clear();
         server.read_to_end(&mut got).await.unwrap();
         assert!(got.iter().all(|b| *b == 0));
@@ -843,7 +866,7 @@ mod tests {
         assert!(first.is_some() && conn.writing);
         assert!(conn.send_or_recv(&out, &mut pos).await.unwrap().is_none());
         assert!(!conn.writing);
-        conn.close();
+        drop(conn.close(true));
         let mut got = Vec::new();
         server.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, [b'S', 0, 0, 0, 4, b'X', 0, 0, 0, 4]);

@@ -70,7 +70,7 @@ async fn a_client_that_left_is_not_counted_as_cut() {
     assert_eq!((shared.clients(), shared.clients_cut()), (0, 0));
     let server = tokio::time::timeout(Duration::from_secs(5), server).await;
     assert!(server.unwrap().unwrap().starts_with("QQ"));
-    assert_eq!(shared.snapshot().node.upstreams[0].servers, 0);
+    becomes(&shared, "let go of", |s| s.node.upstreams[0].servers == 0).await;
 }
 
 /// A cancel in flight holds up the connection, not the reply that ended the transaction.
@@ -159,5 +159,5 @@ async fn the_end_of_the_shutdown_cuts_who_is_left() {
     assert_eq!((shared.clients(), shared.clients_cut()), (0, 1));
     let server = tokio::time::timeout(Duration::from_secs(5), server).await;
     assert_eq!(server.unwrap().unwrap(), "QQX");
-    assert_eq!(shared.snapshot().node.upstreams[0].servers, 0);
+    becomes(&shared, "let go of", |s| s.node.upstreams[0].servers == 0).await;
 }

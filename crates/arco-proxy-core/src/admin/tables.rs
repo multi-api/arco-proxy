@@ -47,6 +47,7 @@ pub(super) const POOLS: Columns = {
         ("cl_idle", Int8),
         ("sv_active", Int8),
         ("sv_idle", Int8),
+        ("sv_closing", Int8),
         ("maxwait_us", Int8),
         ("memory_bytes", Int8),
     ]
@@ -64,6 +65,7 @@ pub(super) fn pool_row(p: &PoolSnapshot) -> Vec<Cell> {
         number(p.clients_idle),
         number(p.servers_active),
         number(p.servers_idle),
+        number(p.servers_closing),
         micros(p.oldest_wait_seconds),
         number(p.pool_memory_bytes),
     ]
@@ -157,6 +159,7 @@ pub(super) const STATS: Columns = {
         ("server_connects_total", Int8),
         ("server_connect_errors_total", Int8),
         ("server_lost_total", Int8),
+        ("server_close_timeouts_total", Int8),
         ("client_timeouts_write_total", Int8),
         ("client_timeouts_idle_in_transaction_total", Int8),
         ("client_timeouts_idle_session_total", Int8),
@@ -175,7 +178,7 @@ pub(super) const STATS: Columns = {
     ]
 };
 const SHARED_STATS: usize = 4;
-const POOL_STATS: usize = 17;
+const POOL_STATS: usize = 18;
 const NODE_STATS: usize = STATS.len() - SHARED_STATS - POOL_STATS;
 
 pub(super) fn pool_stats(p: &PoolSnapshot) -> Vec<Cell> {
@@ -191,6 +194,7 @@ pub(super) fn pool_stats(p: &PoolSnapshot) -> Vec<Cell> {
         number(p.server_connects_total),
         number(p.server_connect_errors_total),
         number(p.server_lost_total),
+        number(p.server_close_timeouts_total),
         write,
         in_transaction,
         session,

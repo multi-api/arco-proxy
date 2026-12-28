@@ -945,5 +945,44 @@ async fn is_usable_over_tls() {
         assert!(Instant::now() < deadline, "a dead connection looks usable");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    killer.close();
+    drop(killer.close(true));
+}
+
+/// PostgreSQL ends its side when its process has given up its place, told goodbye or not, over TLS and without. Nothing
+/// of a reply under way keeps the wait from ending.
+#[tokio::test]
+async fn close_waits_for_the_end_of_the_backend() {
+    let servers = [
+        (test_pg(), UpstreamTls::Disable),
+        (test_pg_tls(), UpstreamTls::Require),
+    ];
+    for (pg, tls) in servers {
+        let Some(pg) = pg else {
+            skipped("ARCO_TEST_PG or ARCO_TEST_PG_TLS is not set");
+            return;
+        };
+        let p = pool("postgres", "postgres", superuser_password());
+        let up = upstream(&pg, tls);
+        let connect = || ServerConn::connect(&up, &p, &[], TIMEOUT);
+        let mut watcher = connect().await.expect("connect");
+        for (goodbye, busy) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut conn = connect().await.expect("connect");
+            conn.simple("select 1").await.expect("select 1");
+            if busy {
+                // Far more than the sockets hold.
+                let sql = b"select repeat('x', 1000) from generate_series(1, 20000)\0";
+                let mut query = vec![b'Q'];
+                query.extend_from_slice(&(sql.len() as u32 + 4).to_be_bytes());
+                query.extend_from_slice(sql);
+                conn.send(&query).await.expect("send");
+            }
+            let pid = conn.backend_pid;
+            tokio::time::timeout(Duration::from_secs(5), conn.close(goodbye))
+                .await
+                .expect("the server closes its end");
+            let sql = format!("select 1 from pg_stat_activity where pid = {pid}");
+            let left = watcher.rows(&sql, 1000).await.expect("watch");
+            assert!(left.is_empty(), "goodbye {goodbye}, busy {busy}");
+        }
+    }
 }

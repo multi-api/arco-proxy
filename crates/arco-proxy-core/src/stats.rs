@@ -184,6 +184,7 @@ pub struct Pool {
     pub(crate) server_connects: Counter,
     pub(crate) server_connect_errors: Counter,
     pub(crate) server_lost: Counter,
+    pub(crate) server_close_timeouts: Counter,
     pub(crate) login_failures: Counter,
     pub(crate) login_limited: Counter,
     client_timeouts: [Counter; TimeoutKind::ALL.len()],
@@ -206,6 +207,7 @@ impl Pool {
             server_connects: Counter::default(),
             server_connect_errors: Counter::default(),
             server_lost: Counter::default(),
+            server_close_timeouts: Counter::default(),
             login_failures: Counter::default(),
             login_limited: Counter::default(),
             client_timeouts: Default::default(),
@@ -320,6 +322,8 @@ pub enum ServerState {
     Idle,
     /// Held for a client.
     Active,
+    /// Closed by the proxy; the server has yet to let go of it, and it keeps its place until then.
+    Closing,
 }
 
 impl ServerState {
@@ -327,6 +331,7 @@ impl ServerState {
         match self {
             Self::Idle => "idle",
             Self::Active => "active",
+            Self::Closing => "closing",
         }
     }
 }
@@ -335,12 +340,14 @@ impl ServerState {
 pub(crate) struct Server {
     backend_pid: i32,
     opened: Instant,
-    /// 0 while it is held for a client; else 1 more than the microseconds from `opened` to its return to the pool.
+    /// 0 while it is held for a client; [`Self::CLOSING`] once the proxy has closed it; else 1 more than the microseconds from `opened` to its return to the pool.
     idle: AtomicU64,
     statements: AtomicUsize,
 }
 
 impl Server {
+    const CLOSING: u64 = u64::MAX;
+
     /// A connection opened at `opened` for a client.
     pub(crate) fn new(backend_pid: i32, opened: Instant) -> Self {
         Self {
@@ -360,6 +367,10 @@ impl Server {
         self.idle.store(since.saturating_add(1), Ordering::Relaxed);
     }
 
+    pub(crate) fn closing(&self) {
+        self.idle.store(Self::CLOSING, Ordering::Relaxed);
+    }
+
     pub(crate) fn has_statements(&self, count: usize) {
         self.statements.store(count, Ordering::Relaxed);
     }
@@ -367,6 +378,7 @@ impl Server {
     fn row(&self, pool: &PoolKey, now: Instant) -> ServerRow {
         let (state, idle_seconds) = match self.idle.load(Ordering::Relaxed) {
             0 => (ServerState::Active, 0.0),
+            Self::CLOSING => (ServerState::Closing, 0.0),
             n => {
                 let since = self.opened + Duration::from_micros(n - 1);
                 (ServerState::Idle, seconds(since, now))
@@ -437,7 +449,7 @@ pub struct NodeSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamSnapshot {
     pub name: String,
-    /// Connections open or being opened to it, all its pools together.
+    /// Connections open, being opened or being closed to it, all its pools together.
     pub servers: usize,
     /// The setting `upstream_max`.
     pub upstream_max: usize,
@@ -465,6 +477,9 @@ pub struct PoolSnapshot {
     pub servers_active: usize,
     /// Server connections open and free.
     pub servers_idle: usize,
+    /// Server connections the proxy has closed and the server has yet to let go of. They count against `pool_size` and
+    /// `upstream_max` until it has, for 1 second at most.
+    pub servers_closing: usize,
     /// Transactions ended: by a commit, a rollback, the end of a statement outside a transaction block (an implicit
     /// transaction), or the loss of the connection.
     pub transactions_total: u64,
@@ -488,6 +503,9 @@ pub struct PoolSnapshot {
     pub server_connect_errors_total: u64,
     /// Server connections closed because they broke or could no longer be trusted while a client was using them.
     pub server_lost_total: u64,
+    /// Server connections that the server had not let go of 1 second after the proxy closed them. Their places were given
+    /// to others all the same, so for a while the server may have had more connections than `upstream_max`.
+    pub server_close_timeouts_total: u64,
     /// Logins that failed for a wrong password.
     pub login_failures_total: u64,
     /// Logins refused because their address had too many failures for this database and user.
@@ -543,7 +561,7 @@ pub struct ServerRow {
     pub state: ServerState,
     /// Time since it was opened.
     pub age_seconds: f64,
-    /// Time since it was last used; 0 while in use.
+    /// Time since it was last used; 0 unless it is idle.
     pub idle_seconds: f64,
     /// Prepared statements the proxy keeps on it, as of the last time a client gave it back.
     pub statements: usize,
@@ -603,13 +621,14 @@ impl<C: Connector> Shared<C> {
             let open = pool.servers();
             let now = Instant::now();
             servers.extend(open.iter().map(|server| server.row(&config.key, now)));
-            let (servers_active, servers_idle) = pool.connections();
+            let (servers_active, servers_idle, servers_closing) = pool.connections();
             // One that was removed and added again has a row: its counters and clients are in it already.
             if let Some(row) = pools
                 .last_mut()
                 .filter(|r| (&r.database, &r.user) == (&config.key.database, &config.key.user))
             {
                 row.servers_active += servers_active;
+                row.servers_closing += servers_closing;
                 continue;
             }
             let counters = pool.counters();
@@ -626,6 +645,7 @@ impl<C: Connector> Shared<C> {
                 clients_idle: tally.idle,
                 servers_active,
                 servers_idle,
+                servers_closing,
                 transactions_total: counters.transactions.get(),
                 queries_total: counters.queries.get(),
                 bytes_received_total: counters.bytes_received.get(),
@@ -635,6 +655,7 @@ impl<C: Connector> Shared<C> {
                 server_connects_total: counters.server_connects.get(),
                 server_connect_errors_total: counters.server_connect_errors.get(),
                 server_lost_total: counters.server_lost.get(),
+                server_close_timeouts_total: counters.server_close_timeouts.get(),
                 login_failures_total: counters.login_failures.get(),
                 login_limited_total: counters.login_limited.get(),
                 client_timeouts_total: TimeoutKind::ALL

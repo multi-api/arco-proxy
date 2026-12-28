@@ -91,7 +91,13 @@ fn yielded_unit_returns_to_releaser_when_taker_vanished() {
     st.used = 2;
     assert!(st.should_yield(0));
     drop(b_rx); // the starved waiter is cancelled between the check and the hand-off
-    st.yield_unit(0);
+    let closing = st.begin_close(0, entry(0), true);
+    assert_eq!(
+        (st.used, st.pools[0].total),
+        (2, 2),
+        "taken until it is gone"
+    );
+    assert!(st.let_go(closing.seat.id, true).is_empty());
     assert!(
         matches!(a_rx.try_recv(), Ok(Grant::Slot(_))),
         "unit must go back to the releaser's waiter"
@@ -393,16 +399,7 @@ async fn a_freed_unit_goes_to_the_pool_below_its_share_first() {
 async fn one_pass_serves_every_entitled_waiter_and_stops_at_the_share() {
     let pool = |total, idle: usize, waiters| PoolState::<usize> {
         total,
-        idle: (0..idle)
-            .map(|conn| Entry {
-                conn,
-                created: Instant::now(),
-                released: Instant::now(),
-                epoch: 0,
-                target: 0,
-                server: Arc::new(stats::Server::new(0, Instant::now())),
-            })
-            .collect(),
+        idle: (0..idle).map(entry).collect(),
         waiters,
         ..PoolState::new(8, 0, load_of(total))
     };
@@ -418,8 +415,13 @@ async fn one_pass_serves_every_entitled_waiter_and_stops_at_the_share() {
     st.used = 8;
     let evicted = st.rebalance();
     // Oldest first; four of the six waiters are within the share of 8 / 2.
-    let ids: Vec<_> = evicted.iter().map(|e| e.conn).collect();
+    let ids: Vec<_> = evicted.iter().map(|c| c.entry.conn).collect();
     assert_eq!(ids, [0, 1, 2, 3]);
+    assert!(st.rebalance().is_empty(), "what is being closed will do");
+    assert_eq!((st.used, st.pools[0].total, st.pools[1].total), (8, 8, 0));
+    for c in evicted {
+        assert!(st.let_go(c.seat.id, c.yielded).is_empty());
+    }
     assert_eq!((st.used, st.pools[0].total, st.pools[1].total), (8, 4, 4));
     let granted = rxs.iter_mut().filter_map(|rx| rx.try_recv().ok()).count();
     assert_eq!(granted, 4);
@@ -448,4 +450,16 @@ async fn a_paused_pool_with_waiters_claims_no_share() {
     assert_eq!((b.stats(), c.stats()), (stats(2, 0, 0), stats(0, 2, 0)));
     assert!(!aw.is_finished());
     aw.abort();
+}
+
+fn entry<T>(conn: T) -> Entry<T> {
+    Entry {
+        conn,
+        created: Instant::now(),
+        released: Instant::now(),
+        epoch: 0,
+        target: 0,
+        server: Arc::new(stats::Server::new(0, Instant::now())),
+        counters: Arc::new(stats::Pool::new(key("p"))),
+    }
 }

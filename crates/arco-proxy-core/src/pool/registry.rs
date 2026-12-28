@@ -220,7 +220,8 @@ impl<C: Connector> Registry<C> {
         Ok(())
     }
 
-    /// Closes the idle connections of every pool. For the end of the process, when no client is left to return one.
+    /// Closes the idle connections of every pool. For the end of the process, when no client is left to return one: it
+    /// tells the servers and does not wait until they have let go.
     pub fn close_idle(&self) {
         for pool in self.pools() {
             let idle = pool.with_books(|st, i, _| st.evict_all(i));

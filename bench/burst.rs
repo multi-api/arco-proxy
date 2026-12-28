@@ -139,7 +139,7 @@ async fn burst(target: Target, count: usize) {
     println!("all_logged_in_s={:.3}", logged_in.as_secs_f64());
     println!("all_answered_s={:.3}", answered.as_secs_f64());
     errors.print();
-    open.into_iter().for_each(ServerConn::close);
+    open.into_iter().for_each(|conn| drop(conn.close(true)));
 }
 
 /// Opens `count` connections, `concurrency` at a time, says so, and keeps them until stdin is closed.
@@ -167,7 +167,7 @@ async fn idle(target: Target, count: usize, concurrency: usize) {
     let closed =
         tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()));
     let _ = closed.await;
-    open.into_iter().for_each(ServerConn::close);
+    open.into_iter().for_each(|conn| drop(conn.close(true)));
 }
 
 /// Times one login and its first query. With `probe`, another user runs `select 1` over and over meanwhile, and the
@@ -187,7 +187,7 @@ async fn login(target: Target, probe: Option<Target>) -> Result<(), ServerError>
                 queries += 1;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            conn.close();
+            drop(conn.close(true));
             Ok::<_, ServerError>((queries, worst))
         }));
     }
@@ -195,7 +195,7 @@ async fn login(target: Target, probe: Option<Target>) -> Result<(), ServerError>
     let mut conn = target.connect().await?;
     conn.simple("select 1").await?;
     println!("login_ms={:.1}", start.elapsed().as_secs_f64() * 1e3);
-    conn.close();
+    drop(conn.close(true));
     let _ = stop.send(true);
     if let Some(probing) = probing {
         let (queries, worst) = probing.await.expect("the probe task")?;

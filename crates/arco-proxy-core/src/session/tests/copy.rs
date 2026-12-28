@@ -32,11 +32,8 @@ async fn copy_both_is_refused_without_hanging() {
         );
         let z = recv(&mut c).await;
         assert_eq!((z.tag, &z.payload[..]), (b'Z', &b"I"[..]));
-        assert_eq!(
-            pool.stats().active + pool.stats().idle,
-            0,
-            "connection discarded"
-        );
+        let (active, idle, _closing) = pool.connections();
+        assert_eq!((active, idle), (0, 0), "connection discarded");
 
         // Inside a transaction the transaction is lost with the connection: FATAL, client closed.
         send(&mut c, b'Q', b"BEGIN\0").await;
@@ -55,5 +52,7 @@ async fn copy_both_is_refused_without_hanging() {
     .await
     .expect("the session must not hang on CopyBothResponse");
     let _ = session.await.unwrap();
-    assert_eq!(pool.stats().active + pool.stats().idle, 0);
+    let (active, idle, _closing) = pool.connections();
+    assert_eq!((active, idle), (0, 0));
+    becomes(&shared, "let go of", |s| s.node.upstreams[0].servers == 0).await;
 }
