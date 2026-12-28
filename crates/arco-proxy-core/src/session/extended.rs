@@ -26,7 +26,7 @@
 //! for only while one of those is outstanding ([`Replies::awaiting`]). After a COPY FROM STDIN fed by the client the
 //! batch's `Sync` was consumed by the copy, and the rest of the replies come with the client's next `Sync`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -91,12 +91,17 @@ impl Request {
 }
 
 /// Decodes a message of a batch. Messages whose names the proxy reads are checked in full. Names stay bytes, as
-/// PostgreSQL compares them.
-pub(crate) fn decode(msg: Message, key: &StatementKey) -> Result<Request, &'static str> {
+/// PostgreSQL compares them. `search_path`: the client's value in force, part of a statement's identity.
+pub(crate) fn decode(
+    msg: Message,
+    key: &StatementKey,
+    search_path: Option<&str>,
+) -> Result<Request, &'static str> {
     let name = |b: &[u8]| b.to_vec();
     Ok(match msg.tag {
         b'P' => {
-            let (name, body) = ParseBody::decode(&msg.payload, key).ok_or("malformed Parse")?;
+            let (name, body) =
+                ParseBody::decode(&msg.payload, key, search_path).ok_or("malformed Parse")?;
             Request::Parse { name, body, msg }
         }
         b'B' => {
@@ -195,8 +200,9 @@ enum Kind {
 pub(crate) struct Slot {
     kind: Kind,
     undo: Vec<Undo>,
-    /// The message names one of the proxy's shared server-side statements: an error saying it is missing (or
-    /// already there) means the proxy's record of the connection's statements is wrong.
+    /// The message names one of the proxy's shared server-side statements (or, for an `Execute`, a portal bound from
+    /// one): an error saying it is missing, already there, or stale (`0A000`, its result type changed under it) means
+    /// the connection's copy cannot be trusted.
     shared: bool,
     /// For an `Execute`: what its statement does to session parameters, set by [`Plan::tag_executes`].
     set: Option<SetStmt>,
@@ -279,6 +285,7 @@ pub(crate) fn plan(
         client,
         server,
         failed_tx,
+        shared_portals: HashSet::new(),
         out: Outgoing::new(),
         slots: Vec::with_capacity(reqs.len()),
     };
@@ -332,6 +339,8 @@ struct Planner<'a> {
     client: &'a mut ClientStatements,
     server: &'a mut ServerStatements,
     failed_tx: bool,
+    /// Portals this batch bound from a shared statement: their `Execute` runs the proxy's statement.
+    shared_portals: HashSet<Vec<u8>>,
     out: Outgoing,
     slots: Vec<Slot>,
 }
@@ -344,9 +353,14 @@ impl Planner<'_> {
             }
             Request::Parse { name, msg, .. } if name.is_empty() => self.raw(&msg, Expect::Parse),
             Request::Parse { name, body, .. } => self.parse(name, body),
-            Request::Bind { stmt, msg } if stmt.is_empty() => self.raw(&msg, Expect::Bind),
+            Request::Bind { stmt, msg } if stmt.is_empty() => {
+                self.shared_portals.remove(portal_name(&msg));
+                self.raw(&msg, Expect::Bind);
+            }
             Request::Bind { stmt, msg } => {
+                self.shared_portals.remove(portal_name(&msg));
                 if let Some(id) = self.statement(&stmt) {
+                    self.shared_portals.insert(portal_name(&msg).to_vec());
                     for part in rewrite_bind_parts(&msg, &id.server_name()) {
                         self.out.bytes(part);
                     }
@@ -382,6 +396,10 @@ impl Planner<'_> {
                 self.slot(Kind::Synth(close_complete()), undo);
             }
             Request::Close { msg, .. } => self.raw(&msg, Expect::Close),
+            Request::Execute(msg) if self.shared_portals.contains(portal_name(&msg)) => {
+                self.out.message(msg.tag, &msg.payload);
+                self.shared_slot(Kind::Server(Expect::Execute), Vec::new());
+            }
             Request::Execute(msg) => self.raw(&msg, Expect::Execute),
             Request::Sync(msg) => self.raw(&msg, Expect::Sync),
             Request::Query(msg) if touches_server_names(query_text(&msg)) => {
@@ -507,6 +525,11 @@ impl Planner<'_> {
         }
         self.shared_slot(kind, undo);
     }
+}
+
+/// The portal a `Bind` or `Execute` names (empty if malformed).
+fn portal_name(msg: &Message) -> &[u8] {
+    split_cstr(&msg.payload).map_or(&[][..], |(portal, _)| portal)
 }
 
 /// The SQL text of a simple Query message (without its terminating NUL).
@@ -671,12 +694,17 @@ impl Replies {
         self.discarding = true;
     }
 
-    /// Notes an error from the server that shows the proxy's record of the connection's statements is wrong.
+    /// Notes an error from the server that shows the proxy's record of the connection's statements is wrong, or that
+    /// a shared statement went stale: after a schema change (or with tables of another shape on the search path)
+    /// PostgreSQL answers `0A000 cached plan must not change result type` for as long as the connection keeps it.
     fn check_error(&mut self, expect: Expect, shared: bool, payload: &[u8]) {
         let code = sqlstate(payload);
         let out_of_step = match expect {
             Expect::Parse => code == Some(b"42P05"),
-            Expect::Bind | Expect::DescribeStatement => code == Some(b"26000"),
+            Expect::Bind | Expect::DescribeStatement => {
+                code == Some(b"26000") || code == Some(b"0A000")
+            }
+            Expect::Execute => code == Some(b"0A000"),
             _ => false,
         };
         if shared && out_of_step {
@@ -833,7 +861,7 @@ mod tests {
     }
 
     fn body(sql: &str) -> ParseBody {
-        ParseBody::decode(&parse("x", sql).payload, &key())
+        ParseBody::decode(&parse("x", sql).payload, &key(), None)
             .unwrap()
             .1
     }
@@ -905,7 +933,7 @@ mod tests {
     }
 
     fn decode_test(msg: Message) -> Result<Request, &'static str> {
-        decode(msg, &key())
+        decode(msg, &key(), None)
     }
 
     struct World {
@@ -1309,6 +1337,50 @@ mod tests {
         w.send(vec![bind("s1"), execute(), ok(b'S')]);
         w.reply(vec![ok(b'2'), error_with("22012"), rfq()]);
         assert!(!w.replies.take_poisoned());
+    }
+
+    /// `0A000 cached plan must not change result type`: a schema change made the connection's copy of a shared
+    /// statement stale. The client gets the error; the connection is not reused.
+    #[test]
+    fn stale_shared_statement_poisons_the_connection() {
+        let mut w = World::new(10);
+        w.client.insert(b"s1", body("select * from t"));
+        w.server.insert(body("select * from t").id());
+        w.send(vec![bind("s1"), execute(), ok(b'S')]);
+        w.reply(vec![error_with("0A000"), rfq()]);
+        assert_eq!(w.seen()[0], ('E', "0A000".into()), "relayed in place");
+        assert!(w.replies.take_poisoned(), "Bind");
+
+        w.send(vec![target(b'D', b'S', "s1"), ok(b'S')]);
+        w.reply(vec![error_with("0A000"), rfq()]);
+        assert_eq!(w.seen()[0], ('E', "0A000".into()));
+        assert!(w.replies.take_poisoned(), "Describe of the statement");
+
+        w.send(vec![bind("s1"), execute(), ok(b'S')]);
+        w.reply(vec![ok(b'2'), error_with("0A000"), rfq()]);
+        assert_eq!(
+            w.seen(),
+            vec![
+                ('2', String::new()),
+                ('E', "0A000".into()),
+                ('Z', String::new())
+            ]
+        );
+        assert!(
+            w.replies.take_poisoned(),
+            "Execute of a portal bound from it"
+        );
+
+        // The client's own unnamed statement is not the proxy's to vouch for.
+        w.send(vec![parse("", "select 1"), bind(""), execute(), ok(b'S')]);
+        w.reply(vec![ok(b'1'), ok(b'2'), error_with("0A000"), rfq()]);
+        assert!(
+            !w.replies.take_poisoned(),
+            "Execute of the unnamed statement"
+        );
+        w.send(vec![bind(""), ok(b'S')]);
+        w.reply(vec![error_with("0A000"), rfq()]);
+        assert!(!w.replies.take_poisoned(), "Bind of the unnamed statement");
     }
 
     #[test]

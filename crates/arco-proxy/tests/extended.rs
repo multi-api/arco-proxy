@@ -1140,3 +1140,143 @@ async fn named_rollback_in_failed_transaction_works() {
     assert_eq!(error_fields(&reply2[0]).0, "25P02");
     r.query("ROLLBACK").await;
 }
+
+/// Every DataRow of `msgs`, all columns as text (`NULL` for null).
+fn rows(msgs: &[arco_proxy_core::protocol::Message]) -> Vec<Vec<String>> {
+    msgs.iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| {
+            let p = &m.payload;
+            let n = i16::from_be_bytes([p[0], p[1]]);
+            let mut at = 2;
+            (0..n)
+                .map(|_| {
+                    let len = i32::from_be_bytes(p[at..at + 4].try_into().unwrap());
+                    at += 4;
+                    if len < 0 {
+                        return "NULL".to_string();
+                    }
+                    let v = String::from_utf8_lossy(&p[at..at + len as usize]).into_owned();
+                    at += len as usize;
+                    v
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Waits up to 5 s for backend `pid` to be gone.
+async fn assert_backend_closed(env: &Env, pid: i32) {
+    let admin = admin_client(&env.pg, "postgres").await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while admin
+        .query_one(
+            "select count(*) from pg_stat_activity where pid = $1",
+            &[&pid],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        > 0
+    {
+        assert!(Instant::now() < deadline, "backend {pid} was not closed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn schema_change_costs_one_error_per_connection() {
+    let Some(env) = setup_sized("schemachange", "", 1).await else {
+        return;
+    };
+    let sql = "select * from t where id = $1";
+    let prepare_exec = |name: &str| {
+        vec![
+            parse(name, sql, &[]),
+            bind("", name, &["1"]),
+            execute("", 0),
+            sync(),
+        ]
+    };
+    let mut c = env.raw().await;
+    let r = c.exchange(&prepare_exec("s1")).await;
+    assert_eq!(tags(&r), "12DCZ");
+    assert_eq!(rows(&r)[0].len(), 3);
+    let before: i32 = values(&c.query("select pg_backend_pid()").await)[0]
+        .parse()
+        .unwrap();
+
+    let mut migration = env.direct().await;
+    let r = migration
+        .query("ALTER TABLE t ADD COLUMN extra int DEFAULT 7")
+        .await;
+    assert_eq!(tags(&r), "CZ");
+
+    // The pooled connection's copy of the statement is stale: it may fail once, with the server's error relayed.
+    let r = c.exchange(&bind_exec("s1", &["1"])).await;
+    match tags(&r).as_str() {
+        "EZ" => assert_eq!(error_fields(&r[0]).0, "0A000"),
+        "2DCZ" => assert_eq!(rows(&r)[0].len(), 4),
+        other => panic!("unexpected reply {other}"),
+    }
+    // After that a fresh prepare, by the same client or another, sees the new column.
+    let r = c.exchange(&prepare_exec("s2")).await;
+    assert_eq!(tags(&r), "12DCZ");
+    assert_eq!(rows(&r)[0].len(), 4);
+    assert_eq!(rows(&r)[0][3], "7");
+    let mut d = env.raw().await;
+    let r = d.exchange(&prepare_exec("s1")).await;
+    assert_eq!(tags(&r), "12DCZ");
+    assert_eq!(rows(&r)[0].len(), 4);
+    // So does the statement prepared before the change.
+    let r = c.exchange(&bind_exec("s1", &["1"])).await;
+    assert_eq!(tags(&r), "2DCZ");
+    assert_eq!(rows(&r)[0].len(), 4);
+
+    let after: i32 = values(&c.query("select pg_backend_pid()").await)[0]
+        .parse()
+        .unwrap();
+    assert_ne!(after, before, "the stale backend was replaced");
+    assert_backend_closed(&env, before).await;
+}
+
+#[tokio::test]
+async fn search_path_separates_shared_statements() {
+    let Some(env) = setup_sized("searchpath", "", 1).await else {
+        return;
+    };
+    let mut owner = env.direct().await;
+    let r = owner
+        .query(
+            "CREATE SCHEMA sa; CREATE SCHEMA sb; \
+             CREATE TABLE sa.t (id int, a text); INSERT INTO sa.t VALUES (1, 'a'); \
+             CREATE TABLE sb.t (id int, b int, c int); INSERT INTO sb.t VALUES (1, 2, 3)",
+        )
+        .await;
+    assert!(!tags(&r).contains('E'), "schema setup failed");
+    let mut x = env.raw().await;
+    let mut y = env.raw().await;
+    assert!(!tags(&x.query("set search_path to sa").await).contains('E'));
+    assert!(!tags(&y.query("set search_path to sb").await).contains('E'));
+    let sql = "select * from t where id = $1";
+    let want_x = vec![vec!["1".to_string(), "a".to_string()]];
+    let want_y = vec![vec!["1".to_string(), "2".to_string(), "3".to_string()]];
+    for round in 0..5 {
+        let name = format!("s{round}");
+        for (c, want) in [(&mut x, &want_x), (&mut y, &want_y)] {
+            let r = c
+                .exchange(&[
+                    parse(&name, sql, &[]),
+                    bind("", &name, &["1"]),
+                    execute("", 0),
+                    sync(),
+                ])
+                .await;
+            assert_eq!(tags(&r), "12DCZ", "round {round}");
+            assert_eq!(&rows(&r), want, "round {round}");
+            let r = c.exchange(&bind_exec("s0", &["1"])).await;
+            assert_eq!(tags(&r), "2DCZ", "round {round}");
+            assert_eq!(&rows(&r), want, "round {round}");
+        }
+    }
+}

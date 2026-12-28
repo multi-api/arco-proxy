@@ -50,22 +50,38 @@ impl fmt::Debug for StatementKey {
     }
 }
 
-/// Identifies a statement by its content: HMAC-SHA-256 under the process's [`StatementKey`] over the query text and
-/// the parameter type OIDs, truncated to 64 bits. The same text gives the same id for every client of the process;
-/// without the key nobody can predict the id, or the server-side name, of a statement.
+/// Identifies a statement by its content: HMAC-SHA-256 under the process's [`StatementKey`] over the query text, the
+/// parameter type OIDs and the client's `search_path` when it prepared the statement, truncated to 64 bits. The same
+/// text under the same search path gives the same id for every client of the process; clients with different search
+/// paths, whose names may resolve to differently shaped tables, never share a server-side statement. Without the key
+/// nobody can predict the id, or the server-side name, of a statement.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StatementId(u64);
 
 impl StatementId {
-    fn of(key: &StatementKey, query: &[u8], param_types: &[u32]) -> Self {
+    fn of(
+        key: &StatementKey,
+        query: &[u8],
+        param_types: &[u32],
+        search_path: Option<&str>,
+    ) -> Self {
         let mut h =
             <Hmac<Sha256> as Mac>::new_from_slice(&key.0[..]).expect("HMAC takes any key length");
-        // Length prefixes keep (text, types) pairs from colliding by concatenation.
+        // Length prefixes keep (text, types, path) triples from colliding by concatenation.
         h.update(&(query.len() as u64).to_be_bytes());
         h.update(query);
         h.update(&(param_types.len() as u64).to_be_bytes());
         for t in param_types {
             h.update(&t.to_be_bytes());
+        }
+        // No tracked value (the server's default) is told apart from every value, the empty one included.
+        match search_path {
+            None => h.update(&[0]),
+            Some(path) => {
+                h.update(&[1]);
+                h.update(&(path.len() as u64).to_be_bytes());
+                h.update(path.as_bytes());
+            }
         }
         let d = h.finalize().into_bytes();
         Self(u64::from_be_bytes([
@@ -95,8 +111,12 @@ pub struct ParseBody {
 
 impl ParseBody {
     /// Splits a `Parse` payload into the statement name (raw bytes, as on the wire) and the body; `None` if it is
-    /// malformed.
-    pub fn decode(payload: &[u8], key: &StatementKey) -> Option<(Vec<u8>, ParseBody)> {
+    /// malformed. `search_path`: the client's value in force (as SQL text), `None` if it never set one.
+    pub fn decode(
+        payload: &[u8],
+        key: &StatementKey,
+        search_path: Option<&str>,
+    ) -> Option<(Vec<u8>, ParseBody)> {
         let (name, rest) = split_cstr(payload)?;
         let (query, after) = split_cstr(rest)?;
         let count = i16::from_be_bytes([*after.first()?, *after.get(1)?]);
@@ -111,7 +131,7 @@ impl ParseBody {
             .map(|c| u32::from_be_bytes(*c))
             .collect();
         let body = ParseBody {
-            id: StatementId::of(key, query, &oids),
+            id: StatementId::of(key, query, &oids, search_path),
             tail: Bytes::copy_from_slice(rest),
         };
         Some((name.to_vec(), body))
@@ -751,7 +771,7 @@ mod tests {
     }
 
     fn body(sql: &str, types: &[u32]) -> ParseBody {
-        ParseBody::decode(&parse_payload("any", sql, types), &key())
+        ParseBody::decode(&parse_payload("any", sql, types), &key(), None)
             .expect("well-formed")
             .1
     }
@@ -870,7 +890,7 @@ mod tests {
     fn statement_ids_depend_on_the_process_key() {
         let payload = parse_payload("s", "select $1", &[23]);
         let id = |k: [u8; 32]| {
-            ParseBody::decode(&payload, &StatementKey::from_bytes(k))
+            ParseBody::decode(&payload, &StatementKey::from_bytes(k), None)
                 .unwrap()
                 .1
                 .id()
@@ -881,6 +901,34 @@ mod tests {
         let random = StatementKey::random().expect("OS RNG");
         assert!(!format!("{random:?}").contains(|c: char| c.is_ascii_digit()));
         assert!(is_server_name(id([1; 32]).server_name().as_bytes()));
+    }
+
+    #[test]
+    fn search_path_is_part_of_the_identity() {
+        let payload = parse_payload("s", "select * from t where id = $1", &[]);
+        let id = |search_path: Option<&str>| {
+            ParseBody::decode(&payload, &key(), search_path)
+                .unwrap()
+                .1
+                .id()
+        };
+        assert_eq!(
+            id(Some("app, public")),
+            id(Some("app, public")),
+            "equal paths share"
+        );
+        assert_eq!(id(None), id(None));
+        assert_ne!(id(Some("a")), id(Some("b")), "different paths do not");
+        assert_ne!(id(None), id(Some("a")));
+        assert_ne!(
+            id(None),
+            id(Some("")),
+            "the server default is not an empty path"
+        );
+        // The path cannot run into the text: (text, path) pairs do not collide by concatenation.
+        let other = parse_payload("s", "select * from t where id = $1a", &[]);
+        let shifted = ParseBody::decode(&other, &key(), Some("")).unwrap().1.id();
+        assert_ne!(id(Some("a")), shifted);
     }
 
     #[test]
@@ -1018,18 +1066,18 @@ mod tests {
     #[test]
     fn decode_rejects_malformed_parse() {
         let good = parse_payload("s", "select 1", &[23, 25]);
-        assert!(ParseBody::decode(&good, &key()).is_some());
+        assert!(ParseBody::decode(&good, &key(), None).is_some());
         for bad in [
             &good[..good.len() - 1],         // truncated type list
             &good[..3],                      // no query terminator
             &[b's', 0, b'q', 0, 0xff, 0xff], // negative count
             &[b's', 0, b'q', 0, 0],          // short count
         ] {
-            assert!(ParseBody::decode(bad, &key()).is_none(), "{bad:?}");
+            assert!(ParseBody::decode(bad, &key(), None).is_none(), "{bad:?}");
         }
         let mut trailing = good.clone();
         trailing.push(0);
-        assert!(ParseBody::decode(&trailing, &key()).is_none());
+        assert!(ParseBody::decode(&trailing, &key(), None).is_none());
     }
 
     #[test]

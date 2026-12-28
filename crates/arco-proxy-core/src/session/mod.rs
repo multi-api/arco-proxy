@@ -770,8 +770,9 @@ where
     async fn flush_batch(&mut self) -> Result<(), SessionError> {
         self.batch_bytes = 0;
         let mut reqs = Vec::with_capacity(self.batch.len());
+        let search_path = self.params.search_path().map(str::to_owned);
         for msg in std::mem::take(&mut self.batch) {
-            match extended::decode(msg, &self.shared.statement_key) {
+            match extended::decode(msg, &self.shared.statement_key, search_path.as_deref()) {
                 Ok(r) => reqs.push(r),
                 Err(_) => {
                     self.farewell("08P01", "invalid message from the client")
@@ -1016,9 +1017,6 @@ where
         }
     }
 
-    /// Returns the held connection to its pool at the end of a transaction (see [`put_back`]) once the client's cancels
-    /// in flight to it have completed, or closes it if they do not within 2 s or if its prepared statements are out of
-    /// step with the proxy's record.
     /// Ends a cycle that left the connection idle. A connection that needs no reset goes back to its pool before the
     /// reply is flushed, so a client that does not read never holds it. A dirty one is reset only once the client has
     /// its reply (ParameterStatus included), and that flush is bounded by [`RESET_FLUSH_TIMEOUT`]: if it fails or
@@ -1041,6 +1039,9 @@ where
         flushed
     }
 
+    /// Returns the held connection to its pool at the end of a transaction (see [`put_back`]) once the client's cancels
+    /// in flight to it have completed, or closes it if they do not within 2 s or if its prepared statements are out of
+    /// step with the proxy's record or went stale.
     async fn release(&mut self) {
         let Some(conn) = self.checkout.take() else {
             return;
@@ -1136,7 +1137,7 @@ async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) {
 
 fn log_poisoned(key: &PoolKey) {
     eprintln!(
-        "arco-proxy: pool {}/{}: a server connection's prepared statements changed outside the proxy; connection closed",
+        "arco-proxy: pool {}/{}: a server connection's prepared statements changed outside the proxy or went stale; connection closed",
         key.database, key.user
     );
 }

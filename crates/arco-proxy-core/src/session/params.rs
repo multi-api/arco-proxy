@@ -56,8 +56,9 @@ const MAX_HELD: usize = 1024;
 const MAX_PORTALS: usize = 1024;
 
 /// Run on a dirty connection before it goes back to its pool. `RESET ALL` leaves the session authorization and the
-/// role alone, so they are reset too. Prepared statements are not touched.
-pub(crate) const RESET_SESSION: &str = "RESET ALL; RESET SESSION AUTHORIZATION; RESET ROLE";
+/// role alone, so they are reset too; the session authorization first, so that `RESET ALL` runs as the pool's own
+/// user. Prepared statements are not touched.
+pub(crate) const RESET_SESSION: &str = "RESET SESSION AUTHORIZATION; RESET ALL; RESET ROLE";
 pub(crate) const PARAMS_REJECTED: &str = "could not apply session parameters";
 pub(crate) const UNSUPPORTED_OPTIONS: &str =
     "only -c name=value and --name=value are supported in the options startup parameter";
@@ -564,6 +565,22 @@ impl SessionParams {
                 out.extend_from_slice(&parameter_status(name, value));
             }
         }
+    }
+
+    /// The client's `search_path` in force (SQL text), counting changes held by the open transaction; `None` if
+    /// it has none, so the server's default applies.
+    pub(crate) fn search_path(&self) -> Option<&str> {
+        for s in self.held.iter().rev() {
+            match s {
+                SetStmt::Set { name, value } if name == "search_path" => return Some(value),
+                SetStmt::Reset { name } if name == "search_path" => {
+                    return self.startup.get("search_path");
+                }
+                SetStmt::ResetAll => return self.startup.get("search_path"),
+                _ => {}
+            }
+        }
+        self.client.get("search_path")
     }
 
     /// The SQL that brings `server` to the client's parameters, `None` if nothing differs.
@@ -1350,6 +1367,62 @@ mod tests {
     }
 
     #[test]
+    fn search_path_is_the_effective_value() {
+        let startup = state(&[("search_path", "E'app'")]);
+        let mut p = SessionParams::new(startup);
+        let mut srv = ServerSession::default();
+        assert_eq!(p.search_path(), Some("E'app'"), "from the startup packet");
+        run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+        run(
+            &mut p,
+            &mut srv,
+            "set search_path = a",
+            &[cc("SET"), rfq(b'T')],
+        );
+        assert_eq!(p.search_path(), Some("a"), "held inside the transaction");
+        run(
+            &mut p,
+            &mut srv,
+            "set statement_timeout = 1",
+            &[cc("SET"), rfq(b'T')],
+        );
+        assert_eq!(p.search_path(), Some("a"), "other settings do not count");
+        run(
+            &mut p,
+            &mut srv,
+            "reset search_path",
+            &[cc("RESET"), rfq(b'T')],
+        );
+        assert_eq!(
+            p.search_path(),
+            Some("E'app'"),
+            "RESET returns to the startup value"
+        );
+        run(
+            &mut p,
+            &mut srv,
+            "set search_path = b",
+            &[cc("SET"), rfq(b'T')],
+        );
+        run(&mut p, &mut srv, "ROLLBACK", &[cc("ROLLBACK"), rfq(b'I')]);
+        assert_eq!(p.search_path(), Some("E'app'"), "rolled back");
+        run(
+            &mut p,
+            &mut srv,
+            "set search_path = c",
+            &[cc("SET"), rfq(b'I')],
+        );
+        assert_eq!(p.search_path(), Some("c"), "committed");
+        run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+        run(&mut p, &mut srv, "RESET ALL", &[cc("RESET"), rfq(b'T')]);
+        assert_eq!(p.search_path(), Some("E'app'"), "RESET ALL held");
+        assert_eq!(
+            SessionParams::new(ParamState::default()).search_path(),
+            None
+        );
+    }
+
+    #[test]
     fn rollback_after_a_savepoint_marks_dirty() {
         let mut p = SessionParams::new(ParamState::default());
         let mut srv = ServerSession::default();
@@ -1500,7 +1573,7 @@ mod tests {
             msg(b'E', v)
         };
         let mut statements = ClientStatements::new();
-        let body = ParseBody::decode(&parse("old", "set lock_timeout = 1").payload, &key)
+        let body = ParseBody::decode(&parse("old", "set lock_timeout = 1").payload, &key, None)
             .unwrap()
             .1;
         statements.insert(b"old", body);
@@ -1516,7 +1589,7 @@ mod tests {
             exec("nope"),
         ]
         .into_iter()
-        .map(|m| decode(m, &key).unwrap())
+        .map(|m| decode(m, &key, None).unwrap())
         .collect();
         let mut p = SessionParams::new(ParamState::default());
         let lock = SetStmt::Set {
@@ -1530,7 +1603,7 @@ mod tests {
         // The unnamed statement carries over to the next batch.
         let next: Vec<Request> = [bind("", ""), exec("")]
             .into_iter()
-            .map(|m| decode(m, &key).unwrap())
+            .map(|m| decode(m, &key, None).unwrap())
             .collect();
         assert_eq!(p.tag_batch(&next, &statements), vec![Some(timeout("1"))]);
     }
