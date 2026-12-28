@@ -1,0 +1,364 @@
+//! What the server is asked about the settings of a session when the proxy is in doubt, and what the client's record
+//! becomes by its answer.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use bytes::Bytes;
+
+use super::startup::startup_literal;
+use super::{MAX_PARAM_BYTES, MAX_PARAMS, ParamState, SetStmt};
+
+/// PostgreSQL cuts every identifier in the text of a statement to this length.
+const MAX_IDENTIFIER: usize = 63;
+
+/// What [`ServerConn::rows`](crate::server::ServerConn::rows) may keep of an answer: the largest one that can become a
+/// record.
+///
+/// - the values: [`MAX_PARAM_BYTES`] (64 KiB) in all, two digits for each byte: 131,072;
+/// - for each of [`MAX_PARAMS`] (256) names, what `rows` charges for a row of three columns (24 + 3 * 32 = 120 on a
+///   64-bit machine), an index of up to 3 digits, and a source of up to 20 bytes (`environment variable`): 36,608.
+///
+/// 167,680 bytes in all.
+pub(crate) const MAX_ANSWER_BYTES: usize = 2 * MAX_PARAM_BYTES
+    + MAX_PARAMS * (size_of::<Vec<Option<Bytes>>>() + 3 * size_of::<Option<Bytes>>() + 3 + 20);
+
+/// The server did not say what the settings are. It tells nothing of their names or values.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unanswered;
+
+impl fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the server did not tell the settings of the session")
+    }
+}
+
+/// The settings query for these names, the row of each with its place among them. `None` if there are none, or if one
+/// is not made of `[a-z0-9_.]`: the caller is to take that as [`Unanswered`].
+///
+/// The names are put into the text as literals, and this check is what makes that safe: without a quote or a
+/// backslash in them they read the same under every `standard_conforming_strings`, `backslash_quote` and client
+/// encoding. No value is in the text, since the server may log it.
+///
+/// Nothing in it is looked up in the client's `search_path`: functions, the operator, the collation and the view are
+/// named in `pg_catalog`, with arguments of exactly their types; a literal gets its type from where it stands, not
+/// through a cast. (In a database that is not in UTF-8 `convert_to` itself looks for the default conversion there,
+/// but only a superuser can make one that does something else.)
+///
+/// The value comes as hex of its UTF-8, so that `client_encoding` does not change it. The collation is given because
+/// names are folded as in English, whatever the language of the database (`IntervalStyle` in Turkish).
+pub(crate) fn question(names: &BTreeSet<String>) -> Option<String> {
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'.';
+    if names.is_empty() || !names.iter().all(|n| !n.is_empty() && n.bytes().all(plain)) {
+        return None;
+    }
+    let values: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("({i}, '{}')", as_the_server_cuts(name)))
+        .collect();
+    Some(format!(
+        "SELECT v.i, s.source, \
+         pg_catalog.encode(pg_catalog.convert_to(pg_catalog.current_setting(v.n, true), 'UTF8'), 'hex') \
+         FROM (VALUES {}) AS v(i, n) \
+         LEFT JOIN pg_catalog.pg_settings AS s \
+         ON pg_catalog.lower(s.name COLLATE pg_catalog.\"C\") OPERATOR(pg_catalog.=) v.n",
+        values.join(", ")
+    ))
+}
+
+/// The name of the setting that `SET name` changes. `current_setting` does not cut what it is given.
+fn as_the_server_cuts(name: &str) -> String {
+    let parts: Vec<&str> = name
+        .split('.')
+        .map(|part| &part[..part.len().min(MAX_IDENTIFIER)])
+        .collect();
+    parts.join(".")
+}
+
+/// What the client's record becomes: of `names`, what the session set, else the login value, else nothing. `rows` is
+/// what the server answered to [`question`] of the same names.
+///
+/// The server is the client's own, so nothing is taken for granted: anything but one well-formed row for each name is
+/// no answer, and so is a record beyond [`MAX_PARAMS`] or [`MAX_PARAM_BYTES`].
+pub(crate) fn answer(
+    names: &BTreeSet<String>,
+    rows: Vec<Vec<Option<Bytes>>>,
+    startup: &ParamState,
+) -> Result<ParamState, Unanswered> {
+    if rows.len() != names.len() {
+        return Err(Unanswered);
+    }
+    // As many rows as names, each of another name: every name has one.
+    let mut unseen: Vec<Option<&String>> = names.iter().map(Some).collect();
+    let mut record = ParamState::default();
+    for row in rows {
+        let [Some(i), source, value] = &row[..] else {
+            return Err(Unanswered);
+        };
+        let i: Option<usize> = std::str::from_utf8(i).ok().and_then(|i| i.parse().ok());
+        let name = i
+            .and_then(|i| unseen.get_mut(i))
+            .and_then(Option::take)
+            .ok_or(Unanswered)?;
+        let value = match value {
+            Some(hex) => Some(text(hex).ok_or(Unanswered)?),
+            None => None,
+        };
+        let login = startup.get(name);
+        let set = |value: &str| startup_literal(name, value).ok_or(Unanswered);
+        let value = match (source.as_deref(), value) {
+            (Some(b"session"), Some(value)) => Some(set(&value)?),
+            (Some(b"session"), None) => return Err(Unanswered),
+            // A custom name, which the catalogue does not list. One that was reset is empty, and so is one that was set
+            // to nothing.
+            (None, value) if name.contains('.') => match value {
+                Some(value) if !value.is_empty() || login.is_some() => Some(set(&value)?),
+                _ => None,
+            },
+            // The rest that it does not list (`is_superuser`) no client can change.
+            _ => login.map(str::to_string),
+        };
+        if let Some(value) = value {
+            record.apply(&SetStmt::Set {
+                name: name.clone(),
+                value,
+            });
+        }
+    }
+    record.within_limits().then_some(record).ok_or(Unanswered)
+}
+
+/// The text whose UTF-8 `hex` is, in lower case as `encode` writes it.
+fn text(hex: &[u8]) -> Option<String> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, rest) = hex.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = pairs
+        .iter()
+        .map(|&[high, low]| Some(digit(high)? << 4 | digit(low)?))
+        .collect();
+    String::from_utf8(bytes?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::state;
+    use super::*;
+
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn hex(value: &str) -> String {
+        value.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A row as the server gives it for the name at `i`.
+    fn row(i: usize, source: Option<&str>, value: Option<&str>) -> Vec<Option<Bytes>> {
+        let text = |s: &str| Bytes::copy_from_slice(s.as_bytes());
+        vec![
+            Some(text(&i.to_string())),
+            source.map(text),
+            value.map(|v| text(&hex(v))),
+        ]
+    }
+
+    /// The record of one name of which the server says this.
+    fn one(
+        name: &str,
+        source: Option<&str>,
+        value: Option<&str>,
+        login: &ParamState,
+    ) -> Result<ParamState, Unanswered> {
+        answer(&names(&[name]), vec![row(0, source, value)], login)
+    }
+
+    #[test]
+    fn the_question() {
+        assert_eq!(
+            question(&names(&["timezone", "app.tenant"])).as_deref(),
+            Some(
+                "SELECT v.i, s.source, pg_catalog.encode(pg_catalog.convert_to(\
+                 pg_catalog.current_setting(v.n, true), 'UTF8'), 'hex') \
+                 FROM (VALUES (0, 'app.tenant'), (1, 'timezone')) AS v(i, n) \
+                 LEFT JOIN pg_catalog.pg_settings AS s \
+                 ON pg_catalog.lower(s.name COLLATE pg_catalog.\"C\") OPERATOR(pg_catalog.=) v.n"
+            )
+        );
+        assert_eq!(question(&BTreeSet::new()), None);
+        // As PostgreSQL cuts the identifiers of a SET.
+        let long = question(&names(&[&format!("a.{}.b", "x".repeat(64))])).unwrap();
+        assert!(long.contains(&format!("'a.{}.b'", "x".repeat(63))));
+    }
+
+    #[test]
+    fn a_name_that_is_not_plain_is_not_asked() {
+        for bad in [
+            "a'b.c", "a') --", "a\\b.c", "a$b.c", "a b.c", "a\"b.c", "A.b", "a\0.b", "a\n.b",
+            "\u{e9}.b", "",
+        ] {
+            assert_eq!(question(&names(&[bad])), None, "{bad:?}");
+            // Nor any other with it.
+            assert_eq!(question(&names(&["app.tenant", bad])), None, "{bad:?}");
+        }
+        assert!(question(&names(&["app_1.tenant", "_x"])).is_some());
+    }
+
+    #[test]
+    fn each_source_gives_its_record() {
+        let none = ParamState::default();
+        let login = state(&[("timezone", "E'UTC'"), ("datestyle", "E'SQL'")]);
+        let given = state(&[("timezone", "E'UTC'")]);
+        for (source, login, want) in [
+            ("session", &none, state(&[("timezone", "E'Asia/Tokyo'")])),
+            ("session", &login, state(&[("timezone", "E'Asia/Tokyo'")])),
+            ("default", &none, none.clone()),
+            ("default", &login, given.clone()),
+            ("user", &none, none.clone()),
+            ("user", &login, given.clone()),
+            ("client", &none, none.clone()),
+            ("client", &login, given),
+            // No other spelling is the session's.
+            ("Session", &none, none.clone()),
+            ("session ", &none, none.clone()),
+        ] {
+            let got = one("timezone", Some(source), Some("Asia/Tokyo"), login);
+            assert!(got == Ok(want), "{source}");
+        }
+        // Lists are split; an empty one is a value too.
+        for (value, want) in [
+            ("\"a,b\", \"c\"\"d\", public", "E'a,b', E'c\"d', E'public'"),
+            ("\"\"", "E''"),
+            ("", "E''"),
+        ] {
+            let got = one("search_path", Some("session"), Some(value), &none);
+            assert!(got == Ok(state(&[("search_path", want)])), "{value}");
+        }
+        // Each row goes with its own name, in whatever order they come.
+        let rows = vec![
+            row(1, Some("session"), Some("UTC")),
+            row(0, Some("session"), Some("5s")),
+        ];
+        let got = answer(&names(&["lock_timeout", "timezone"]), rows, &none);
+        let want = state(&[("lock_timeout", "E'5s'"), ("timezone", "E'UTC'")]);
+        assert!(got == Ok(want));
+    }
+
+    #[test]
+    fn custom_names() {
+        let none = ParamState::default();
+        let login = state(&[("app.tenant", "E'old'")]);
+        for (value, login, want) in [
+            (Some("\u{d1}u"), &none, Some("E'\\u00D1u'")),
+            (Some("new"), &login, Some("E'new'")),
+            (None, &none, None),
+            (Some(""), &none, None),
+            (Some(""), &login, Some("E''")),
+        ] {
+            let want = want.map_or_else(ParamState::default, |v| state(&[("app.tenant", v)]));
+            assert!(
+                one("app.tenant", None, value, login) == Ok(want),
+                "{value:?}"
+            );
+        }
+    }
+
+    /// `is_superuser` and a few more have a value and no row in `pg_settings`. No client can have set them, and a
+    /// record of one would fail every replay.
+    #[test]
+    fn a_hidden_setting_is_not_a_custom_name() {
+        let none = ParamState::default();
+        assert!(one("is_superuser", None, Some("off"), &none) == Ok(none));
+    }
+
+    #[test]
+    fn a_row_missing_is_no_answer() {
+        let two = names(&["app.a", "app.b"]);
+        let of = |rows| answer(&two, rows, &ParamState::default());
+        let (a, b) = (row(0, None, Some("1")), row(1, None, Some("2")));
+        assert!(of(vec![a.clone(), b.clone()]).is_ok());
+        assert!(of(vec![]).is_err());
+        assert!(of(vec![a.clone()]).is_err());
+        assert!(of(vec![a.clone(), a.clone()]).is_err(), "twice");
+        assert!(of(vec![a.clone(), b.clone(), b.clone()]).is_err(), "more");
+        assert!(of(vec![a.clone(), row(2, None, None)]).is_err(), "range");
+        for i in [None, Some("-1"), Some("x"), Some(""), Some("1 ")] {
+            let mut bad = b.clone();
+            bad[0] = i.map(Bytes::from);
+            assert!(of(vec![a.clone(), bad]).is_err(), "{i:?}");
+        }
+        for columns in [0, 2, 4] {
+            let mut bad = b.clone();
+            bad.resize(columns, None);
+            assert!(of(vec![a.clone(), bad]).is_err(), "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_no_answer() {
+        let none = ParamState::default();
+        let raw = |name: &str, source: Option<&'static str>, value: &'static [u8]| {
+            let row = vec![
+                Some(Bytes::from("0")),
+                source.map(Bytes::from),
+                Some(Bytes::from(value)),
+            ];
+            answer(&names(&[name]), vec![row], &none)
+        };
+        assert!(raw("app.a", None, b"4a").is_ok());
+        for bad in [
+            &b"4"[..],
+            b"4g",
+            b"4A",
+            b"+4",
+            b"\\x4a",
+            b" 4a",
+            b"\xc3\xa9",
+        ] {
+            assert!(raw("app.a", None, bad).is_err(), "{bad:?}");
+        }
+        assert!(raw("app.a", None, b"ff").is_err(), "not UTF-8");
+        assert!(raw("app.a", None, b"00").is_err(), "NUL");
+        let session = Some("session");
+        assert!(
+            one("timezone", session, None, &none).is_err(),
+            "set to NULL"
+        );
+        for list in ["a,,b", "\"a", "a b"] {
+            assert!(
+                one("search_path", session, Some(list), &none).is_err(),
+                "{list}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_over_the_limits_is_no_answer() {
+        let none = ParamState::default();
+        // The name, and E'' around the value.
+        let most = "x".repeat(MAX_PARAM_BYTES - "app.a".len() - 3);
+        assert!(one("app.a", None, Some(&most), &none).is_ok());
+        assert!(one("app.a", None, Some(&format!("{most}x")), &none).is_err());
+        let many = |n: usize| {
+            let names: BTreeSet<_> = (0..n).map(|i| format!("app.p{i}")).collect();
+            let rows = (0..n).map(|i| row(i, None, Some("1"))).collect();
+            answer(&names, rows, &ParamState::default())
+        };
+        assert!(many(MAX_PARAMS).is_ok_and(|r| r.len() == MAX_PARAMS));
+        assert!(many(MAX_PARAMS + 1).is_err());
+    }
+
+    #[test]
+    fn no_answer_says_nothing() {
+        let e = one("app.sesame", Some("session"), None, &ParamState::default()).unwrap_err();
+        assert_eq!(format!("{e:?}"), "Unanswered");
+        assert!(!e.to_string().contains("sesame"));
+    }
+}

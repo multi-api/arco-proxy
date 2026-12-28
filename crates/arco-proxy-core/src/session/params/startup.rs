@@ -121,7 +121,7 @@ fn split_options(options: &str) -> Vec<String> {
 
 /// The SQL text of a startup value, for `SET name = `. A list parameter ([`LIST_QUOTE`]) is split as PostgreSQL
 /// splits it and each element becomes a literal. `None` if the value contains NUL or the list does not parse.
-fn startup_literal(name: &str, raw: &str) -> Option<String> {
+pub(super) fn startup_literal(name: &str, raw: &str) -> Option<String> {
     if LIST_QUOTE.contains(&name) && !raw.trim().is_empty() {
         let elements = split_identifiers(raw)?;
         let literals = elements
@@ -157,7 +157,8 @@ pub(super) fn e_literal(raw: &str) -> Option<String> {
 }
 
 /// A comma-separated list of identifiers as PostgreSQL's `SplitIdentifierString` reads it: double quotes keep case
-/// (`""` for a quote), unquoted names fold to lower case.
+/// (`""` for a quote), unquoted names fold to lower case. Between quotes an identifier may be empty: `""` is what
+/// `SHOW search_path` gives after `SET search_path = ''`.
 fn split_identifiers(raw: &str) -> Option<Vec<String>> {
     let b = raw.as_bytes();
     let skip_ws = |mut i: usize| {
@@ -188,9 +189,6 @@ fn split_identifiers(raw: &str) -> Option<Vec<String>> {
                         i += 1;
                     }
                 }
-            }
-            if name.is_empty() {
-                return None;
             }
             out.push(String::from_utf8(name).ok()?);
         } else {
@@ -254,6 +252,20 @@ mod tests {
         }
     }
 
+    /// What `SHOW search_path` gives after `SET search_path = ''`.
+    #[test]
+    fn an_empty_identifier_is_one() {
+        assert_eq!(split_identifiers("\"\""), Some(vec![String::new()]));
+        assert_eq!(
+            split_identifiers("a, \"\" ,b"),
+            Some(vec!["a".into(), String::new(), "b".into()])
+        );
+        // Without quotes there is none.
+        for bad in ["", ",", "a,", "a,,b", "\""] {
+            assert_eq!(split_identifiers(bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn startup_parameters_become_ascii_literals() {
         let s = startup_state(&pairs(&[
@@ -288,6 +300,10 @@ mod tests {
             "empty element"
         );
         assert_eq!(startup_literal("search_path", ""), Some("E''".into()));
+        assert_eq!(
+            startup_literal("search_path", "\"\", a"),
+            Some("E'', E'a'".into())
+        );
         assert_eq!(e_literal("a\0b"), None);
         // Hostile values stay one literal, whatever standard_conforming_strings is.
         assert_eq!(

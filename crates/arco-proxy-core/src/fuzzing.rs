@@ -1,7 +1,12 @@
 //! The parsers of untrusted bytes that are private, for `tests/random_input.rs` and `fuzz/`. Not part of the API.
 
+use std::collections::BTreeSet;
+
+use bytes::Bytes;
+
 use crate::protocol::{CodecError, Message};
 use crate::session::fuzzing as session;
+use crate::session::params::ParamState;
 use crate::{admin, server};
 
 /// Every message in `bytes` as the session splits them, and the error that ends them.
@@ -39,8 +44,25 @@ pub fn console_command(sql: &str) {
     admin::parse_any(sql);
 }
 
+/// The query that asks a server for these settings of its session, for `tests/server.rs`.
+pub fn settings_question(names: &BTreeSet<String>) -> Option<String> {
+    session::settings_question(names)
+}
+
+/// What a client's record becomes by the rows of [`settings_question`]; `None` if they are no answer.
+pub fn settings_answer(
+    names: &BTreeSet<String>,
+    rows: Vec<Vec<Option<Bytes>>>,
+    startup: &ParamState,
+) -> Option<ParamState> {
+    session::settings_answer(names, rows, startup)
+}
+
+/// The most that is kept of those rows.
+pub const SETTINGS_ANSWER_BYTES: usize = session::SETTINGS_ANSWER_BYTES;
+
 /// The messages of a batch as a session holds them, each read from a segment of its own.
-pub fn received(segments: &[bytes::Bytes]) -> Vec<Message> {
+pub fn received(segments: &[Bytes]) -> Vec<Message> {
     session::received(segments)
 }
 

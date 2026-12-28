@@ -1,14 +1,17 @@
 //! Integration tests for the upstream connection. They need the throwaway PostgreSQL (`scripts/test-pg.sh up`).
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use arco_proxy_core::Secret;
 use arco_proxy_core::config::{PoolConfig, PoolKey, Upstream, UpstreamTls};
+use arco_proxy_core::fuzzing::{SETTINGS_ANSWER_BYTES, settings_answer, settings_question};
 use arco_proxy_core::server::{ServerConn, ServerError};
+use arco_proxy_core::session::params::{ParamState, classify};
 use bytes::Bytes;
 use test_support::{
-    TEST_CA, TestPg, assert_upstream_encryption, create_tenant, create_tenant_md5, plain_pg,
-    skipped, superuser_password, test_pg, test_pg_tls,
+    TEST_CA, TestPg, admin_client, assert_upstream_encryption, create_tenant, create_tenant_md5,
+    plain_pg, skipped, superuser_password, test_pg, test_pg_tls,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -447,6 +450,299 @@ async fn the_error_does_not_show_the_statement() {
         assert!(!text.contains("sesame"), "{text}");
         assert!(!text.contains("select"), "{text}");
     }
+}
+
+fn names(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+/// A record in which these statements were run.
+fn record(statements: &[&str]) -> ParamState {
+    let mut state = ParamState::default();
+    for sql in statements {
+        state.apply(&classify(sql).expect("a SET"));
+    }
+    state
+}
+
+/// The client's record as the server tells it.
+async fn ask(conn: &mut ServerConn, asked: &[&str], login: &ParamState) -> Option<ParamState> {
+    let names = names(asked);
+    let sql = settings_question(&names).expect("a question");
+    let rows = conn.rows(&sql, SETTINGS_ANSWER_BYTES).await.expect("rows");
+    settings_answer(&names, rows, login)
+}
+
+/// The bytes that `SHOW name` gives.
+async fn show(conn: &mut ServerConn, name: &str) -> Bytes {
+    let rows = conn.rows(&format!("SHOW {name}"), 1000).await;
+    rows.expect("SHOW")[0][0].clone().expect("a value")
+}
+
+/// Sets, asks, resets, and replays the answer: every setting has to be what it was.
+async fn comes_back(conn: &mut ServerConn, sets: &str, asked: &[&str]) {
+    conn.simple(sets).await.expect("set");
+    let mut before = Vec::new();
+    for name in asked {
+        before.push(show(conn, name).await);
+    }
+    let none = ParamState::default();
+    let answer = ask(conn, asked, &none).await.expect("an answer");
+    assert_eq!(answer.len(), asked.len(), "{sets}");
+    conn.simple("RESET ALL").await.expect("reset");
+    for (name, before) in asked.iter().zip(&before) {
+        assert_ne!(show(conn, name).await, before, "RESET {name}");
+    }
+    let replay = answer.diff_sql(&none).expect("something to replay");
+    conn.simple(&replay).await.expect("replay");
+    for (name, before) in asked.iter().zip(&before) {
+        assert_eq!(show(conn, name).await, before, "{name} after {sets}");
+    }
+    conn.simple("RESET ALL").await.expect("reset");
+}
+
+#[tokio::test]
+async fn settings_come_back_as_they_were() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t11_back").await;
+    for (sets, asked) in [
+        ("SET search_path = ''", &["search_path"][..]),
+        (
+            r#"SET search_path = "a,b", "c""d", public"#,
+            &["search_path"],
+        ),
+        ("SET DateStyle = 'German, DMY'", &["datestyle"]),
+        ("SET statement_timeout = '90s'", &["statement_timeout"]),
+        (
+            "SET app.tenant = U&'\\00D1u\\00F1oa'; SET client_encoding = LATIN1",
+            &["app.tenant", "client_encoding"],
+        ),
+    ] {
+        comes_back(&mut conn, sets, asked).await;
+    }
+    // The case of LATIN1 is one: the server wrote the value in it.
+    conn.simple("SET app.tenant = U&'\\00D1u\\00F1oa'; SET client_encoding = LATIN1")
+        .await
+        .expect("set");
+    assert_eq!(show(&mut conn, "app.tenant").await, &b"\xD1u\xF1oa"[..]);
+}
+
+/// PostgreSQL cuts each identifier of the name in a `SET`, but not what `current_setting` is given.
+#[tokio::test]
+async fn a_long_custom_name_is_found() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t11_long").await;
+    let name = format!("app.{}", "x".repeat(100));
+    comes_back(&mut conn, &format!("SET {name} = 'v'"), &[&name]).await;
+}
+
+/// Everything the question uses, by the name it would have without a schema, stands before `pg_catalog` in the
+/// client's path, and what can fail does.
+#[tokio::test]
+async fn the_question_uses_nothing_of_the_client() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t11_hostile").await;
+    let raises = |head: &str| {
+        format!(
+            "CREATE FUNCTION mine.{head} LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'used' USING ERRCODE = 'ZZ001'; END $$; "
+        )
+    };
+    let mut sql = "CREATE SCHEMA mine; ".to_string();
+    for head in [
+        "eq(text, text) RETURNS boolean",
+        "lower(text) RETURNS text",
+        "encode(bytea, text) RETURNS text",
+        "convert_to(text, name) RETURNS bytea",
+        "current_setting(text, boolean) RETURNS text",
+        "boom() RETURNS text",
+    ] {
+        sql += &raises(head);
+    }
+    sql += "CREATE OPERATOR mine.= (LEFTARG = text, RIGHTARG = text, FUNCTION = mine.eq); \
+            CREATE COLLATION mine.\"C\" (provider = icu, locale = 'tr'); \
+            CREATE VIEW mine.pg_settings AS SELECT mine.boom() AS name, mine.boom() AS source; \
+            CREATE TEMP VIEW pg_settings AS SELECT mine.boom() AS name, mine.boom() AS source; \
+            CREATE DOMAIN mine.text AS pg_catalog.text CHECK (false); \
+            CREATE DOMAIN mine.name AS pg_catalog.name CHECK (false); \
+            CREATE DOMAIN mine.int4 AS pg_catalog.int4 CHECK (false); \
+            CREATE DOMAIN mine.bool AS pg_catalog.bool CHECK (false); \
+            SET app.tenant = 'x'; SET intervalstyle = 'iso_8601'; \
+            SET standard_conforming_strings = off; SET backslash_quote = on; \
+            SET search_path = mine, pg_catalog, public";
+    conn.simple(&sql).await.expect("the client's own objects");
+
+    let asked = names(&["app.tenant", "intervalstyle", "search_path"]);
+    let question = settings_question(&asked).expect("a question");
+    let none = ParamState::default();
+    let rows = conn
+        .rows(&question, SETTINGS_ANSWER_BYTES)
+        .await
+        .expect("nothing of the client's runs");
+    let answer = settings_answer(&asked, rows, &none).expect("an answer");
+    assert_eq!(answer.get("app.tenant"), Some("E'x'"));
+    assert_eq!(answer.get("intervalstyle"), Some("E'iso_8601'"));
+    assert_eq!(
+        answer.get("search_path"),
+        Some("E'mine', E'pg_catalog', E'public'")
+    );
+
+    // Each of them would be used if the question did not name the schema.
+    for (qualified, bare) in [
+        ("pg_catalog.encode(", "encode("),
+        ("pg_catalog.convert_to(", "convert_to("),
+        ("pg_catalog.current_setting(", "current_setting("),
+        ("pg_catalog.lower(", "lower("),
+        ("OPERATOR(pg_catalog.=)", "="),
+        ("pg_catalog.pg_settings", "pg_settings"),
+    ] {
+        assert!(question.contains(qualified), "{qualified}");
+        let err = conn
+            .rows(&question.replace(qualified, bare), SETTINGS_ANSWER_BYTES)
+            .await
+            .expect_err(bare);
+        assert!(
+            matches!(&err, ServerError::Fatal { sqlstate } if sqlstate == "ZZ001"),
+            "{bare}: {err:?}"
+        );
+    }
+    let turkish = question.replace("pg_catalog.\"C\"", "\"C\"");
+    assert_ne!(turkish, question);
+    let rows = conn.rows(&turkish, SETTINGS_ANSWER_BYTES).await;
+    let answer = settings_answer(&asked, rows.expect("rows"), &none).expect("an answer");
+    assert_eq!(answer.get("intervalstyle"), None, "not found in Turkish");
+    // And the view itself is not theirs to replace, although the database is.
+    let err = conn
+        .simple("CREATE OR REPLACE VIEW pg_catalog.pg_settings AS SELECT 1")
+        .await
+        .expect_err("not the owner");
+    assert!(
+        matches!(&err, ServerError::Fatal { sqlstate } if sqlstate == "42501"),
+        "{err:?}"
+    );
+}
+
+/// The default collation of a database decides how `lower` folds: in Turkish `I` is not the capital of `i`.
+#[tokio::test]
+async fn the_language_of_the_database_does_not_matter() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let admin = admin_client(&pg, "postgres").await;
+    let row = admin
+        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .await
+        .expect("version");
+    if row.get::<_, i32>(0) < 150_000 {
+        skipped("a database has no ICU locale before PostgreSQL 15");
+        return;
+    }
+    let pw = create_tenant(&pg, "t11_turkish").await;
+    for sql in [
+        "DROP DATABASE t11_turkish WITH (FORCE)",
+        "CREATE DATABASE t11_turkish OWNER t11_turkish TEMPLATE template0 \
+         LOCALE_PROVIDER icu ICU_LOCALE 'tr'",
+    ] {
+        admin.batch_execute(sql).await.expect("a Turkish database");
+    }
+    let pool = pool("t11_turkish", "t11_turkish", &pw);
+    let mut conn = ServerConn::connect(&chosen(&pg), &pool, &[], TIMEOUT)
+        .await
+        .expect("connect");
+    // Not found, a default would pass for a custom name with a value.
+    let none = ParamState::default();
+    assert!(ask(&mut conn, &["intervalstyle"], &none).await == Some(none));
+    comes_back(
+        &mut conn,
+        "SET IntervalStyle = 'iso_8601'",
+        &["intervalstyle"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_default_is_not_recorded() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let pw = create_tenant(&pg, "t11_default").await;
+    let (up, pool) = (chosen(&pg), pool("t11_default", "t11_default", &pw));
+    let connect = || ServerConn::connect(&up, &pool, &[], TIMEOUT);
+    let mut conn = connect().await.expect("connect");
+    conn.simple("ALTER ROLE t11_default SET lock_timeout = '7s'")
+        .await
+        .expect("alter role");
+    let mut conn = connect().await.expect("connect");
+    assert_eq!(show(&mut conn, "lock_timeout").await, "7s");
+    conn.simple(
+        "SET statement_timeout = '90s'; RESET statement_timeout; \
+         SET app.tenant = 'x'; RESET app.tenant",
+    )
+    .await
+    .expect("set and reset");
+    let asked = [
+        "app.never",
+        "app.tenant",
+        "lock_timeout",
+        "no_such_setting",
+        "statement_timeout",
+    ];
+    let none = ParamState::default();
+    assert!(ask(&mut conn, &asked, &none).await == Some(none));
+    // What the client gave at login is its own again.
+    let login = record(&["SET lock_timeout = '1s'", "SET statement_timeout = '2s'"]);
+    assert!(ask(&mut conn, &asked, &login).await == Some(login));
+}
+
+/// A `SET` that failed is asked about too. The server has a value for this one and does not list it, as with a custom
+/// name, but replaying it would fail.
+#[tokio::test]
+async fn a_setting_nobody_can_set_is_not_recorded() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t11_hidden").await;
+    conn.simple("SET is_superuser = on")
+        .await
+        .expect_err("not to be set");
+    let none = ParamState::default();
+    let asked = ["is_superuser", "server_version"];
+    assert!(ask(&mut conn, &asked, &none).await == Some(none));
+}
+
+/// As many names and as many bytes as a record holds.
+#[tokio::test]
+async fn the_largest_record_can_be_asked() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t11_largest").await;
+    // 256 bytes each: the name (8), E'' around the value (3), the value.
+    let all: Vec<String> = (0..256).map(|i| format!("app.p{i:03}")).collect();
+    let value = "v".repeat(256 - 8 - 3);
+    let sets: Vec<String> = all.iter().map(|n| format!("SET {n} = '{value}'")).collect();
+    conn.simple(&sets.join("; ")).await.expect("set");
+    let asked: Vec<&str> = all.iter().map(String::as_str).collect();
+    let none = ParamState::default();
+    let answer = ask(&mut conn, &asked, &none).await.expect("an answer");
+    assert_eq!(answer.len(), 256);
+    // One byte more is too much.
+    let more = format!("SET app.p000 = '{value}v'");
+    conn.simple(&more).await.expect("set");
+    assert!(ask(&mut conn, &asked, &none).await.is_none());
 }
 
 /// Over TLS: nothing left from the handshake makes a fresh or used connection look dead, and a killed one is seen.

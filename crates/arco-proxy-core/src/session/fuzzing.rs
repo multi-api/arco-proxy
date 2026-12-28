@@ -1,6 +1,6 @@
 //! The session's part of [`crate::fuzzing`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hint::black_box;
 use std::io;
 use std::pin::{Pin, pin};
@@ -97,6 +97,21 @@ pub(crate) const CLASSIFIERS: [Classifier; 4] = [
         black_box(statements::is_transaction_exit(sql));
     }),
 ];
+
+/// See [`crate::fuzzing::SETTINGS_ANSWER_BYTES`].
+pub(crate) const SETTINGS_ANSWER_BYTES: usize = params::MAX_ANSWER_BYTES;
+
+pub(crate) fn settings_question(names: &BTreeSet<String>) -> Option<String> {
+    params::question(names)
+}
+
+pub(crate) fn settings_answer(
+    names: &BTreeSet<String>,
+    rows: Vec<Vec<Option<Bytes>>>,
+    startup: &params::ParamState,
+) -> Option<params::ParamState> {
+    params::answer(names, rows, startup).ok()
+}
 
 /// What a session keeps of the statements of a transaction that stays open.
 pub(crate) struct Transaction {

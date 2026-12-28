@@ -76,11 +76,13 @@
 //! Nothing here logs or formats statement text or values: `Debug` shows names at most.
 
 mod acts;
+mod ask;
 mod classify;
 mod client;
 mod startup;
 mod state;
 
+pub(crate) use ask::{MAX_ANSWER_BYTES, answer, question};
 pub(crate) use classify::{Act, Effect, classify_bytes};
 pub use classify::{SetStmt, classify};
 pub(crate) use client::{SessionParams, Tags};
