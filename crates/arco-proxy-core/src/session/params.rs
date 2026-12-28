@@ -24,6 +24,15 @@
 //! dropped when it rolls back. After a `ROLLBACK` in a block that had a savepoint the proxy cannot tell which changes
 //! survived: the held changes are dropped and the connection is marked dirty.
 //!
+//! # What the client is told
+//!
+//! Client libraries base their quoting and decoding on the reported parameters (`standard_conforming_strings`,
+//! `client_encoding`, ...). The session keeps the last value it told the client for each one: at login the set it
+//! sends is taken from a connection already brought to the client's startup parameters, and while the client holds a
+//! connection every reported value that differs from what it was told is sent to it, whether it changed through the
+//! client's own statement, the replay, or an earlier client. So whenever the client's statements run, what it was
+//! told is what is in force on the connection.
+//!
 //! Nothing here logs or formats statement text or values: `Debug` shows names at most.
 
 use std::collections::{BTreeMap, HashMap};
@@ -31,9 +40,11 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::ops::Range;
 
+use bytes::BytesMut;
+
 use super::extended::{Replies, Request};
 use super::statements::{ClientStatements, Tok, lex_spans, split_cstr};
-use crate::protocol::Message;
+use crate::protocol::{Message, parameter_status, write_message};
 
 /// Parameters one client session may hold. A `SET` beyond it is treated as `Unreadable`.
 pub const MAX_PARAMS: usize = 256;
@@ -408,27 +419,24 @@ impl ParamState {
     }
 
     /// The SQL that brings a server connection in state `server` to this state: `SET a = ..; RESET b; ..`, or
-    /// `None` when they are equal.
+    /// `None` when they are equal. `search_path` comes first, since other settings (`default_text_search_config`)
+    /// are checked against it. Values are compared as text: the same value spelled differently (`'UTC'` and `UTC`)
+    /// costs a replay.
     pub fn diff_sql(&self, server: &ParamState) -> Option<String> {
-        let mut sql = String::new();
-        let sep = |sql: &mut String| {
-            if !sql.is_empty() {
-                sql.push_str("; ");
-            }
-        };
+        let mut stmts: Vec<(&str, String)> = Vec::new();
         for (name, value) in &self.0 {
             if server.0.get(name) != Some(value) {
-                sep(&mut sql);
-                let _ = write!(sql, "SET {name} = {value}");
+                stmts.push((name, format!("SET {name} = {value}")));
             }
         }
         for name in server.0.keys() {
             if !self.0.contains_key(name) {
-                sep(&mut sql);
-                let _ = write!(sql, "RESET {name}");
+                stmts.push((name, format!("RESET {name}")));
             }
         }
-        (!sql.is_empty()).then_some(sql)
+        stmts.sort_by_key(|(name, _)| *name != "search_path");
+        let sql: Vec<String> = stmts.into_iter().map(|(_, s)| s).collect();
+        (!sql.is_empty()).then(|| sql.join("; "))
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -492,6 +500,8 @@ pub(crate) struct SessionParams {
     /// The unnamed prepared statement, and each portal, classified.
     unnamed: Option<SetStmt>,
     portals: HashMap<Vec<u8>, Option<SetStmt>>,
+    /// The last value the client was told for each reported parameter.
+    told: BTreeMap<String, String>,
 }
 
 impl SessionParams {
@@ -505,6 +515,54 @@ impl SessionParams {
             query: None,
             unnamed: None,
             portals: HashMap::new(),
+            told: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the startup packet set any parameter: then the login takes its reported values from a connection
+    /// brought to them.
+    pub(crate) fn has_startup(&self) -> bool {
+        !self.startup.is_empty()
+    }
+
+    /// The ParameterStatus set sent at login.
+    pub(crate) fn told_at_login(&mut self, reported: &[(String, String)]) {
+        self.told = reported.iter().cloned().collect();
+    }
+
+    /// A ParameterStatus from the connection this client holds: written to `out` unless the client was already told
+    /// this value.
+    pub(crate) fn relay_status(&mut self, msg: &Message, out: &mut BytesMut) {
+        let pair = split_cstr(&msg.payload).and_then(|(name, rest)| {
+            let (value, _) = split_cstr(rest)?;
+            Some((
+                std::str::from_utf8(name).ok()?,
+                std::str::from_utf8(value).ok()?,
+            ))
+        });
+        match pair {
+            Some((name, value)) if self.told.get(name).map(String::as_str) == Some(value) => {}
+            Some((name, value)) => {
+                self.told.insert(name.to_string(), value.to_string());
+                out.extend_from_slice(&parameter_status(name, value));
+            }
+            // Not readable as text: passed on as it came.
+            None => write_message(out, msg.tag, &msg.payload),
+        }
+    }
+
+    /// After checkout (and replay): tells the client each value the connection reports that differs from what the
+    /// client was told.
+    pub(crate) fn report_differences(
+        &mut self,
+        reported: &BTreeMap<String, String>,
+        out: &mut BytesMut,
+    ) {
+        for (name, value) in reported {
+            if self.told.get(name) != Some(value) {
+                self.told.insert(name.clone(), value.clone());
+                out.extend_from_slice(&parameter_status(name, value));
+            }
         }
     }
 
@@ -1485,5 +1543,77 @@ mod tests {
         st.apply(&s);
         assert!(!format!("{st:?}").contains("secret"));
         assert!(!format!("{st:?}").contains("application_name"));
+    }
+
+    #[test]
+    fn search_path_comes_first_in_a_diff() {
+        let client = state(&[
+            ("default_text_search_config", "'english'"),
+            ("search_path", "app"),
+            ("application_name", "'a'"),
+        ]);
+        assert_eq!(
+            client.diff_sql(&ParamState::default()).as_deref(),
+            Some(
+                "SET search_path = app; SET application_name = 'a'; SET default_text_search_config = 'english'"
+            )
+        );
+        let server = state(&[("search_path", "x"), ("a", "1")]);
+        assert_eq!(
+            ParamState::default().diff_sql(&server).as_deref(),
+            Some("RESET search_path; RESET a")
+        );
+    }
+
+    #[test]
+    fn client_is_told_only_what_differs() {
+        let status = |name: &str, value: &str| {
+            let framed = parameter_status(name, value);
+            Message {
+                tag: b'S',
+                payload: framed.slice(5..),
+            }
+        };
+        let names = |out: &BytesMut| {
+            let mut v = Vec::new();
+            let mut rest = &out[..];
+            while !rest.is_empty() {
+                let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+                let (name, tail) = split_cstr(&rest[5..1 + len]).unwrap();
+                let (value, _) = split_cstr(tail).unwrap();
+                v.push(format!(
+                    "{}={}",
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(value)
+                ));
+                rest = &rest[1 + len..];
+            }
+            v
+        };
+        let mut p = SessionParams::new(ParamState::default());
+        p.told_at_login(&pairs(&[("DateStyle", "ISO, MDY"), ("TimeZone", "UTC")]));
+        let mut out = BytesMut::new();
+        // The same value is not sent again; a different one is, once.
+        p.relay_status(&status("DateStyle", "ISO, MDY"), &mut out);
+        p.relay_status(&status("DateStyle", "German, DMY"), &mut out);
+        p.relay_status(&status("DateStyle", "German, DMY"), &mut out);
+        assert_eq!(names(&out), vec!["DateStyle=German, DMY"]);
+        out.clear();
+        // A connection that differs from what the client was told, in values the replay did not touch.
+        let reported: BTreeMap<String, String> = pairs(&[
+            ("DateStyle", "German, DMY"),
+            ("TimeZone", "Asia/Tokyo"),
+            ("application_name", "x"),
+        ])
+        .into_iter()
+        .collect();
+        p.report_differences(&reported, &mut out);
+        assert_eq!(
+            names(&out),
+            vec!["TimeZone=Asia/Tokyo", "application_name=x"]
+        );
+        out.clear();
+        p.report_differences(&reported, &mut out);
+        assert!(out.is_empty(), "nothing new");
     }
 }

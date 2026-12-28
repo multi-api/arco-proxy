@@ -4,6 +4,7 @@
 
 mod raw;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,7 +12,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
-use raw::{RawClient, bind, error_fields, execute, parse, sync, tags, values};
+use arco_proxy_core::protocol::Message;
+use raw::{RawClient, bind, execute, parse, sync, tags, values};
 use test_support::{TestPg, TestProxy, admin_client, create_tenant, spawn_proxy, test_pg};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -305,7 +307,9 @@ async fn reset_all_clears() {
     assert_eq!(show(&mut z, "application_name").await, "other");
     assert_eq!(tags(&z.query("RESET ALL").await), "CSZ");
     assert_eq!(first(&y, "show application_name").await, "");
-    assert_eq!(show(&mut z, "application_name").await, "zed");
+    // The replay that restores it is reported to the client (see `reset_all_reports_the_values_in_force`).
+    let mut told = Told::of(&z);
+    assert_eq!(told.show(&mut z, "application_name").await, "zed");
 }
 
 #[tokio::test]
@@ -393,14 +397,12 @@ async fn rejected_startup_parameter_closes_the_client() {
     let Some(env) = setup("rejected").await else {
         return;
     };
-    let mut x = env.raw_with(&[("no_such_parameter", "1")]).await.unwrap();
-    x.send_query("select 1").await;
-    let m = x.recv().await;
+    // The replay runs at login, so the FATAL comes before the first ReadyForQuery, as from PostgreSQL.
+    let err = env.raw_with(&[("no_such_parameter", "1")]).await.err();
     assert_eq!(
-        error_fields(&m),
-        ("42704".into(), "could not apply session parameters".into())
+        err,
+        Some(("42704".into(), "could not apply session parameters".into()))
     );
-    assert!(x.try_recv().await.is_none(), "the client is closed");
     // The connection stays usable for the others, with nothing of the failed client on it.
     let y = env.client().await;
     assert_eq!(first(&y, "select 1").await, "1");
@@ -437,6 +439,12 @@ async fn transactions_during(
     xact_commits(admin, &env.name).await - before
 }
 
+/// Two clients with equal parameters (same text: values are compared as text, so the same value spelled
+/// differently would cost a replay) share the backend without any replay.
+///
+/// Three-try fallback: `xact_commit` is database-wide, and an autovacuum worker visiting the database can add a
+/// commit inside the window. The exact count is accepted on any one of three tries; a proxy that replays adds at
+/// least one transaction on every try, so it fails all three.
 #[tokio::test]
 async fn equal_state_costs_no_round_trip() {
     let Some(env) = setup("equalstate").await else {
@@ -461,7 +469,7 @@ async fn equal_state_costs_no_round_trip() {
     c.batch_execute("set search_path to pg_catalog")
         .await
         .unwrap();
-    // A worker of another database can still count once in a window: an exact result on one of three tries.
+    // The three-try fallback (see the doc comment).
     let mut seen = Vec::new();
     for _ in 0..3 {
         let n = transactions_during(&env, &admin, &a, async || {
@@ -490,4 +498,179 @@ async fn equal_state_costs_no_round_trip() {
     })
     .await;
     assert!(n >= 20, "replays are counted: {n}");
+}
+
+/// What a raw client has been told about reported parameters: the ParameterStatus set at login, then every
+/// ParameterStatus since.
+struct Told(HashMap<String, String>);
+
+impl Told {
+    fn of(c: &RawClient) -> Self {
+        Self(c.params.iter().cloned().collect())
+    }
+
+    fn absorb(&mut self, msgs: &[Message]) {
+        for m in msgs.iter().filter(|m| m.tag == b'S') {
+            let mut parts = m.payload.split(|b| *b == 0);
+            let name = String::from_utf8_lossy(parts.next().unwrap()).into_owned();
+            let value = String::from_utf8_lossy(parts.next().unwrap()).into_owned();
+            self.0.insert(name, value);
+        }
+    }
+
+    fn get(&self, name: &str) -> &str {
+        self.0.get(name).map_or("<never told>", String::as_str)
+    }
+
+    /// `SHOW name`, taking in any ParameterStatus that came with the reply.
+    async fn show(&mut self, c: &mut RawClient, name: &str) -> String {
+        let r = c.query(&format!("show {name}")).await;
+        self.absorb(&r);
+        assert!(tags(&r).ends_with("TDCZ"), "{}", tags(&r));
+        values(&r).remove(0)
+    }
+
+    /// Asserts that for every reported parameter in `names` what the client was told is what `SHOW` returns,
+    /// checking each in a fresh transaction (the backend moves between clients in between).
+    async fn assert_truthful(&mut self, c: &mut RawClient, names: &[&str]) {
+        for name in names {
+            let shown = self.show(c, name).await;
+            assert_eq!(self.get(name), shown, "{name}: told vs SHOW");
+        }
+    }
+}
+
+const REPORTED: [&str; 6] = [
+    "standard_conforming_strings",
+    "DateStyle",
+    "client_encoding",
+    "TimeZone",
+    "IntervalStyle",
+    "application_name",
+];
+
+#[tokio::test]
+async fn startup_parameter_is_reported_truthfully() {
+    let Some(env) = setup("reported").await else {
+        return;
+    };
+    let mut x = env
+        .raw_with(&[
+            ("standard_conforming_strings", "off"),
+            ("DateStyle", "German"),
+        ])
+        .await
+        .unwrap();
+    let mut told = Told::of(&x);
+    assert_eq!(told.get("standard_conforming_strings"), "off", "at login");
+    assert_eq!(told.get("DateStyle"), "German, DMY", "at login");
+    let y = env.client().await;
+    for _ in 0..3 {
+        assert_eq!(first(&y, "show DateStyle").await, "ISO, MDY");
+        assert_eq!(first(&y, "show standard_conforming_strings").await, "on");
+        told.assert_truthful(&mut x, &REPORTED).await;
+        assert_eq!(told.get("standard_conforming_strings"), "off");
+        assert_eq!(told.get("DateStyle"), "German, DMY");
+        let r = x.query("BEGIN").await;
+        told.absorb(&r);
+        assert_eq!(told.show(&mut x, "DateStyle").await, "German, DMY");
+        told.absorb(&x.query("COMMIT").await);
+    }
+}
+
+#[tokio::test]
+async fn reported_parameter_change_from_replay_reaches_the_client() {
+    let Some(env) = setup("replayreport").await else {
+        return;
+    };
+    let mut a = env
+        .raw_with(&[("application_name", "alpha"), ("TimeZone", "Asia/Tokyo")])
+        .await
+        .unwrap();
+    let mut told_a = Told::of(&a);
+    let mut b = env.raw().await;
+    let mut told_b = Told::of(&b);
+    for sql in [
+        "SET DateStyle = 'SQL, DMY'",
+        "SET IntervalStyle = 'postgres_verbose'",
+        "SET TimeZone = 'America/Santiago'",
+        "SET application_name = 'bee'",
+        "SET standard_conforming_strings = off",
+        "SET client_encoding = 'LATIN1'",
+    ] {
+        told_b.absorb(&b.query(sql).await);
+    }
+    for _ in 0..2 {
+        told_a.assert_truthful(&mut a, &REPORTED).await;
+        assert_eq!(told_a.get("application_name"), "alpha");
+        assert_eq!(told_a.get("TimeZone"), "Asia/Tokyo");
+        told_b.assert_truthful(&mut b, &REPORTED).await;
+        assert_eq!(told_b.get("DateStyle"), "SQL, DMY");
+        assert_eq!(told_b.get("client_encoding"), "LATIN1");
+    }
+}
+
+#[tokio::test]
+async fn reset_all_reports_the_values_in_force() {
+    let Some(env) = setup("resetreport").await else {
+        return;
+    };
+    let mut z = env
+        .raw_with(&[
+            ("application_name", "zed"),
+            ("standard_conforming_strings", "off"),
+        ])
+        .await
+        .unwrap();
+    let mut told = Told::of(&z);
+    assert_eq!(told.get("application_name"), "zed");
+    told.absorb(&z.query("SET application_name = 'other'").await);
+    told.assert_truthful(&mut z, &REPORTED).await;
+    // Right after RESET ALL the server has its defaults, and says so.
+    let r = z.query("RESET ALL").await;
+    told.absorb(&r);
+    assert_eq!(tags(&r), "CSSZ");
+    assert_eq!(told.get("application_name"), "");
+    assert_eq!(told.get("standard_conforming_strings"), "on");
+    // From the next transaction on, the startup values are back, and reported.
+    told.assert_truthful(&mut z, &REPORTED).await;
+    assert_eq!(told.get("application_name"), "zed");
+    assert_eq!(told.get("standard_conforming_strings"), "off");
+    // DISCARD ALL likewise.
+    told.absorb(&z.query("DISCARD ALL").await);
+    told.assert_truthful(&mut z, &REPORTED).await;
+    assert_eq!(told.get("application_name"), "zed");
+}
+
+/// A SET in a block committed with an extended-protocol COMMIT is kept.
+#[tokio::test]
+async fn set_committed_through_extended_commit_is_tracked() {
+    let Some(env) = setup("extcommit").await else {
+        return;
+    };
+    let mut x = env.raw().await;
+    let y = env.client().await;
+    let step = |sql: &str| {
+        vec![
+            parse("", sql, &[]),
+            bind("", "", &[]),
+            execute("", 0),
+            sync(),
+        ]
+    };
+    for sql in ["BEGIN", "set statement_timeout = 4242", "COMMIT"] {
+        let r = x.exchange(&step(sql)).await;
+        assert_eq!(tags(&r), "12CZ", "{sql}");
+    }
+    assert_eq!(first(&y, "show statement_timeout").await, "0");
+    assert_eq!(show(&mut x, "statement_timeout").await, "4242ms");
+    // One batch from BEGIN to COMMIT as well.
+    let mut batch = Vec::new();
+    for sql in ["BEGIN", "set lock_timeout = 4343", "COMMIT"] {
+        batch.extend(step(sql).into_iter().take(3));
+    }
+    batch.push(sync());
+    assert_eq!(tags(&x.exchange(&batch).await), "12C12C12CZ");
+    assert_eq!(first(&y, "show lock_timeout").await, "0");
+    assert_eq!(show(&mut x, "lock_timeout").await, "4343ms");
 }

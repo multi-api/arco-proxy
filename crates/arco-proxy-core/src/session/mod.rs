@@ -364,18 +364,15 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         session.farewell("0A000", message).await;
         return Err(SessionError::Refused(message));
     }
-    let params = match shared.client_params(&session.pool).await {
-        Ok(p) => p,
-        Err(CheckoutError::WaitTimeout) => {
-            session.farewell("53300", NO_CONNECTION).await;
-            return Err(SessionError::Server("no server connection available"));
-        }
-        Err(CheckoutError::Connect(e)) => {
-            log_upstream(session.pool.key(), &e);
-            session.farewell("08006", UPSTREAM_UNAVAILABLE).await;
-            return Err(SessionError::Server("could not open a server connection"));
+    let params = if session.params.has_startup() {
+        session.login_params().await?
+    } else {
+        match shared.client_params(&session.pool).await {
+            Ok(p) => p,
+            Err(e) => return Err(session.login_checkout_failed(e).await),
         }
     };
+    session.params.told_at_login(&params);
     let cancel: CancelKey = shared.cancels.register(login.key_len);
     session.cancel_pid = cancel.pid();
     for (name, value) in &params {
@@ -568,29 +565,80 @@ where
     /// runs on it: one simple query whose replies are not relayed. If the server rejects it (a startup parameter it
     /// does not accept), the client is closed with FATAL and the server's SQLSTATE, as PostgreSQL refuses such a
     /// startup packet; the connection is reset before it goes back to its pool.
+    /// The client is then told every reported value of the connection that differs from what it was told.
     async fn replay_params(&mut self) -> Result<(), SessionError> {
         let conn = self.checkout.as_mut().expect("replay needs a connection");
-        let Some(sql) = self.params.diff_sql(conn.session()) else {
-            return Ok(());
-        };
-        match conn.simple(&sql).await {
+        match replay(&self.params, conn).await {
             Ok(()) => {
-                self.params.replayed(conn.session_mut());
+                self.params.report_differences(&conn.params, &mut self.out);
                 Ok(())
             }
-            Err(ServerError::Fatal { sqlstate }) => {
-                conn.session_mut().mark_dirty();
-                if let Some(conn) = self.checkout.take() {
-                    put_back(conn).await;
-                }
-                let valid =
-                    sqlstate.len() == 5 && sqlstate.bytes().all(|c| c.is_ascii_alphanumeric());
-                self.farewell(if valid { &sqlstate } else { "XX000" }, PARAMS_REJECTED)
-                    .await;
-                Err(SessionError::Server(PARAMS_REJECTED))
+            Err(e) => {
+                let conn = self.checkout.take().expect("replay needs a connection");
+                self.replay_failed(conn, e).await
             }
-            Err(_) => self.server_lost().await,
         }
+    }
+
+    /// Login of a client whose startup packet sets parameters: a connection is checked out and brought to them, and
+    /// its reported values are what the client is told at login. A rejected replay closes the client as at
+    /// checkout. No client statement runs here, so no cancel link is needed.
+    async fn login_params(&mut self) -> Result<Vec<(String, String)>, SessionError> {
+        let mut conn = match self
+            .pool
+            .checkout(self.shared.config.node.query_wait_timeout)
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => return Err(self.login_checkout_failed(e).await),
+        };
+        self.shared.note_params(&conn);
+        match replay(&self.params, &mut conn).await {
+            Ok(()) => {
+                let reported = conn
+                    .params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                put_back(conn).await;
+                Ok(reported)
+            }
+            Err(e) => self.replay_failed(conn, e).await.map(|()| Vec::new()),
+        }
+    }
+
+    /// No connection could be had at login: FATAL, as for the first ParameterStatus set.
+    async fn login_checkout_failed(&mut self, e: CheckoutError) -> SessionError {
+        match e {
+            CheckoutError::WaitTimeout => {
+                self.farewell("53300", NO_CONNECTION).await;
+                SessionError::Server("no server connection available")
+            }
+            CheckoutError::Connect(e) => {
+                log_upstream(self.pool.key(), &e);
+                self.farewell("08006", UPSTREAM_UNAVAILABLE).await;
+                SessionError::Server("could not open a server connection")
+            }
+        }
+    }
+
+    /// The replay failed on `conn` (no longer held): always an error. A server that rejected it gets the
+    /// connection back after a reset; the client gets FATAL with the server's SQLSTATE and fixed text.
+    async fn replay_failed(
+        &mut self,
+        mut conn: Checkout<C>,
+        e: ServerError,
+    ) -> Result<(), SessionError> {
+        let ServerError::Fatal { sqlstate } = e else {
+            conn.discard();
+            return self.server_lost().await;
+        };
+        conn.session_mut().mark_dirty();
+        put_back(conn).await;
+        let valid = sqlstate.len() == 5 && sqlstate.bytes().all(|c| c.is_ascii_alphanumeric());
+        self.farewell(if valid { &sqlstate } else { "XX000" }, PARAMS_REJECTED)
+            .await;
+        Err(SessionError::Server(PARAMS_REJECTED))
     }
 
     /// A simple Query: check out a connection if none is held, forward, relay the reply. A query that is exactly a
@@ -677,16 +725,23 @@ where
                 return self.server_lost().await;
             }
             self.params.on_query_reply(&msg, conn.session_mut());
+            if msg.tag == b'S' {
+                self.params.relay_status(&msg, &mut self.out);
+                continue;
+            }
             if msg.tag == b'W' {
                 return self.refuse_copy_both(in_transaction).await;
             }
             write_message(&mut self.out, msg.tag, &msg.payload);
             match msg.tag {
                 b'Z' => {
-                    if conn.tx_status() == b'I' {
+                    // The client has its reply before a dirty connection is reset.
+                    let idle = conn.tx_status() == b'I';
+                    let flushed = self.flush_or_drop().await;
+                    if idle {
                         self.release().await;
                     }
-                    return self.flush_or_drop().await;
+                    return flushed;
                 }
                 b'G' => {
                     self.flush_or_drop().await?;
@@ -803,6 +858,11 @@ where
         if msg.tag == b'E' && is_fatal(&msg.payload) {
             return self.server_lost().await.map(|()| false);
         }
+        if msg.tag == b'S' {
+            // As for a simple Query; the reply slots let ParameterStatus through anywhere.
+            self.params.relay_status(&msg, &mut self.out);
+            return Ok(false);
+        }
         let conn = self.checkout.as_mut().expect("a reply needs a connection");
         if clears_statements(&msg) {
             self.statements.clear();
@@ -846,10 +906,12 @@ where
                 if !self.replies.is_empty() {
                     return self.desync().await.map(|()| false);
                 }
-                if conn.tx_status() == b'I' {
+                // The client has its reply before a dirty connection is reset.
+                let idle = conn.tx_status() == b'I';
+                self.flush_or_drop().await?;
+                if idle {
                     self.release().await;
                 }
-                self.flush_or_drop().await?;
                 Ok(false)
             }
         }
@@ -1025,6 +1087,16 @@ where
             _ => conn.discard(),
         }
     }
+}
+
+/// Brings `conn` to the client's session parameters: [`SessionParams::diff_sql`] as one simple query whose replies
+/// are read and dropped (ParameterStatus values stay recorded on the connection).
+async fn replay(params: &SessionParams, conn: &mut ServerConn) -> Result<(), ServerError> {
+    if let Some(sql) = params.diff_sql(conn.session()) {
+        conn.simple(&sql).await?;
+        params.replayed(conn.session_mut());
+    }
+    Ok(())
 }
 
 /// Returns an idle connection to its pool. One whose session parameters the proxy lost track of (dirty) runs
