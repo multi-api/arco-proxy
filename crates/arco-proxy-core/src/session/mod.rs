@@ -105,9 +105,7 @@ use crate::protocol::{
 use crate::server::{Outgoing, ServerConn, ServerError, WritePos};
 use crate::stats::{self, Refusal};
 use events::Events;
-use extended::{
-    Event, IN_FAILED_TRANSACTION, Plan, REPLY_COST, RESERVED_NAME, Replies, Request, memory_cost,
-};
+use extended::{Event, IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Replies, Request, memory_cost};
 use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams, SetStmt};
 use statements::{
     ClientStatements, Deallocate, StatementId, StatementKey, parse_deallocate, touches_server_names,
@@ -668,7 +666,7 @@ struct Session<S, C: Connector> {
     /// Replies still owed for what was sent, and whether the server skips to the next `Sync`.
     replies: Replies,
     /// Their share of the budget.
-    replies_memory: Option<Reservation>,
+    replies_memory: Option<ReplyMemory>,
     /// The batch being answered, while it may still have to be sent again.
     retry: Option<Retry>,
     /// Extended-protocol messages reached the server after its last ReadyForQuery.
@@ -694,17 +692,19 @@ struct Retry {
     sets: Vec<Option<Arc<SetStmt>>>,
     /// Shared with [`Session::exchange`], which holds the messages as well until they are written: the bytes are given
     /// back when both are done.
-    memory: Option<Arc<BatchMemory>>,
+    memory: Option<Arc<Reservation>>,
     /// Where the batch's replies start in `Session::out`.
     start: usize,
     stale: Option<Stale>,
 }
 
-/// The bytes of a batch in the node's memory budget. Those of its named statements are shared with the client's entries
-/// for them, which keep them when the batch is done.
-struct BatchMemory {
-    _statements: Vec<Arc<Reservation>>,
-    _rest: Reservation,
+/// The bytes in the node's memory budget of what is held of batches until they are answered.
+struct ReplyMemory {
+    /// Of their named statements, which the slots can keep when the client has none of that name any more. Shared with the
+    /// client's entries for them, which keep them when the batch is done.
+    statements: Vec<Arc<Reservation>>,
+    /// Of the reply slots.
+    rest: Reservation,
 }
 
 /// The error that found a shared statement stale, withheld from the client.
@@ -1188,7 +1188,7 @@ where
             Deallocate::Name(name) => {
                 let message = format!(
                     "prepared statement \"{}\" does not exist",
-                    String::from_utf8_lossy(&name)
+                    extended::shown(&name)
                 );
                 return self.refuse("26000", &message).await;
             }
@@ -1364,22 +1364,22 @@ where
                 }
             }
         }
+        let mut unanswered = extended::unanswered_cost(&reqs);
         if reqs.len() > LONG_BATCH {
             let cache = self.shared.smallest_cache.load(Ordering::Relaxed);
             let more = extended::repreparing_cost(&reqs, &self.statements, cache);
-            let Some(more) = self.shared.reserve(self.pool.counters(), more) else {
+            unanswered += more.unanswered;
+            let Some(more) = self.shared.reserve(self.pool.counters(), more.all) else {
                 drop((reqs, statements, memory));
                 return self.refuse_for_memory(last).await;
             };
             Reservation::add(&mut memory, more);
         }
-        let owed = memory.as_mut().map(|m| m.split(reqs.len() * REPLY_COST));
-        let memory = memory.map(|rest| {
-            Arc::new(BatchMemory {
-                _statements: statements,
-                _rest: rest,
-            })
+        let owed = memory.as_mut().map(|m| ReplyMemory {
+            statements,
+            rest: m.split(unanswered),
         });
+        let memory = memory.map(Arc::new);
         if self.checkout.is_none() {
             if self.replies.discarding() {
                 // An earlier batch failed before reaching a server: skip to the Sync, as PostgreSQL would.
@@ -1402,9 +1402,6 @@ where
                 return self.flush().await;
             }
         }
-        if let Some(owed) = owed {
-            Reservation::add(&mut self.replies_memory, owed);
-        }
         let conn = self.checkout.as_mut().expect("checked out above");
         let failed_tx = conn.tx_status() == b'E';
         let sets = self.params.tag_batch(&reqs, &self.statements);
@@ -1417,6 +1414,17 @@ where
             may_repeat,
         );
         plan.tag_executes(&sets);
+        if let Some(mut owed) = owed {
+            // One that was refused is held by its request only, besides here.
+            owed.statements.retain(|s| Arc::strong_count(s) > 2);
+            match &mut self.replies_memory {
+                Some(held) => {
+                    held.statements.append(&mut owed.statements);
+                    held.rest.absorb(owed.rest);
+                }
+                None => self.replies_memory = Some(owed),
+            }
+        }
         // Here and not where a batch is sent: it may be sent twice.
         self.pool.counters().queries.add(plan.queries);
         if plan.described.is_empty() {
@@ -1548,7 +1556,7 @@ where
     async fn send_plan(
         &mut self,
         plan: Plan,
-        memory: Option<Arc<BatchMemory>>,
+        memory: Option<Arc<Reservation>>,
     ) -> Result<(), SessionError> {
         let conn = self.checkout.as_mut().expect("a plan needs a connection");
         self.unsynced = true;
@@ -1563,7 +1571,7 @@ where
     async fn exchange(
         &mut self,
         batch: Outgoing,
-        memory: Option<Arc<BatchMemory>>,
+        memory: Option<Arc<Reservation>>,
     ) -> Result<(), SessionError> {
         let mut pos = WritePos::default();
         let mut client_copy = false;
@@ -1592,6 +1600,9 @@ where
             }
             // The server sends nothing more before the client's next Sync or Flush (after a COPY fed by the client).
             if !self.replies.awaiting() {
+                if self.replies.is_empty() {
+                    self.answered();
+                }
                 return self.flush_or_drop().await;
             }
             let Some(conn) = self.checkout.as_mut() else {
@@ -1695,11 +1706,12 @@ where
             Ok(Event::CopyBoth) => self.refuse_copy_both(true).await.map(|()| false),
             Ok(Event::Ready(_)) => {
                 self.unsynced = false;
-                self.replies_memory = None;
                 if !self.replies.is_empty() {
                     return self.desync().await.map(|()| false);
                 }
-                if conn.tx_status() == b'I' {
+                let idle = conn.tx_status() == b'I';
+                self.answered();
+                if idle {
                     self.release_and_flush().await?;
                 } else {
                     self.client.in_transaction();
@@ -1708,6 +1720,12 @@ where
                 Ok(false)
             }
         }
+    }
+
+    /// Nothing is owed any more for what was sent.
+    fn answered(&mut self) {
+        self.replies.free();
+        self.replies_memory = None;
     }
 
     /// The server sent a reply the batch does not allow: the connection is out of step and is closed.

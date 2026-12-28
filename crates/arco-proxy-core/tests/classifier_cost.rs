@@ -342,12 +342,17 @@ fn what_a_transaction_keeps_of_its_sets_is_bounded() {
 }
 
 /// Batches of messages that take far more than their bytes.
-const BATCHES: [&str; 11] = [
+const BATCHES: [&str; 16] = [
     "Executes",
     "statements",
     "unnamed statements",
     "Closes",
+    "Closes of statements",
     "Binds of no statement",
+    "Binds of no statement, long names",
+    "Parses of a name in use",
+    "Parses of a name in use, long",
+    "unnamed statements that are refused",
     "statements the connection lacks",
     "statements of the same batch",
     "statements closed and parsed again",
@@ -402,6 +407,21 @@ fn one_batch_of(kind: &str) -> Vec<Message> {
         "statements" => each(&|i| parse_named(&format!("s{i}"), &i.to_string())),
         "unnamed statements" => each(&|i| parse_named("", &i.to_string())),
         "Closes" => each(&|i| message(b'C', format!("Ss{i}\0").into_bytes())),
+        "Closes of statements" => each(&|i| message(b'C', format!("Sbig{i}\0").into_bytes())),
+        "Binds of no statement, long names" => {
+            each(&|_| message(b'B', [&b"\0"[..], &[0xFF; 1024], &[0; 7]].concat()))
+        }
+        "Parses of a name in use" => each(&|i| parse_named("s", &i.to_string())),
+        "Parses of a name in use, long" => each(&|i| {
+            let sql = i.to_string();
+            message(
+                b'P',
+                [&[0xFF; 1024], &b"\0"[..], sql.as_bytes(), &[0; 3]].concat(),
+            )
+        }),
+        "unnamed statements that are refused" => {
+            each(&|_| parse_named("", &format!("prepare {NAME} as select 1")))
+        }
         "Binds of no statement" => each(&|i| bind_named(&format!("none{i}"))),
         "statements the connection lacks" => each(&|i| bind_named(&format!("big{}", i % 300))),
         "statements of the same batch" => round(&long_text, false),
@@ -412,29 +432,31 @@ fn one_batch_of(kind: &str) -> Vec<Message> {
     }
 }
 
+/// A session with the statements `big0` to `big299`, of which its connection keeps 200.
+fn fresh() -> Transaction {
+    let mut t = Transaction::new();
+    for i in 0..300 {
+        t.batch(vec![parse_named(&format!("big{i}"), &long_text(i))]);
+    }
+    t
+}
+
+/// Each message comes in a segment of its own, as from a client that writes them one by one.
+fn segments(batch: Vec<Message>) -> Vec<bytes::Bytes> {
+    let mut segments = Vec::with_capacity(batch.len());
+    for m in batch {
+        let mut framed = bytes::BytesMut::with_capacity(5 + m.payload.len());
+        write_message(&mut framed, m.tag, &m.payload);
+        segments.push(framed.freeze());
+    }
+    segments
+}
+
 #[test]
 #[ignore = "run by a_batch_takes_no_more_than_is_counted"]
 fn one_batch() {
     let kind = std::env::var(TEXT).expect(TEXT);
-    // Has the statements `big0` to `big299`, of which the connection keeps 200.
-    let fresh = || {
-        let mut t = Transaction::new();
-        for i in 0..300 {
-            t.batch(vec![parse_named(&format!("big{i}"), &long_text(i))]);
-        }
-        t
-    };
     let mut t = fresh();
-    // Each message comes in a segment of its own, as from a client that writes them one by one.
-    let segments = |batch: Vec<Message>| {
-        let mut segments = Vec::with_capacity(batch.len());
-        for m in batch {
-            let mut framed = bytes::BytesMut::with_capacity(5 + m.payload.len());
-            write_message(&mut framed, m.tag, &m.payload);
-            segments.push(framed.freeze());
-        }
-        segments
-    };
     let sent = segments(one_batch_of(&kind));
     let messages = sent.len();
     let grown = growth(|| {
@@ -445,6 +467,56 @@ fn one_batch() {
     // Afterwards, or its own copies would hide the growth.
     let counted = fresh().counted(one_batch_of(&kind));
     println!("\nresult: {grown} {counted} {messages}");
+}
+
+const WAITING: &str = "ARCO_COST_WAITING";
+
+/// As many sessions as [`WAITING`] says, one after the other, send a batch that the server does not answer, as when its
+/// first statement takes long.
+#[test]
+#[ignore = "run by a_batch_that_waits_takes_no_more_than_is_counted"]
+fn batches_that_wait() {
+    let var = |name| std::env::var(name).expect(name);
+    let (kind, waiting) = (var(TEXT), var(WAITING).parse().expect(WAITING));
+    let sent = segments(one_batch_of(&kind));
+    let mut sessions: Vec<_> = (0..waiting).map(|_| fresh()).collect();
+    let mut kept = Vec::with_capacity(waiting);
+    let grown = growth(|| {
+        for t in &mut sessions {
+            kept.push(t.unanswered(fuzzing::received(&sent)));
+        }
+    });
+    let counted = fresh().counted_unanswered(one_batch_of(&kind));
+    println!("\nresult: {grown} {counted} {}", kept.len());
+}
+
+/// What is kept of a batch from when it is written until it is answered, which can take as long as a statement runs. The
+/// allocator does not give back what is freed between what is kept, so one batch does not tell; but each further one takes
+/// the room that the one before it left, and adds what stays.
+#[test]
+fn a_batch_that_waits_takes_no_more_than_is_counted() {
+    if peak().is_none() {
+        return println!("skipped: no /proc/self/status");
+    }
+    const MORE: usize = 8;
+    let mut wrong = Vec::new();
+    for kind in BATCHES {
+        let run = |waiting: usize| {
+            let env = [(TEXT, kind), (WAITING, &waiting.to_string())];
+            let [grown, counted, _] = alone("batches_that_wait", &env)[..] else {
+                panic!("three numbers");
+            };
+            (grown, counted)
+        };
+        let ((one, counted), (all, _)) = (run(1), run(1 + MORE));
+        let each = all.saturating_sub(one) / MORE;
+        println!("{kind}: {each} bytes stay, counted {counted}");
+        // The allocator rounds, by less than a page and one per cent.
+        if each == 0 || each > counted + counted / 100 + 4096 {
+            wrong.push(kind);
+        }
+    }
+    assert!(wrong.is_empty(), "not covered: {wrong:?}");
 }
 
 /// The proxy's records of a small message, and of a statement it keeps, count toward `memory_limit` by an estimate. It

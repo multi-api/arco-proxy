@@ -632,6 +632,54 @@ async fn a_crowd_of_small_messages_stays_within_the_limit() {
     crowd("crowdsmall", frames, &expected).await;
 }
 
+/// What the proxy keeps of a batch while its first statement runs stays counted: the errors it will not come to as well,
+/// of which each shows the start of a name.
+#[tokio::test]
+async fn a_batch_that_waits_for_its_first_statement_stays_counted() {
+    const PARSES: usize = 20_000;
+    let http = free_port();
+    let node = format!("memory_limit = \"256MiB\"\n[http]\nlisten = \"127.0.0.1:{http}\"");
+    let Some(env) = setup("waits", &node, false).await else {
+        return;
+    };
+    let mut c = env.client().await;
+    let long = [&[0xFF; 1024][..], b"\0select 1\0\0\0"].concat();
+    let mut frames = vec![
+        (b'P', long.clone()),
+        parse("", "select pg_sleep(4)::text", &[]),
+        bind("", "", &[]),
+        execute("", 0),
+    ];
+    frames.extend((0..PARSES).map(|_| (b'P', long.clone())));
+    frames.push(sync());
+    c.send_all(&frames).await;
+    // Written, so that nothing but what waits is left: the bytes of the names alone are 20 MB.
+    let least = PARSES * 300;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut most = 0;
+    let used = loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let used = memory_used(http).await;
+        most = most.max(used);
+        if used < most / 2 || Instant::now() > deadline {
+            break used;
+        }
+    };
+    println!("{most} bytes counted, {used} once written");
+    assert!(used < most / 2, "never written");
+    assert!(used >= least, "only {used} bytes are counted");
+    let reply = c.until_ready().await;
+    let name = "?".repeat(63);
+    let error = format!("prepared statement \"{name}\" already exists");
+    assert_eq!(told(&reply), format!("112DCEZ {:?}", [("42P05", error)]));
+    // The first one is stored.
+    assert!((1024..2048).contains(&memory_used(http).await));
+    let unknown = (b'B', [&b"\0"[..], &[0xFF; 80], &[0; 7]].concat());
+    let reply = c.exchange(&[unknown, sync()]).await;
+    let error = format!("prepared statement \"{name}\" does not exist");
+    assert_eq!(told(&reply), format!("EZ {:?}", [("26000", error)]));
+}
+
 /// COPY data goes on to the server as it comes, however long the client's messages are.
 #[tokio::test]
 async fn copy_data_is_not_held() {

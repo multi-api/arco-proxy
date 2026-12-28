@@ -46,11 +46,11 @@ pub fn ready_for_query(status: u8) -> Bytes {
 }
 
 pub fn parse_complete() -> Bytes {
-    build(b'1', &[])
+    Bytes::from_static(&[b'1', 0, 0, 0, 4])
 }
 
 pub fn close_complete() -> Bytes {
-    build(b'3', &[])
+    Bytes::from_static(&[b'3', 0, 0, 0, 4])
 }
 
 pub fn empty_query_response() -> Bytes {

@@ -38,17 +38,17 @@
 //! map for replies already passed, so [`Replies::rewind`] can take the whole batch back. It disarms itself at the
 //! first reply to an `Execute` (sent in order, so none has run before it) and at every other error.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 
 use super::params::SetStmt;
+use super::startup::{MAX_SHOWN_NAME, truncate};
 use super::statements::{
-    ClientStatements, MAX_CLIENT_STATEMENTS, MAX_NAME_BYTES, ParseBody, STATEMENT_OVERHEAD,
-    ServerStatements, StatementId, StatementKey, Stored, is_transaction_exit, rewrite_bind_parts,
-    rewrite_describe, split_cstr, stored_cost, touches_server_names,
+    ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, STATEMENT_OVERHEAD, ServerStatements,
+    StatementId, StatementKey, Stored, is_transaction_exit, rewrite_bind_parts, rewrite_describe,
+    split_cstr, stored_cost, touches_server_names,
 };
 use crate::memory::Reservation;
 use crate::protocol::{
@@ -155,37 +155,67 @@ fn copied(len: usize) -> usize {
 
 /// What the allocator and `Bytes` add to a small buffer.
 const ALLOCATION: usize = 48;
-/// The part of [`memory_cost`] that is held until the message is answered: a reply slot.
-pub(crate) const REPLY_COST: usize = size_of::<Slot>();
+/// A reply slot, which each message has until it is answered.
+const REPLY_COST: usize = size_of::<Slot>();
 /// How to take back what a `Parse` did: a vector of more than one record.
 const UNDO_COST: usize = 4 * size_of::<Undo>();
+/// An error of the proxy in a reply slot. The longest name it shows has [`MAX_SHOWN_NAME`] bytes.
+const ERROR_COST: usize = 256;
 
 /// Preparing a statement once more, its text being sent by reference: the slots and buffers of a `Close` and a `Parse`, in
 /// vectors that double, how to undo them, and what is copied.
 const PREPARE_COST: usize = 2 * (3 * (REPLY_COST + size_of::<Bytes>()) + size_of::<Undo>())
     + 3 * ALLOCATION
     + 2 * SHARED_TEXT;
-/// The error for a statement there is not.
-const UNKNOWN_COST: usize = 512;
+/// The part of it that is held until the messages are answered: the slots, and how to undo them.
+const PREPARE_HELD: usize = 2 * (REPLY_COST + ALLOCATION + 2 * size_of::<Undo>());
+/// A message answered with an error of the proxy: what makes the server fail there, and the error.
+const FAILURE_COST: usize = 256 + ERROR_COST;
 
-/// What planning may make of the `Parse`s, `Bind`s and `Describe`s of named statements beyond their [`memory_cost`]. If the
-/// connection lacks the statement, it is prepared first, and another closed for it. A connection keeps the `cache`
-/// statements it used last, so one batch prepares each of its statements at most once, unless there are more: then it can
-/// happen at every message.
-pub(crate) fn repreparing_cost(reqs: &[Request], client: &ClientStatements, cache: usize) -> usize {
+/// The part of the [`memory_cost`] of a batch that is held until it is answered, however long that takes. The room for its
+/// named statements comes on top.
+pub(crate) fn unanswered_cost(reqs: &[Request]) -> usize {
+    let of = |r: &Request| match r {
+        // Done, there is something to undo; refused, there is an error.
+        Request::Parse { .. } => REPLY_COST + UNDO_COST.max(ERROR_COST),
+        Request::Close { .. } => REPLY_COST + ALLOCATION + size_of::<Undo>(),
+        _ => REPLY_COST,
+    };
+    reqs.iter().map(of).sum()
+}
+
+/// What planning may take beyond the [`memory_cost`] of the messages.
+pub(crate) struct PlanCost {
+    /// Up to when the batch is written.
+    pub(crate) all: usize,
+    /// The part of it that is held until the batch is answered.
+    pub(crate) unanswered: usize,
+}
+
+/// The [`PlanCost`] of the `Parse`s, `Bind`s and `Describe`s of named statements. Those of a name that is in use, or of none,
+/// are answered with an error. If the connection lacks the statement, it is prepared first, and another closed for it. A
+/// connection keeps the `cache` statements it used last, so one batch prepares each of its statements at most once, unless
+/// there are more: then it can happen at every message.
+pub(crate) fn repreparing_cost(
+    reqs: &[Request],
+    client: &ClientStatements,
+    cache: usize,
+) -> PlanCost {
     // The names this batch changes.
     let mut names: HashMap<&[u8], Option<StatementId>> = HashMap::new();
     let mut used: HashSet<StatementId> = HashSet::new();
-    let (mut uses, mut unknown) = (0, 0);
+    let (mut uses, mut failures) = (0, 0);
     for r in reqs {
         match r {
             Request::Parse { name, body, .. } if !name.is_empty() => {
-                used.insert(body.id());
-                uses += 1;
                 let known = names.get(&name[..]).copied();
-                // A name in use keeps its statement: the `Parse` fails.
                 if known.unwrap_or_else(|| client.id(name)).is_none() {
                     names.insert(name, Some(body.id()));
+                    used.insert(body.id());
+                    uses += 1;
+                } else {
+                    // A name in use keeps its statement: the `Parse` fails.
+                    failures += 1;
                 }
             }
             Request::Close {
@@ -202,7 +232,7 @@ pub(crate) fn repreparing_cost(reqs: &[Request], client: &ClientStatements, cach
                     used.insert(id);
                     uses += 1;
                 } else {
-                    unknown += 1;
+                    failures += 1;
                 }
             }
             _ => {}
@@ -213,7 +243,10 @@ pub(crate) fn repreparing_cost(reqs: &[Request], client: &ClientStatements, cach
     } else {
         uses
     };
-    prepared * PREPARE_COST + unknown * UNKNOWN_COST
+    PlanCost {
+        all: prepared * PREPARE_COST + failures * FAILURE_COST,
+        unanswered: prepared * PREPARE_HELD + failures * ERROR_COST,
+    }
 }
 
 /// Decodes a message of a batch. Messages whose names the proxy reads are checked in full. Names stay bytes, as
@@ -465,6 +498,8 @@ pub(crate) fn plan(
         p.add(r);
     }
     let described = p.absorbable();
+    // They are held until they are answered, and are counted one by one.
+    p.slots.shrink_to_fit();
     Plan {
         out: p.out.finish(),
         slots: p.slots,
@@ -787,9 +822,24 @@ impl<'a> Planner<'a> {
     }
 }
 
-/// A client's name for a statement, for an error message: of an absurdly long one the start.
-fn shown(name: &[u8]) -> Cow<'_, str> {
-    String::from_utf8_lossy(&name[..name.len().min(MAX_NAME_BYTES)])
+/// A client's name for a statement, for an error message: its first [`MAX_SHOWN_NAME`] bytes up to a character boundary, with
+/// a `?` for each sequence that is not UTF-8. Never longer than the bytes it stands for.
+pub(crate) fn shown(name: &[u8]) -> String {
+    let mut out = String::with_capacity(name.len().min(MAX_SHOWN_NAME));
+    let mut rest = MAX_SHOWN_NAME;
+    for chunk in name[..name.len().min(MAX_SHOWN_NAME + 3)].utf8_chunks() {
+        let valid = truncate(chunk.valid(), rest);
+        out.push_str(valid);
+        rest -= valid.len();
+        if valid.len() < chunk.valid().len() || rest == 0 {
+            break;
+        }
+        if !chunk.invalid().is_empty() {
+            out.push('?');
+            rest -= 1;
+        }
+    }
+    out
 }
 
 /// The portal a `Bind` or `Execute` names (empty if malformed).
@@ -903,7 +953,17 @@ struct Armed {
 
 impl Replies {
     pub(crate) fn push(&mut self, slots: Vec<Slot>) {
-        self.slots.extend(slots);
+        if self.slots.is_empty() {
+            self.slots = slots.into();
+        } else {
+            self.slots.extend(slots);
+        }
+    }
+
+    /// Gives back the room of the slots, all answered.
+    pub(crate) fn free(&mut self) {
+        debug_assert!(self.slots.is_empty());
+        self.slots = VecDeque::new();
     }
 
     /// Watches the batch about to be pushed, which may be sent again as long as this stays armed. `described`: from its
@@ -1382,6 +1442,28 @@ mod tests {
             let v = seen(&self.out);
             self.out.clear();
             v
+        }
+    }
+
+    /// A shown name is no longer than 63 bytes and than the name, whatever its bytes, and ends with a whole character.
+    #[test]
+    fn a_shown_name_is_short() {
+        let of = |name: &[u8]| shown(name);
+        assert_eq!(of(b""), "");
+        assert_eq!(of("s\u{e9}1".as_bytes()), "s\u{e9}1");
+        assert_eq!(of(&[0xFF; 1024]), "?".repeat(63));
+        assert_eq!(of(b"a\xE9b\xFF"), "a?b?");
+        assert_eq!(of(&[b'x'; 64]), "x".repeat(63));
+        let long = |n: usize, c: &str| ["x".repeat(n).as_str(), c, "yyyyyyyy"].concat();
+        assert_eq!(of(long(61, "\u{e9}").as_bytes()), long(61, "\u{e9}")[..63]);
+        for c in ["\u{e9}", "\u{20ac}", "\u{1F600}"] {
+            assert_eq!(of(long(62, c).as_bytes()), "x".repeat(62));
+        }
+        for len in 0..80 {
+            for byte in [0xE2, 0x80, 0xF0, b'x'] {
+                let name = [&vec![b'x'; len][..], &[byte; 9]].concat();
+                assert!(of(&name).len() <= name.len().min(63));
+            }
         }
     }
 

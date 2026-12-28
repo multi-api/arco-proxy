@@ -44,6 +44,10 @@ pub fn received(segments: &[bytes::Bytes]) -> Vec<Message> {
     session::received(segments)
 }
 
+/// What a session keeps of a batch until the server answers it.
+#[allow(dead_code)]
+pub struct Unanswered(crate::session::fuzzing::Replies);
+
 /// What a session keeps of the statements of a transaction that stays open, to measure it.
 pub struct Transaction(session::Transaction);
 
@@ -56,6 +60,16 @@ impl Transaction {
     /// What a batch would count against `memory_limit`.
     pub fn counted(&self, messages: Vec<Message>) -> usize {
         self.0.counted(messages)
+    }
+
+    /// The part of [`Self::counted`] that stays until the batch is answered.
+    pub fn counted_unanswered(&self, messages: Vec<Message>) -> usize {
+        self.0.counted_unanswered(messages)
+    }
+
+    /// Plans a batch and returns what is kept of it once it is written.
+    pub fn unanswered(&mut self, messages: Vec<Message>) -> Unanswered {
+        Unanswered(self.0.unanswered(messages))
     }
 
     /// Plans a batch up to where it would be sent. Returns the number of replies awaited.

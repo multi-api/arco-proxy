@@ -1,5 +1,6 @@
 //! The session's part of [`crate::fuzzing`].
 
+use std::collections::HashMap;
 use std::hint::black_box;
 use std::io;
 use std::pin::{Pin, pin};
@@ -8,7 +9,8 @@ use std::task::{Context, Poll, Waker};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, ReadBuf};
 
-use super::extended::{self, Request};
+pub(crate) use super::extended::Replies;
+use super::extended::{self, Plan, Request};
 use super::params::{self, ServerSession, SessionParams};
 use super::statements::{self, ClientStatements, ServerStatements, StatementKey};
 use super::stream::FrontendReader;
@@ -123,16 +125,51 @@ impl Transaction {
     /// What a batch would count against `memory_limit`.
     pub(crate) fn counted(&self, messages: Vec<Message>) -> usize {
         let held: usize = messages.iter().map(extended::memory_cost).sum();
-        held + extended::repreparing_cost(&Self::decode(messages), &self.client, 200)
+        held + extended::repreparing_cost(&Self::decode(messages), &self.client, 200).all
+    }
+
+    /// The part of [`Self::counted`] that stays until the batch is answered.
+    pub(crate) fn counted_unanswered(&self, messages: Vec<Message>) -> usize {
+        let reqs = Self::decode(messages);
+        // Those that are stored have their own reservation.
+        let mut stored = 0;
+        let mut names = HashMap::new();
+        for r in &reqs {
+            match r {
+                Request::Parse { name, body, .. } if !name.is_empty() => {
+                    let used = names.entry(name).or_insert(self.client.contains(name));
+                    if !std::mem::replace(used, true) {
+                        stored +=
+                            statements::stored_cost(name, body) + statements::STATEMENT_OVERHEAD;
+                    }
+                }
+                Request::Close { name, .. } => drop(names.insert(name, false)),
+                _ => {}
+            }
+        }
+        extended::unanswered_cost(&reqs)
+            + extended::repreparing_cost(&reqs, &self.client, 200).unanswered
+            + stored
+    }
+
+    /// Plans a batch as the session does and keeps what it keeps once the batch is written.
+    pub(crate) fn unanswered(&mut self, messages: Vec<Message>) -> Replies {
+        let mut replies = Replies::default();
+        replies.push(self.plan(messages).slots);
+        replies
     }
 
     /// Plans a batch as the session does, up to where it would be sent. Returns the number of replies awaited.
     pub(crate) fn batch(&mut self, messages: Vec<Message>) -> usize {
+        black_box(self.plan(messages)).slots.len()
+    }
+
+    fn plan(&mut self, messages: Vec<Message>) -> Plan {
         let reqs = Self::decode(messages);
         let sets = self.params.tag_batch(&reqs, &self.client);
         let mut plan = extended::plan(&reqs, &mut self.client, &mut self.prepared, false, false);
         plan.tag_executes(&sets);
-        black_box(plan).slots.len()
+        plan
     }
 
     /// A simple Query that the server answers with the tag `SET`.

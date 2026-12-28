@@ -210,7 +210,9 @@ sets the level of the log.
 - **the extended-protocol messages of a batch** until the batch has been written: their bytes, again if they are copied for
   the server (messages under 8 KiB, except the text of named statements), and about 440 bytes of the proxy's own records for
   each. A batch of more than 256 messages also counts about 1.3 KB for each statement it uses, or, if it uses more than the
-  `prepared_cache_size` statements a server connection keeps, for each message that uses one
+  `prepared_cache_size` statements a server connection keeps, for each message that uses one. What the proxy keeps of a
+  batch to put its replies in order stays counted until it is answered, however long its statements run: about 100 bytes for
+  each message, 350 for a `Parse` or one that the proxy answers with an error, and the statements it named
 - **stored prepared statements**: name, text and parameter types, and 400 bytes each, until they are closed
 
 A message or batch that does not fit is refused with `53200`: its body is read and thrown away, a transaction is aborted as
