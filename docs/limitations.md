@@ -12,9 +12,16 @@ How to configure and run it is in [Operating arco-proxy](operations.md).
 
 ## Known gaps
 
+Those of the proxy itself, for whoever runs it. What else is missing before production, such as measurements, is in the
+[README](../README.md#known-gaps-before-production).
+
 - **A client that vanishes while its statement runs is not noticed until the server sends something**, and the
   statement keeps its server connection until then. Set a `statement_timeout` on the role of each pool: [how, and
   why](operations.md#timeouts-and-what-a-client-sees).
+- **A server that still accepts TCP but no longer speaks the protocol is waited for without a limit.** A client that was
+  handed a connection to it waits, and its place in the pool stays taken, until the connection closes or the proxy is
+  restarted. `statement_timeout` does not help, since the server runs nothing: [what you see, and what you can
+  do](operations.md#timeouts-and-what-a-client-sees).
 - **The share of a pool in `memory_limit` is fixed at half.** It is not a setting, and two pools that use theirs fill
   the node: then the others get `53200`. Raise `memory_limit` if that happens ([Memory](operations.md#memory)).
 - **Shared statements are told apart by 64 bits.** The proxy names a statement by a keyed hash of its text, parameter
@@ -126,7 +133,8 @@ Not supported at all, and refused with `0A000`: replication connections, the fun
   `Close`, or if a portal bound to one was replaced through SQL, then messages behind it in the same batch can fail
   where PostgreSQL would run them: with `26000`, which can show an internal `ARCO_` name, or with `42P05` for a name
   that is free again. Afterwards the client's prepared statements are forgotten, and it gets `26000` until it prepares
-  them again. The server connection is closed.
+  them again. The server connection is closed, unless nothing behind the clearing statement in the batch depends on
+  what was prepared: then no message fails for it, and the connection is kept.
 
   The same can happen though nothing was cleared: an unnamed `Parse` of `deallocate all` that the server skipped
   because of an error, then a `ROLLBACK TO SAVEPOINT`, then a `Bind` and `Execute` of the unnamed statement. And a

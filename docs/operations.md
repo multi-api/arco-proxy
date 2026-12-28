@@ -33,13 +33,14 @@ image `arco-proxy:<version>`, which holds the same.
 
 ### The binary
 
-It is static and needs nothing else on the machine. Its only arguments are `--config <path>`. With any other, or with an
-`ARCO_LOG` it does not know, it exits with code 2.
+It is static and needs nothing else on the machine. Its only arguments are `--config <path>`, or `--version` alone,
+which prints the version and exits. With any other, or with an `ARCO_LOG` it does not know, it exits with code 2.
 
 ### The image
 
 It has no shell, runs as user 65532, and reads `/etc/arco-proxy/arco-proxy.toml` unless it is given other arguments. The
-label `org.opencontainers.image.revision` names the commit it was built from.
+label `org.opencontainers.image.version` is its version, and `org.opencontainers.image.revision` names the commit it was
+built from.
 
 ```sh
 docker run -d --name arco-proxy --stop-timeout 45 --ulimit nofile=16384:16384 \
@@ -90,10 +91,10 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-**Neither this command nor the unit has been run**: try them on your system first. The configuration and the files it names should be readable
-by the user `arco` and nobody else. `systemctl reload` only sends the signal; whether the new configuration was taken
-is [in the log](#logs). For passwords that change while the proxy runs use `file`, not `env`: a process keeps the
-environment it was started with.
+**Neither this command nor the unit has been run**: try them on your system first. The configuration and the files it
+names should be readable by the user `arco` and nobody else. `systemctl reload` only sends the signal; whether the new
+configuration was taken is [in the log](#logs). For passwords that change while the proxy runs use `file`, not `env`: a
+process keeps the environment it was started with.
 
 ### Open files
 
@@ -340,8 +341,8 @@ The figures below are bounds and measurements from tests on an arm64 laptop. **T
   Only this pairing is on the safe side, and only as long as there are more idle clients than free server connections;
   otherwise count a pair for each free server connection. The figure says nothing about clients that are at work. With
   20 of each the static binary took 4.2 MiB in all, and 6.7 MiB with TLS on both sides.
-- **An idle client whose last reply was long** can keep a buffer of up to 64 KiB until its next reply. With many
-  clients this can be more than the pairs without TLS.
+- **An idle client whose last reply was long** can keep a buffer of up to 64 KiB for as long as it is connected.
+  With many clients this can be more than the pairs without TLS.
 - **Twenty rows of 64 MiB at once**, on 20 server connections and all stopped halfway, may make the process grow by no
   more than 5,532 KiB, and 8,092 KiB with TLS on both sides: `twenty_large_rows_at_once_stay_small` in
   [`tests/limits.rs`](../crates/arco-proxy/tests/limits.rs) fails beyond that. The most seen was 1.3 and 3.7 MiB, and
@@ -406,6 +407,18 @@ and gets `08006`. What an operator can do is have applications retry. The probes
 firewall or load balancer on the way alive; only if one there does not count them as traffic, set `server_idle_timeout`
 below its idle limit. There is no retry in the proxy when a connection is lost while a client holds it.
 
+**A server that still accepts TCP but no longer speaks the protocol is waited for without a limit.** The host or its
+kernel answers while PostgreSQL itself does nothing: a stopped process, or storage that stalls, as can happen in an
+incident of the instance. Keep-alive and the user timeout see nothing wrong, and `statement_timeout` does not run
+either. There is no timeout for a client that was handed such a connection, neither while the proxy applies the
+client's settings to it nor once a statement has been sent: the client waits, its leaving goes unnoticed, and the place
+in the pool stays taken. What you see: `arco_proxy_oldest_transaction_seconds` keeps growing, `SHOW CLIENTS` has
+clients that stay `active`, nothing about them is in the log, and once the pool is full the others get `53300` (new
+server connections are not affected in the same way: `connect_timeout` bounds the opening). What you can do: restart
+PostgreSQL or fail it over, so that its connections are closed or become unreachable, and the clients get `08006`; or
+restart the proxy, which cuts them at the end of `shutdown_grace`. Give the applications a timeout of their own for a
+statement, and alert on that metric.
+
 A connection over `max_unauthenticated` is closed at once, without a message.
 
 ## Errors the proxy sends
@@ -419,7 +432,7 @@ error ([why](#pools-and-limits)).
 |---|---|---|---|
 | `00000` | the admin console: `RELOAD` names a setting that does not change yet | a `NOTICE`, not an error | Restart if it says so; see [Reload](#reload) |
 | `08006` | a server connection could not be opened (the server is down, refuses the pool's password or refuses the login for another reason, such as being at its `max_connections`, or its certificate fails), or was lost while the client used it, ended by PostgreSQL included, or sent a message that is too large ([Pools and limits](#pools-and-limits)). An opening that is merely slow ends in `53300` if `query_wait_timeout` comes first | `FATAL` | Look for `server_connect_failed` or `server_lost` in the [log](#logs), which has the reason, and the server's own SQLSTATE if it refused the login: the client does not get that one. Let applications connect again and retry; what ran outside a transaction may have been committed |
-| `08P01` | a message that is not valid, not expected (during a `COPY`), or larger than 64 MiB; in the admin console, one that is not valid | `FATAL`. During a `COPY`, one that is not valid or too large closes the connection without an error | A driver that breaks the protocol, something else on the port, or a value that is too long: send less at once |
+| `08P01` | a message that is not valid, not expected (during a `COPY`), or larger than 64 MiB; in the admin console, one that is not valid | `FATAL`. Without an error, only closed: a startup packet that is not valid, also in the admin console, and during a `COPY` a message that is not valid or too large | A driver that breaks the protocol, something else on the port, or a value that is too long: send less at once |
 | `0A000` | the function call protocol; `COPY BOTH`; a `replication` parameter at login that asks for replication; an `options` parameter other than `-c name=value` and `--name=value`; more than 256 parameters at login, or 64 KiB of them, or one that cannot be replayed or that no `RESET` undoes (`role`, `seed`, `transaction_isolation`, ...); in the admin console, the extended query protocol | At login `FATAL`. The function call `ERROR`, or `FATAL` in the middle of a batch; `COPY BOTH` `ERROR`, or `FATAL` in a transaction or a batch. In the admin console `ERROR` | Not supported: connect to PostgreSQL directly for it, or leave the parameter out. PostgreSQL has this code for errors of its own as well, such as `cached plan must not change result type` ([Prepared statements](limitations.md#prepared-statements)) |
 | `25P02` | a command that the proxy answers itself (`DEALLOCATE`, `Parse`), in a transaction that has failed | `ERROR` | Roll back, as with PostgreSQL |
 | `25P03` | `idle_in_transaction_timeout`: the client was silent while it held a server connection; or a message longer than 64 KiB took too long to arrive then | `FATAL`; the transaction is rolled back | Find what the application does between the statements of a transaction; raise the setting if it is right |
@@ -459,7 +472,7 @@ with it, so alert on their increase.
 | `arco_proxy_servers` against `arco_proxy_upstream_max` | they stay equal | The upstream's budget is used up: a pool that needs one more connection waits until one is given back or closed |
 | `arco_proxy_clients` against `arco_proxy_max_clients`; `arco_proxy_pool_clients` against `arco_proxy_pool_max_clients` | they come close | Logins will be refused |
 | `arco_proxy_refused_total`, `arco_proxy_pool_clients_refused_total` | they increase | Connections or logins were refused: for the first the label `reason` says why, and `protocol` also counts sessions that ended over a message that was not valid; the second is the pool's `max_clients` |
-| `arco_proxy_server_connect_errors_total` | it increases | Without wait timeouts beside it: the server is down, refuses the password or the connection (`max_connections`), or its certificate fails; `server_connect_failed` in the log says which. With them: the server does not answer, or the pool is saturated; for these attempts, given up at `query_wait_timeout`, `server_connect_failed` is not logged |
+| `arco_proxy_server_connect_errors_total` | it increases | Without wait timeouts beside it: the server is down, refuses the password or the connection (`max_connections`), its certificate fails, or it does not answer within `connect_timeout`, if that is shorter than `query_wait_timeout`; `server_connect_failed` in the log says which. With them: the server does not answer, or the pool is saturated; for these attempts, given up at `query_wait_timeout`, `server_connect_failed` is not logged |
 | `arco_proxy_server_lost_total` | it increases | Server connections were closed while in use; `reason` in the log says why. For `connection_failed`, `unexpected_reply` and `reply_too_large` the client lost its connection too (`08006`). For `statements_changed` and `settings_unanswered` its session goes on. For `copy_both` it got `0A000`, and lost its connection only in a transaction or a batch |
 | `arco_proxy_memory_refusals_total`; `arco_proxy_pool_memory_bytes` against half of `arco_proxy_memory_limit` | the first increases; the second comes close | Statements and batches are refused with `53200` |
 | `arco_proxy_login_limited_total`, `arco_proxy_login_limited_unknown_total` | they increase | Somebody guesses passwords, or a deployment has an old one and may lock out the others behind its address |
@@ -750,20 +763,20 @@ After the configuration is loaded, the proxy writes one JSON object per line to 
 {"ts":"2026-01-15T10:15:30.123Z","level":"warn","event":"login_failed","database":"app","user":"app","source":"10.0.0.7","reason":"wrong_password","count":1}
 ```
 
-Every line starts with `ts` (UTC), `level` and `event`; the event's fields follow. Bad arguments and a
-configuration that cannot be loaded at the start are plain text on stderr, and the process exits with a failure.
-`ARCO_LOG` sets the level: `error`, `warn`, `info` (default) or `debug`. At `info` nothing is printed per query or per
-connection while there are no errors.
+Every line starts with `ts` (UTC), `level` and `event`; the event's fields follow. Bad arguments and a configuration
+that cannot be loaded at the start are plain text on stderr, and the process exits with a failure. The place of a panic
+is written there too (`internal`, below). `ARCO_LOG` sets the level: `error`, `warn`, `info` (default) or `debug`. At
+`info` nothing is printed per query or per connection while there are no errors.
 
 `kind` is the standard library's name for an I/O error and can be `Uncategorized`; `errno`, the operating system's number,
 is there to tell those apart.
 
-No password, key, statement text or parameter value is logged at any level. Fields are configured names, database and
-user names sent by clients (cut to 63 bytes and escaped), peer addresses, SQLSTATE codes, counts and words fixed in the
-code. The one piece of server text is `message` in `server_connect_failed`, when the server refuses the pool's
-credentials (class 28). One thing in a configuration is repeated back in the message of a refused reload (standard error
-at the start, and `config_error` in the console and `/status`): the name a pool gives in `upstream` when there is no
-such upstream. Do not put a secret there.
+No password, key, statement text or parameter value is logged at any level, or written to standard error. Fields are
+configured names, database and user names sent by clients (cut to 63 bytes and escaped), peer addresses, SQLSTATE
+codes, counts and words fixed in the code. The one piece of server text is `message` in `server_connect_failed`, when
+the server refuses the pool's credentials (class 28). One thing in a configuration is repeated back in the message of a
+refused reload (standard error at the start, and `config_error` in the console and `/status`): the name a pool gives in
+`upstream` when there is no such upstream. Do not put a secret there.
 
 Events that can repeat quickly are rate limited: one line per window, with `count` saying how many occurrences it
 stands for. The window is 1 second, and 10 seconds for failed logins per (database, user, source). Counts held back are
@@ -777,7 +790,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `config_loaded` | info | `generation` (1 at the start, one more for each reload), `pools`, `upstreams`; for a reload, the numbers of pools `added`, `removed` and `changed`, and if there are any, the names of the settings in `restart_required` (they keep their old value until a restart) and `new_connections` (only server connections opened from now on have them) |
 | `config_rejected` | error | `reason` (`unreadable`, `no_pools`, `syntax`, `invalid_setting`, `password`, `duplicate_pool`, `unknown_upstream`, `pool_larger_than_upstream`, `zero_limit`, `too_small`, `admin_not_local`, `admin_needs_password`, `http_needs_password`, `internal`: a fault of the proxy, which goes on serving); when there is one, `field` (the setting), `database` and `user` (the pool), `line`, `kind` and `errno`. Never a value |
 | `http_refused` | warn | The HTTP listener refused a request or closed a connection: `reason` (`auth`: a missing or wrong password, so the first visit of a browser as well, or too many wrong ones; `too_large`; `timeout`, for a request not sent or a response not read in time; `busy`: too many connections; `origin`: from a page of another site, or without a password under a name), `count`, `peer`. Requests that are answered have no line |
-| `internal` | error | A defect of the proxy: `reason` (`panic`), `file`, `line`. What it was doing ended, a client's connection as a rule; everything else goes on. The message is on standard error only: please report it |
+| `internal` | error | A defect of the proxy: `reason` (`panic`), `file`, `line`. What it was doing ended, a client's connection as a rule; everything else goes on. The same place is on standard error, with the calls that led to it if `RUST_BACKTRACE=1` is set. The message of the panic is written nowhere, as it could contain data of a client. Please report it, with the version |
 | `listening` | info | `listen` |
 | `startup_failed` | error | `reason` (`runtime`, `listen`, `admin_listen`, `http_listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen` and `http_listen`, and for `admin_listen` if it is not a Unix socket |
 | `accept_failed` | error | `kind`, `errno`, `count` |

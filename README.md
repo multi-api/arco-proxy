@@ -143,7 +143,13 @@ If the burst of 1,000 clients misses on a `t4g.nano`, `t4g.micro` becomes the de
 - The configuration comes only from a file.
 - A session-level advisory lock that a client leaves behind can block clients of other pools of the same database, up to
   `server_lifetime` or longer: see [Limitations](docs/limitations.md#what-transaction-pooling-breaks).
+- A client that vanishes while its statement runs keeps its server connection until the server sends something, and a
+  few of them can hold a whole pool. Set a `statement_timeout` on the role of each pool: see
+  [Timeouts](docs/operations.md#timeouts-and-what-a-client-sees).
+- A server that still accepts TCP but no longer speaks the protocol is waited for without a limit: see the same place.
 - Vulnerability reports are not yet accepted: see [SECURITY.md](SECURITY.md).
+
+The smaller gaps of the proxy itself are listed with these two in [Limitations](docs/limitations.md#known-gaps).
 
 What the proxy does not do or does otherwise by design, such as `LISTEN`, `lastval()` and settings made by functions, is
 in [Limitations](docs/limitations.md). **Read it before you point an application at the proxy.**
