@@ -374,7 +374,7 @@ impl Server {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub node: NodeSnapshot,
-    /// Every configured pool, by database and user.
+    /// Every configured pool and every removed one that still has clients, by database and user.
     pub pools: Vec<PoolSnapshot>,
     /// Every logged-in client, the one connected longest first.
     pub clients: Vec<ClientRow>,
@@ -568,14 +568,25 @@ impl<C: Connector> Shared<C> {
             })
             .collect();
 
-        let mut pools = Vec::new();
+        let mut pools: Vec<PoolSnapshot> = Vec::new();
         let mut servers = Vec::new();
-        for pool in self.registry.pools() {
+        let mut all = self.registry.pools();
+        // Stable: of two with the same key, the one in the configuration stays first.
+        all.sort_by(|a, b| a.key().cmp(b.key()));
+        for pool in all {
             let config = pool.config();
             let open = pool.servers();
             let now = Instant::now();
             servers.extend(open.iter().map(|server| server.row(&config.key, now)));
             let held = pool.stats();
+            // One that was removed and added again has a row: its counters and clients are in it already.
+            if let Some(row) = pools
+                .last_mut()
+                .filter(|r| (&r.database, &r.user) == (&config.key.database, &config.key.user))
+            {
+                row.servers_active += held.active;
+                continue;
+            }
             let counters = pool.counters();
             let tally = tallies.remove(&Arc::as_ptr(counters)).unwrap_or_default();
             pools.push(PoolSnapshot {
@@ -583,7 +594,7 @@ impl<C: Connector> Shared<C> {
                 user: config.key.user.clone(),
                 upstream: config.upstream.clone(),
                 pool_size: config.pool_size,
-                paused: false,
+                paused: pool.is_paused(),
                 clients_active: tally.active,
                 clients_waiting: tally.waiting,
                 clients_idle: tally.idle,
@@ -610,15 +621,16 @@ impl<C: Connector> Shared<C> {
         }
 
         let node = &self.stats;
+        let config = self.config();
         Snapshot {
             node: NodeSnapshot {
                 version: env!("CARGO_PKG_VERSION"),
                 started_at: node.started_at,
                 clients: self.clients(),
-                max_clients: self.config.node.max_clients,
+                max_clients: config.node.max_clients,
                 unauthenticated: self.unauthenticated(),
                 memory_used: self.memory_used(),
-                memory_limit: self.memory_limit(),
+                memory_limit: config.node.memory_limit,
                 config_generation: 1,
                 config_error: None,
                 upstreams: self.registry.upstreams(),

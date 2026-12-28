@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::secret::Secret;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub node: NodeConfig,
     pub upstreams: BTreeMap<String, Upstream>,
@@ -19,7 +20,7 @@ pub struct Config {
     pub http: Option<HttpConfig>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AdminConfig {
     pub listen: AdminListen,
     pub password: Option<Secret>,
@@ -31,14 +32,14 @@ pub enum AdminListen {
     Tcp(SocketAddr),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HttpConfig {
     pub listen: SocketAddr,
     pub password: Option<Secret>,
     pub status_page: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NodeConfig {
     pub listen: SocketAddr,
     pub max_clients: usize,
@@ -89,14 +90,14 @@ impl Default for NodeConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ClientTls {
     pub cert_pem: Vec<u8>,
     pub key_pem: Secret,
     pub required: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Upstream {
     pub host: String,
     pub port: u16,
@@ -117,7 +118,7 @@ impl Default for UpstreamTls {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PoolConfig {
     pub key: PoolKey,
     pub upstream: String,
@@ -131,6 +132,40 @@ pub struct PoolKey {
     pub database: String,
     pub user: String,
 }
+
+/// What differs between two configurations. It names pools and settings and never holds a value, so it can be logged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigDiff {
+    pub added: Vec<PoolKey>,
+    pub removed: Vec<PoolKey>,
+    pub changed: Vec<(PoolKey, PoolChange)>,
+    pub node: NodeChange,
+    /// Sections that changed and keep their old content until the process is restarted: `node.listen`, `node.tls` (the
+    /// certificate, its key, or whether there is one), `admin.listen` and `http.listen`.
+    pub restart_required: Vec<&'static str>,
+}
+
+/// What changed in a pool that both configurations have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolChange {
+    /// `pool_size`.
+    pub size: bool,
+    pub password: bool,
+    /// Where it connects to: the upstream, its host, port or TLS mode, or the database there.
+    pub target: bool,
+}
+
+/// What changed outside the pools and takes effect while the process runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeChange {
+    /// The names of the settings, `upstream_max` if that of any upstream changed.
+    pub settings: Vec<&'static str>,
+}
+
+const LISTEN: &str = "node.listen";
+const TLS: &str = "node.tls";
+const ADMIN_LISTEN: &str = "admin.listen";
+const HTTP_LISTEN: &str = "http.listen";
 
 /// Never carries a password: `Parse` and `Password` hold messages built by the loader.
 #[derive(Debug)]
@@ -235,6 +270,180 @@ impl Config {
         }
         Ok(())
     }
+}
+
+impl Config {
+    /// What changes if `new` takes the place of `self`. Secrets are compared and not shown.
+    pub fn diff(&self, new: &Config) -> ConfigDiff {
+        fn by_key(c: &Config) -> BTreeMap<&PoolKey, &PoolConfig> {
+            c.pools.iter().map(|p| (&p.key, p)).collect()
+        }
+        fn missing(from: &BTreeMap<&PoolKey, &PoolConfig>, of: &Config) -> Vec<PoolKey> {
+            by_key(of)
+                .into_keys()
+                .filter(|k| !from.contains_key(k))
+                .cloned()
+                .collect()
+        }
+        let (old_pools, new_pools) = (by_key(self), by_key(new));
+        let changed = old_pools
+            .iter()
+            .filter_map(|(key, old)| {
+                let pool = new_pools.get(key)?;
+                let change = PoolChange {
+                    size: old.pool_size != pool.pool_size,
+                    password: !old.password.same(&pool.password),
+                    target: self.target(old) != new.target(pool),
+                };
+                (change != PoolChange::default()).then(|| ((*key).clone(), change))
+            })
+            .collect();
+        let restart_required = self.restart_required(new);
+        ConfigDiff {
+            added: missing(&old_pools, new),
+            removed: missing(&new_pools, self),
+            changed,
+            node: self.node_change(new, &restart_required),
+            restart_required,
+        }
+    }
+
+    /// Everything that says where the connections of `pool` go.
+    fn target<'a>(&'a self, pool: &'a PoolConfig) -> impl PartialEq + use<'a> {
+        let upstream = self.upstreams.get(&pool.upstream);
+        (
+            &pool.upstream,
+            &pool.upstream_database,
+            upstream.map(|u| (&u.host, u.port, &u.tls)),
+        )
+    }
+
+    fn restart_required(&self, new: &Config) -> Vec<&'static str> {
+        let same_tls = match (&self.node.client_tls, &new.node.client_tls) {
+            (Some(a), Some(b)) => a.cert_pem == b.cert_pem && a.key_pem.same(&b.key_pem),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let admin = |c: &Config| c.admin.as_ref().map(|a| a.listen.clone());
+        let http = |c: &Config| c.http.as_ref().map(|h| h.listen);
+        let sections = [
+            (LISTEN, self.node.listen != new.node.listen),
+            (TLS, !same_tls),
+            (ADMIN_LISTEN, admin(self) != admin(new)),
+            (HTTP_LISTEN, http(self) != http(new)),
+        ];
+        names_of(sections)
+    }
+
+    /// The settings that differ, without the sections that keep their old content.
+    fn node_change(&self, new: &Config, restart: &[&'static str]) -> NodeChange {
+        let (a, b) = (&self.node, &new.node);
+        let live = |section, changed: bool| changed && !restart.contains(&section);
+        let tls_required = |c: &Config| c.node.client_tls.as_ref().map(|t| t.required);
+        let password_changed = |old: Option<&Secret>, new: Option<&Secret>| match (old, new) {
+            (Some(old), Some(new)) => !old.same(new),
+            (old, new) => old.is_some() != new.is_some(),
+        };
+        fn admin(c: &Config) -> Option<&Secret> {
+            c.admin.as_ref()?.password.as_ref()
+        }
+        fn http(c: &Config) -> Option<&Secret> {
+            c.http.as_ref()?.password.as_ref()
+        }
+        let status_page = |c: &Config| c.http.as_ref().map(|h| h.status_page);
+        let upstream_max = self.upstreams.iter().any(|(name, old)| {
+            let new = new.upstreams.get(name);
+            new.is_some_and(|new| new.upstream_max != old.upstream_max)
+        });
+        let settings = names_of([
+            ("max_clients", a.max_clients != b.max_clients),
+            (
+                "query_wait_timeout",
+                a.query_wait_timeout != b.query_wait_timeout,
+            ),
+            (
+                "server_idle_timeout",
+                a.server_idle_timeout != b.server_idle_timeout,
+            ),
+            ("server_lifetime", a.server_lifetime != b.server_lifetime),
+            ("connect_timeout", a.connect_timeout != b.connect_timeout),
+            (
+                "prepared_cache_size",
+                a.prepared_cache_size != b.prepared_cache_size,
+            ),
+            (
+                "client_write_timeout",
+                a.client_write_timeout != b.client_write_timeout,
+            ),
+            (
+                "idle_in_transaction_timeout",
+                a.idle_in_transaction_timeout != b.idle_in_transaction_timeout,
+            ),
+            (
+                "client_idle_timeout",
+                a.client_idle_timeout != b.client_idle_timeout,
+            ),
+            ("startup_timeout", a.startup_timeout != b.startup_timeout),
+            (
+                "max_unauthenticated",
+                a.max_unauthenticated != b.max_unauthenticated,
+            ),
+            ("shutdown_grace", a.shutdown_grace != b.shutdown_grace),
+            ("memory_limit", a.memory_limit != b.memory_limit),
+            (
+                "cancel_permits_per_pool",
+                a.cancel_permits_per_pool != b.cancel_permits_per_pool,
+            ),
+            ("upstream_max", upstream_max),
+            (
+                "tls.required",
+                live(TLS, tls_required(self) != tls_required(new)),
+            ),
+            (
+                "admin.password",
+                live(ADMIN_LISTEN, password_changed(admin(self), admin(new))),
+            ),
+            (
+                "http.password",
+                live(HTTP_LISTEN, password_changed(http(self), http(new))),
+            ),
+            (
+                "http.status_page",
+                live(HTTP_LISTEN, status_page(self) != status_page(new)),
+            ),
+        ]);
+        NodeChange { settings }
+    }
+
+    /// `self` with the sections of `restart` as `running` has them, each as a whole: a new password policy never meets
+    /// an old address.
+    pub(crate) fn keeping(
+        self: Arc<Self>,
+        running: &Config,
+        restart: &[&'static str],
+    ) -> Arc<Self> {
+        if restart.is_empty() {
+            return self;
+        }
+        let mut config = Config::clone(&self);
+        for section in restart {
+            match *section {
+                LISTEN => config.node.listen = running.node.listen,
+                TLS => config.node.client_tls = running.node.client_tls.clone(),
+                ADMIN_LISTEN => config.admin = running.admin.clone(),
+                HTTP_LISTEN => config.http = running.http.clone(),
+                _ => {}
+            }
+        }
+        Arc::new(config)
+    }
+}
+
+/// The names of what changed.
+fn names_of<const N: usize>(items: [(&'static str, bool); N]) -> Vec<&'static str> {
+    items
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
 }
 
 impl NodeConfig {
@@ -580,6 +789,142 @@ mod tests {
             status_page: true,
         });
         assert!(!format!("{c:?}").contains("hunter2"));
+    }
+
+    fn tls(cert: &str, key: &str, required: bool) -> Option<ClientTls> {
+        Some(ClientTls {
+            cert_pem: cert.into(),
+            key_pem: Secret::new(key.into()),
+            required,
+        })
+    }
+
+    #[test]
+    fn diff_of_equal_configurations_is_empty() {
+        let mut c = config(vec![pool("a", "main", 1)]);
+        c.node.client_tls = tls("cert", "key", true);
+        assert_eq!(c.diff(&c.clone()), ConfigDiff::default());
+    }
+
+    #[test]
+    fn diff_names_pools_and_kinds_of_change() {
+        let names = ["gone", "same", "size", "password", "db", "moved", "host"];
+        let mut old = config(names.map(|n| pool(n, "main", 1)).into());
+        let other = Upstream {
+            host: "other".into(),
+            ..old.upstreams["main"].clone()
+        };
+        old.upstreams.insert("other".into(), other);
+        old.pools[6].upstream = "other".into();
+        let mut new = old.clone();
+        new.pools.remove(0);
+        new.pools[1].pool_size = 2;
+        new.pools[2].password = Secret::new("marker-new".into());
+        new.pools[3].upstream_database = "elsewhere".into();
+        new.pools[4].upstream = "other".into();
+        new.upstreams.get_mut("other").unwrap().host = "failover".into();
+        new.pools.push(pool("fresh", "main", 1));
+
+        let diff = old.diff(&new);
+        assert_eq!(diff.added, [key("fresh")]);
+        assert_eq!(diff.removed, [key("gone")]);
+        let kind = |size, password, target| PoolChange {
+            size,
+            password,
+            target,
+        };
+        let mut changed = diff.changed.clone();
+        changed.sort_by_key(|(k, _)| names.iter().position(|n| *n == k.database));
+        assert_eq!(
+            changed,
+            [
+                (key("size"), kind(true, false, false)),
+                (key("password"), kind(false, true, false)),
+                (key("db"), kind(false, false, true)),
+                (key("moved"), kind(false, false, true)),
+                (key("host"), kind(false, false, true)),
+            ]
+        );
+        assert!(diff.restart_required.is_empty());
+        let shown = format!("{diff:?}");
+        assert!(!shown.contains("marker-new") && !shown.contains("pw"));
+
+        for change in [
+            |u: &mut Upstream| u.port = 1,
+            |u: &mut Upstream| u.tls = UpstreamTls::Require,
+        ] {
+            let mut new = old.clone();
+            change(new.upstreams.get_mut("other").unwrap());
+            assert_eq!(
+                old.diff(&new).changed,
+                [(key("host"), kind(false, false, true))]
+            );
+        }
+    }
+
+    #[test]
+    fn diff_reports_restart_required_for_listen_and_tls() {
+        let old = config(vec![]);
+        let admin = |port| {
+            Some(AdminConfig {
+                listen: AdminListen::Tcp(SocketAddr::from(([127, 0, 0, 1], port))),
+                password: Some(Secret::new("marker-admin".into())),
+            })
+        };
+        let http = |port| {
+            Some(HttpConfig {
+                listen: SocketAddr::from(([127, 0, 0, 1], port)),
+                password: None,
+                status_page: true,
+            })
+        };
+        let mut new = old.clone();
+        new.node.listen.set_port(1);
+        new.node.client_tls = tls("cert", "marker-key", false);
+        new.admin = admin(2);
+        new.http = http(3);
+        new.node.max_clients = 7;
+        let diff = old.diff(&new);
+        assert_eq!(
+            diff.restart_required,
+            ["node.listen", "node.tls", "admin.listen", "http.listen"]
+        );
+        // A section left as it is has no settings that changed.
+        assert_eq!(diff.node.settings, ["max_clients"]);
+        assert!(!format!("{diff:?}").contains("marker"));
+
+        // What stays in force is the old sections with the new settings.
+        let kept = Arc::new(new.clone()).keeping(&old, &diff.restart_required);
+        assert_eq!(kept.node.listen, old.node.listen);
+        assert!(kept.node.client_tls.is_none() && kept.admin.is_none() && kept.http.is_none());
+        assert_eq!(kept.node.max_clients, 7);
+
+        // Another key needs a restart; what does not concern the listeners takes effect.
+        let mut newer = new.clone();
+        newer.node.client_tls = tls("cert", "marker-other", false);
+        assert_eq!(new.diff(&newer).restart_required, ["node.tls"]);
+        newer.node.client_tls = tls("cert", "marker-key", true);
+        newer.admin.as_mut().unwrap().password = None;
+        newer.http.as_mut().unwrap().status_page = false;
+        let diff = new.diff(&newer);
+        assert!(diff.restart_required.is_empty());
+        assert_eq!(
+            diff.node.settings,
+            ["tls.required", "admin.password", "http.status_page"]
+        );
+    }
+
+    #[test]
+    fn diff_names_the_settings_that_changed() {
+        let old = config(vec![]);
+        let mut new = old.clone();
+        new.node.query_wait_timeout = Duration::from_secs(1);
+        new.node.client_idle_timeout = None;
+        new.upstreams.get_mut("main").unwrap().upstream_max = 11;
+        assert_eq!(
+            old.diff(&new).node.settings,
+            ["query_wait_timeout", "client_idle_timeout", "upstream_max"]
+        );
     }
 
     #[test]

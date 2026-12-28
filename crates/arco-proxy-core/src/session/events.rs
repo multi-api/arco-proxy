@@ -429,6 +429,7 @@ impl Events {
             Err(SessionError::AuthFailed) => "auth_failed",
             Err(SessionError::Refused(_)) => "refused",
             Err(SessionError::Server(_)) => "server",
+            Err(SessionError::PoolRemoved) => "pool_removed",
         };
         let mut fields = vec![("peer", Value::Addr(peer)), ("reason", Value::Str(reason))];
         if let Some(pool) = pool {

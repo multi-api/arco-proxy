@@ -85,8 +85,7 @@ fn start(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
 }
 
 async fn run(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
-    let connector = UpstreamConnector::new(config.clone());
-    let shared = match Shared::new(config.clone(), connector).await {
+    let shared = match Shared::new(config.clone(), UpstreamConnector).await {
         Ok(shared) => Arc::new(shared),
         Err(e) => {
             // The loader's and the validator's messages name settings and pools, never a value.

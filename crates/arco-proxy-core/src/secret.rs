@@ -1,8 +1,10 @@
 //! A string that never shows up in logs and is wiped on drop.
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 /// A password or key. `Debug` prints `Secret(***)`; the memory is zeroed when dropped.
+#[derive(Clone)]
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {
@@ -12,6 +14,11 @@ impl Secret {
 
     pub fn expose(&self) -> &str {
         &self.0
+    }
+
+    /// Whether both hold the same text.
+    pub fn same(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
     }
 }
 

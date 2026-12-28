@@ -205,7 +205,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `startup_failed` | error | `reason` (`runtime`, `listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen` |
 | `accept_failed` | error | `kind`, `errno`, `count` |
 | `client_connected` | debug | `peer`, `database`, `user` |
-| `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`), `database` and `user` once logged in |
+| `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`, `pool_removed`), `database` and `user` once logged in |
 | `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer` |
 | `client_timeout` | warn; debug for `idle_session` | `kind` (`write`, `idle_in_transaction`, `idle_session`, `startup`); `source`, `database` and `user`; for `startup`, `peer` and `count` instead. A client that stops reading while it holds no server connection counts as `idle_session` |
 | `login_failed` | warn | `database`, `user`, `source`, `reason` (`wrong_password`, `unknown_pool`), `count` |
@@ -214,11 +214,11 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `server_lost` | warn | `database`, `user`, `reason` (`connection_failed`, `unexpected_reply`, `statements_changed`, `copy_both`), `count` |
 | `query_wait_timeout` | warn | `database`, `user`, `count` |
 | `memory_limit` | warn | `count` |
-| `pool_added` | info | reserved: not written yet |
-| `pool_changed` | info | reserved: not written yet |
-| `pool_removed` | info | reserved: not written yet |
-| `pool_paused` | info | reserved: not written yet |
-| `pool_resumed` | info | reserved: not written yet |
+| `pool_added` | info | `database`, `user` |
+| `pool_changed` | info | `database`, `user`; `size`, `password`, `target` (true for what changed; the target is the upstream, its address or TLS mode, or the database there) |
+| `pool_removed` | info | `database`, `user` |
+| `pool_paused` | info | `database`, `user` |
+| `pool_resumed` | info | `database`, `user` |
 | `shutdown_started` | info | `clients`, `unauthenticated` |
 | `shutdown_done` | info | `open` (client sockets still open when the grace time ran out) |
 | `log_dropped` | warn | `count` |

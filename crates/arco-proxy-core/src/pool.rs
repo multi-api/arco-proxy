@@ -7,19 +7,32 @@
 //!
 //! Hand-off to waiters goes through one-shot channels. If the waiting future is dropped (client gone, timeout), the
 //! [`Waiting`] guard takes back whatever was sent to it and returns it, so no slot, budget unit or connection leaks.
+//!
+//! # Changes while the proxy runs
+//!
+//! [`Registry::apply`] puts another configuration in force, one pool at a time. What a pool is at the moment is its
+//! [`Setup`], replaced as a whole while the books of its upstream are locked. A setup has an epoch, and so does each
+//! connection: when the password or the target changes the epoch does, and a connection of an earlier one is closed
+//! instead of being given to anyone, be it idle, on its way to a waiter, just opened, or returned at the end of its
+//! transaction. Its budget unit is counted until then.
+//!
+//! A pool that moves to another upstream takes a new [`Seat`] in the books of that one, with its queue. The old seat
+//! stays until the last connection opened from it is closed, so each unit goes back to the budget it was taken from.
+//! Until then `pool_size` counts for each of the two.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::config::{Config, ConfigError, PoolConfig, PoolKey};
-use crate::secret::Secret;
+use crate::auth::ScramVerifier;
+use crate::config::{Config, ConfigDiff, ConfigError, PoolChange, PoolConfig, PoolKey};
+use crate::log::{self, Level, Value};
 use crate::server::ServerError;
 use crate::stats::{self, UpstreamSnapshot};
 
@@ -37,8 +50,8 @@ pub trait Connector: Send + Sync + 'static {
         true
     }
 
-    /// Closes a healthy connection the pool no longer wants (expired or given up to another pool). Must not wait. A
-    /// discarded connection is just dropped.
+    /// Closes a healthy connection the pool no longer wants (expired, superseded or given up to another pool). Must
+    /// not wait. A discarded connection is just dropped.
     fn close(conn: Self::Conn) {
         drop(conn);
     }
@@ -53,8 +66,11 @@ pub trait Connector: Send + Sync + 'static {
         0
     }
 
+    /// Opens a connection for `pool`, one of the pools of `config`. The caller passes what is in force at that moment:
+    /// an implementation keeps no configuration of its own.
     fn connect(
         &self,
+        config: &Config,
         pool: &PoolConfig,
     ) -> impl Future<Output = Result<Self::Conn, ServerError>> + Send;
 }
@@ -63,6 +79,8 @@ pub trait Connector: Send + Sync + 'static {
 pub enum CheckoutError {
     WaitTimeout,
     Connect(ServerError),
+    /// The pool was removed from the configuration.
+    Removed,
 }
 
 impl fmt::Display for CheckoutError {
@@ -70,6 +88,7 @@ impl fmt::Display for CheckoutError {
         match self {
             Self::WaitTimeout => f.write_str("timed out waiting for a server connection"),
             Self::Connect(e) => write!(f, "{e}"),
+            Self::Removed => f.write_str("the pool was removed"),
         }
     }
 }
@@ -78,7 +97,7 @@ impl std::error::Error for CheckoutError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Connect(e) => Some(e),
-            Self::WaitTimeout => None,
+            Self::WaitTimeout | Self::Removed => None,
         }
     }
 }
@@ -95,43 +114,169 @@ struct Entry<T> {
     conn: T,
     created: Instant,
     released: Instant,
+    /// The pool's epoch it was opened in.
+    epoch: u64,
     /// What snapshots show of it: listed in [`Pool::servers`] until this is dropped.
     server: Arc<stats::Server>,
 }
 
-/// What a waiter is given: a ready connection, or permission to open one (slot and budget unit already counted).
+/// A pool's place in the books of an upstream. A connection or slot keeps the one it was counted in.
+struct Seat<T> {
+    upstream: Shared<T>,
+    id: u64,
+}
+
+impl<T> Clone for Seat<T> {
+    fn clone(&self) -> Self {
+        Self {
+            upstream: self.upstream.clone(),
+            id: self.id,
+        }
+    }
+}
+
+impl<T> PartialEq for Seat<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.upstream, &other.upstream) && self.id == other.id
+    }
+}
+
+/// What a waiter is given: a ready connection, or permission to open one (slot and budget unit already counted), and
+/// where it is counted.
 enum Grant<T> {
-    Conn(Entry<T>),
-    Slot,
+    Conn(Entry<T>, Seat<T>),
+    Slot(Seat<T>),
+}
+
+/// All that a pool has open, in whatever books it is counted, and whether it is paused. Kept for [`Pool::pause`].
+#[derive(Clone, Copy, Default)]
+struct Load {
+    /// Idle + checked out + being opened.
+    units: usize,
+    paused: bool,
 }
 
 struct PoolState<T> {
+    /// The seat's. Ascending in [`UpstreamState::pools`].
+    id: u64,
     size: usize,
-    /// Idle + checked out + being opened.
+    /// Idle + checked out + being opened, of this seat.
     total: usize,
-    /// Oldest first; reuse pops the newest (LIFO) so surplus connections age out.
+    /// Oldest first; reuse pops the newest (LIFO) so surplus connections age out. All of the present epoch.
     idle: Vec<Entry<T>>,
     waiters: VecDeque<oneshot::Sender<Grant<T>>>,
     reaper: bool,
+    epoch: u64,
+    /// Nobody is served and nothing is kept idle.
+    paused: bool,
+    /// The pool was removed or has its place elsewhere: nothing is given out or kept, and the seat goes with its last
+    /// connection.
+    closed: bool,
+    load: Arc<watch::Sender<Load>>,
+}
+
+impl<T> PoolState<T> {
+    fn new(size: usize, epoch: u64, load: Arc<watch::Sender<Load>>) -> Self {
+        let paused = load.borrow().paused;
+        Self {
+            id: 0,
+            size,
+            total: 0,
+            idle: Vec::new(),
+            waiters: VecDeque::new(),
+            reaper: false,
+            epoch,
+            paused,
+            closed: false,
+            load,
+        }
+    }
+
+    /// Whether one more connection may be opened, as far as the pool itself is concerned.
+    fn has_room(&self) -> bool {
+        !self.paused && !self.closed && self.total < self.size
+    }
 }
 
 struct UpstreamState<T> {
+    /// Itself, for the seats it hands out.
+    me: Weak<Mutex<Self>>,
     max: usize,
+    /// Can be above `max` after that was lowered, until enough connections are returned.
     used: usize,
     pools: Vec<PoolState<T>>,
+    next_id: u64,
     /// Round-robin position: the pool after the one that last received budget is served first.
     cursor: usize,
 }
 
 impl<T> UpstreamState<T> {
+    fn new(max: usize) -> Shared<T> {
+        Arc::new_cyclic(|me| {
+            Mutex::new(Self {
+                me: me.clone(),
+                max,
+                used: 0,
+                pools: Vec::new(),
+                next_id: 0,
+                cursor: 0,
+            })
+        })
+    }
+
+    /// Adds a pool and returns its seat.
+    fn join(&mut self, mut pool: PoolState<T>) -> Seat<T> {
+        pool.id = self.next_id;
+        self.next_id += 1;
+        self.pools.push(pool);
+        self.seat(self.pools.len() - 1)
+    }
+
+    fn seat(&self, pool: usize) -> Seat<T> {
+        Seat {
+            upstream: self.me.upgrade().expect("locked through an Arc"),
+            id: self.pools[pool].id,
+        }
+    }
+
+    /// Where the pool of seat `id` is in `pools`. Good only until the lock is released.
+    fn find(&self, id: u64) -> Option<usize> {
+        self.pools.binary_search_by_key(&id, |p| p.id).ok()
+    }
+
+    /// [`Self::find`] for a seat that something is counted in, which cannot have left.
+    fn index(&self, id: u64) -> usize {
+        self.find(id)
+            .expect("a seat stays as long as anything is counted in it")
+    }
+
+    /// Forgets the seat at `pool` if it is closed and nothing is counted in it. Indexes shift: for the end of an
+    /// operation.
+    fn leave(&mut self, pool: usize) {
+        if !self.pools[pool].closed || self.pools[pool].total > 0 {
+            return;
+        }
+        self.pools.remove(pool);
+        if self.cursor > pool {
+            self.cursor -= 1;
+        }
+        if self.cursor >= self.pools.len() {
+            self.cursor = 0;
+        }
+    }
+
     fn take_budget(&mut self, pool: usize) {
-        self.pools[pool].total += 1;
+        let p = &mut self.pools[pool];
+        p.total += 1;
+        p.load.send_modify(|l| l.units += 1);
         self.used += 1;
         self.cursor = (pool + 1) % self.pools.len();
     }
 
     fn free_one(&mut self, pool: usize) {
-        self.pools[pool].total -= 1;
+        let p = &mut self.pools[pool];
+        p.total -= 1;
+        p.load.send_modify(|l| l.units -= 1);
         self.used -= 1;
     }
 
@@ -146,10 +291,10 @@ impl<T> UpstreamState<T> {
     /// Give a connection to the first live waiter of the pool (FIFO); hands it back if nobody is waiting.
     fn hand_conn(&mut self, pool: usize, mut entry: Entry<T>) -> Option<Entry<T>> {
         while let Some(tx) = self.pools[pool].waiters.pop_front() {
-            match tx.send(Grant::Conn(entry)) {
+            match tx.send(Grant::Conn(entry, self.seat(pool))) {
                 Ok(()) => return None,
-                Err(Grant::Conn(e)) => entry = e,
-                Err(Grant::Slot) => unreachable!("sent a connection"),
+                Err(Grant::Conn(e, _)) => entry = e,
+                Err(Grant::Slot(_)) => unreachable!("sent a connection"),
             }
         }
         Some(entry)
@@ -157,12 +302,13 @@ impl<T> UpstreamState<T> {
 
     /// Share of the budget a pool may keep when others want units: `max / D`, D being the pools that hold a
     /// connection (idle, checked out or being opened) or have a live waiter. An idle connection keeps its pool's
-    /// claim until it expires. Can be 0 when there are more pools than units; "below share" then means holding
-    /// fewer than one connection (see `cap`). Leftover units of an uneven split are nobody's to take.
+    /// claim until it expires; the waiters of a paused pool make none. Can be 0 when there are more pools than units;
+    /// "below share" then means holding fewer than one connection (see `cap`). Leftover units of an uneven split are
+    /// nobody's to take.
     fn share(&mut self) -> usize {
         let mut d = 0;
         for p in 0..self.pools.len() {
-            if self.has_live_waiter(p) || self.pools[p].total > 0 {
+            if self.pools[p].total > 0 || (!self.pools[p].paused && self.has_live_waiter(p)) {
                 d += 1;
             }
         }
@@ -183,9 +329,33 @@ impl<T> UpstreamState<T> {
     fn someone_is_owed(&mut self, share: usize) -> bool {
         self.used >= self.max
             && (0..self.pools.len()).any(|p| {
-                self.pools[p].total < self.pools[p].size.min(share.max(1))
+                self.pools[p].has_room()
+                    && self.pools[p].total < share.max(1)
                     && self.has_live_waiter(p)
             })
+    }
+
+    /// Of the pools above the share that have an idle connection, the one that holds most.
+    fn giver(&self, share: usize) -> Option<usize> {
+        (0..self.pools.len())
+            .filter(|&p| !self.pools[p].idle.is_empty() && self.pools[p].total > share)
+            .max_by_key(|&p| self.pools[p].total)
+    }
+
+    /// Takes the oldest idle connection of a pool out of the books, for the caller to close outside the lock.
+    fn evict(&mut self, pool: usize) -> Entry<T> {
+        let entry = self.pools[pool].idle.remove(0);
+        self.free_one(pool);
+        entry
+    }
+
+    /// [`Self::evict`] for all of them.
+    fn evict_all(&mut self, pool: usize) -> Vec<Entry<T>> {
+        let idle = std::mem::take(&mut self.pools[pool].idle);
+        for _ in &idle {
+            self.free_one(pool);
+        }
+        idle
     }
 
     /// Moves units from idle connections to the pools that are owed one, as many as there are of both: each time
@@ -201,14 +371,10 @@ impl<T> UpstreamState<T> {
             if !self.someone_is_owed(share) {
                 return evicted;
             }
-            let from = (0..self.pools.len())
-                .filter(|&p| !self.pools[p].idle.is_empty() && self.pools[p].total > share)
-                .max_by_key(|&p| self.pools[p].total);
-            let Some(from) = from else {
+            let Some(from) = self.giver(share) else {
                 return evicted;
             };
-            evicted.push(self.pools[from].idle.remove(0));
-            self.free_one(from);
+            evicted.push(self.evict(from));
             self.hand_out(None, share);
         }
     }
@@ -219,6 +385,38 @@ impl<T> UpstreamState<T> {
         let share = self.share();
         self.hand_out(None, share);
         self.rebalance()
+    }
+
+    /// Brings the books to limits that have just changed: idle connections beyond a `pool_size` or `upstream_max` are
+    /// taken out, for the caller to close, and what there is room for now is given to waiters. Connections in use
+    /// follow as they are returned (see [`Self::is_unwanted`]).
+    fn settle(&mut self) -> Vec<Entry<T>> {
+        let mut evicted = Vec::new();
+        for p in 0..self.pools.len() {
+            while self.pools[p].total > self.pools[p].size && !self.pools[p].idle.is_empty() {
+                evicted.push(self.evict(p));
+            }
+        }
+        while self.used > self.max {
+            let share = self.share();
+            let Some(from) = self.giver(share) else {
+                break;
+            };
+            evicted.push(self.evict(from));
+        }
+        evicted.extend(self.redistribute());
+        evicted
+    }
+
+    /// Whether a connection opened in `epoch` and returned to `pool` now is to be closed, whoever waits for one.
+    fn is_unwanted(&mut self, pool: usize, epoch: u64) -> bool {
+        let p = &self.pools[pool];
+        p.epoch != epoch
+            || p.closed
+            || p.paused
+            || p.total > p.size
+            // Some pool is above the share as long as more is used than there is.
+            || (self.used > self.max && self.pools[pool].total > self.share())
     }
 
     /// Whether releasing a connection of pool `me` should give its budget unit back instead of keeping it: `me`
@@ -247,14 +445,14 @@ impl<T> UpstreamState<T> {
             for k in 0..n {
                 let p = (self.cursor + k) % n;
                 if Some(p) == skip
-                    || self.pools[p].total >= self.pools[p].size
+                    || !self.pools[p].has_room()
                     || cap.is_some_and(|c| self.pools[p].total >= c)
                 {
                     continue;
                 }
                 while self.has_live_waiter(p) {
                     let tx = self.pools[p].waiters.pop_front().expect("live waiter");
-                    if tx.send(Grant::Slot).is_ok() {
+                    if tx.send(Grant::Slot(self.seat(p))).is_ok() {
                         self.take_budget(p);
                         continue 'outer;
                     }
@@ -271,79 +469,105 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// All pools of a configuration, and the budget of each upstream.
+/// The configuration in force, its pools and the budget of each upstream. [`Self::apply`] puts another in force.
 pub struct Registry<C: Connector> {
+    connector: Arc<C>,
+    current: RwLock<Arc<Current<C>>>,
+    /// Held by the one apply that may be at work.
+    applying: tokio::sync::Mutex<()>,
+}
+
+struct Current<C: Connector> {
+    config: Arc<Config>,
     pools: BTreeMap<PoolKey, Arc<Pool<C>>>,
     upstreams: BTreeMap<String, Shared<C::Conn>>,
+    /// Removed pools, each alive as long as one of its clients is.
+    former_pools: Vec<Weak<Pool<C>>>,
+    /// Removed upstreams, each alive as long as a connection is counted in it: if the name comes back meanwhile, so
+    /// does what is open.
+    former_upstreams: BTreeMap<String, Weak<Mutex<UpstreamState<C::Conn>>>>,
+}
+
+type Verifiers = HashMap<PoolKey, Arc<ScramVerifier>>;
+
+/// Derives the SCRAM verifiers of the pools `wanted` picks (4096 PBKDF2 rounds each).
+fn derive_verifiers(config: &Config, wanted: impl Fn(&PoolKey) -> bool) -> Verifiers {
+    let pools = config.pools.iter().filter(|p| wanted(&p.key));
+    pools
+        .map(|p| {
+            let verifier = ScramVerifier::from_password(&p.password);
+            (p.key.clone(), Arc::new(verifier))
+        })
+        .collect()
 }
 
 impl<C: Connector> Registry<C> {
-    /// Builds the pools after validating `config`. Nothing is opened until a checkout asks for it.
+    /// Builds the pools after validating `config`. Nothing is opened until a checkout asks for it. Derives the pools'
+    /// SCRAM verifiers, so with many pools it belongs on a blocking thread.
     pub fn new(config: &Config, connector: C) -> Result<Self, ConfigError> {
         config.validate()?;
+        let config = Arc::new(config.clone());
         let connector = Arc::new(connector);
-        let mut pools = BTreeMap::new();
-        let mut upstreams = BTreeMap::new();
-        for (name, upstream) in &config.upstreams {
-            let configs: Vec<&PoolConfig> = config
-                .pools
-                .iter()
-                .filter(|p| &p.upstream == name)
-                .collect();
-            let shared: Shared<C::Conn> = Arc::new(Mutex::new(UpstreamState {
-                max: upstream.upstream_max,
-                used: 0,
-                pools: configs
-                    .iter()
-                    .map(|p| PoolState {
-                        size: p.pool_size,
-                        total: 0,
-                        idle: Vec::new(),
-                        waiters: VecDeque::new(),
-                        reaper: false,
-                    })
-                    .collect(),
-                cursor: 0,
-            }));
-            for (index, p) in configs.into_iter().enumerate() {
-                let own = PoolConfig {
-                    key: p.key.clone(),
-                    upstream: p.upstream.clone(),
-                    upstream_database: p.upstream_database.clone(),
-                    password: Secret::new(p.password.expose().to_string()),
-                    pool_size: p.pool_size,
-                };
-                pools.insert(
-                    p.key.clone(),
-                    Arc::new(Pool {
-                        config: own,
-                        connector: connector.clone(),
-                        shared: shared.clone(),
-                        index,
-                        idle_timeout: config.node.server_idle_timeout,
-                        lifetime: config.node.server_lifetime,
-                        counters: Arc::new(stats::Pool::new(p.key.clone())),
-                        servers: Mutex::default(),
-                    }),
-                );
-            }
-            upstreams.insert(name.clone(), shared);
-        }
-        Ok(Self { pools, upstreams })
+        let verifiers = derive_verifiers(&config, |_| true);
+        let upstreams: BTreeMap<_, _> = config
+            .upstreams
+            .iter()
+            .map(|(name, u)| (name.clone(), UpstreamState::new(u.upstream_max)))
+            .collect();
+        let pools = config
+            .pools
+            .iter()
+            .map(|p| {
+                let counters = Arc::new(stats::Pool::new(p.key.clone()));
+                let verifier = verifiers[&p.key].clone();
+                let upstream = &upstreams[&p.upstream];
+                let pool = Pool::new(&connector, &config, p, verifier, upstream, counters);
+                (p.key.clone(), pool)
+            })
+            .collect();
+        Ok(Self {
+            connector,
+            current: RwLock::new(Arc::new(Current {
+                config,
+                pools,
+                upstreams,
+                former_pools: Vec::new(),
+                former_upstreams: BTreeMap::new(),
+            })),
+            applying: tokio::sync::Mutex::default(),
+        })
+    }
+
+    fn current(&self) -> Arc<Current<C>> {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The configuration in force.
+    pub fn config(&self) -> Arc<Config> {
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        current.config.clone()
     }
 
     pub fn pool(&self, key: &PoolKey) -> Option<Arc<Pool<C>>> {
-        self.pools.get(key).cloned()
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        current.pools.get(key).filter(|p| !p.is_retired()).cloned()
     }
 
-    /// Every pool, by key.
-    pub(crate) fn pools(&self) -> impl Iterator<Item = &Arc<Pool<C>>> {
-        self.pools.values()
+    /// Every pool, by key; then those removed that still have clients. A key can be in both parts: the two then have
+    /// the same counters.
+    pub(crate) fn pools(&self) -> Vec<Arc<Pool<C>>> {
+        let current = self.current();
+        let former = current.former_pools.iter().filter_map(Weak::upgrade);
+        current.pools.values().cloned().chain(former).collect()
     }
 
     /// The budget of every upstream, by name.
     pub(crate) fn upstreams(&self) -> Vec<UpstreamSnapshot> {
-        self.upstreams
+        self.current()
+            .upstreams
             .iter()
             .map(|(name, shared)| {
                 let (servers, upstream_max) = {
@@ -358,42 +582,234 @@ impl<C: Connector> Registry<C> {
             })
             .collect()
     }
+
+    /// Puts `new` in force without cutting a transaction:
+    ///
+    /// - A pool that is new can be logged in to; one that is gone is retired (see [`Pool::retire`]).
+    /// - A pool whose password or target changed serves everyone from now on with new connections, and asks for the new
+    ///   password at once. Connections in use are closed when they are returned.
+    /// - Connections beyond a smaller `pool_size` or `upstream_max` are closed as they are returned, idle ones now;
+    ///   room made by a larger one goes to waiters now.
+    /// - The settings of the node are read from [`Self::config`] each time they are needed.
+    ///
+    /// What `diff.restart_required` names stays as it is, in [`Self::config`] too. A `new` that is not valid is
+    /// refused and changes nothing. Applies run one after the other: if another came in since `diff` was taken, what is
+    /// applied is the difference from the configuration then in force. Dropping the future before it is done changes
+    /// nothing either.
+    pub async fn apply(&self, new: Arc<Config>, diff: &ConfigDiff) -> Result<(), ConfigError> {
+        let _one = self.applying.lock().await;
+        new.validate()?;
+        let running = self.config();
+        let fresh = running.diff(&new);
+        let diff = if fresh == *diff { diff } else { &fresh };
+        let config = new.keeping(&running, &diff.restart_required);
+
+        let changed: HashMap<PoolKey, PoolChange> = diff.changed.iter().cloned().collect();
+        let mut asked: Vec<PoolKey> = diff.added.clone();
+        asked.extend(
+            changed
+                .iter()
+                .filter(|(_, c)| c.password)
+                .map(|(k, _)| k.clone()),
+        );
+        let mut verifiers = Verifiers::new();
+        if !asked.is_empty() {
+            let config = config.clone();
+            verifiers = tokio::task::spawn_blocking(move || {
+                derive_verifiers(&config, |key| asked.contains(key))
+            })
+            .await
+            .map_err(|_| ConfigError::Parse("deriving the SCRAM verifiers failed".into()))?;
+        }
+        // From here on nothing waits and nothing fails.
+        self.put_in_force(config, diff, &changed, verifiers);
+        Ok(())
+    }
+
+    fn put_in_force(
+        &self,
+        config: Arc<Config>,
+        diff: &ConfigDiff,
+        changed: &HashMap<PoolKey, PoolChange>,
+        mut verifiers: Verifiers,
+    ) {
+        let old = self.current();
+
+        // First, so that what they give back is there for the others.
+        let mut former_pools = old.former_pools.clone();
+        for key in &diff.removed {
+            if let Some(pool) = old.pools.get(key) {
+                pool.retire();
+                former_pools.push(Arc::downgrade(pool));
+            }
+        }
+        former_pools.retain(|p| p.strong_count() > 0);
+
+        let mut upstreams = BTreeMap::new();
+        for (name, upstream) in &config.upstreams {
+            let known = old.upstreams.get(name).cloned().or_else(|| {
+                let former = old.former_upstreams.get(name)?;
+                former.upgrade()
+            });
+            let shared = match known {
+                Some(shared) => {
+                    let surplus = {
+                        let mut st = lock(&shared);
+                        st.max = upstream.upstream_max;
+                        st.settle()
+                    };
+                    close_all::<C>(surplus);
+                    shared
+                }
+                None => UpstreamState::new(upstream.upstream_max),
+            };
+            upstreams.insert(name.clone(), shared);
+        }
+
+        let mut pools = BTreeMap::new();
+        for p in &config.pools {
+            let upstream = &upstreams[&p.upstream];
+            let verifier = verifiers.remove(&p.key);
+            let pool = match (old.pools.get(&p.key), verifier) {
+                (Some(pool), verifier) => {
+                    let change = changed.get(&p.key).copied().unwrap_or_default();
+                    pool.reconfigure(&config, p, verifier, upstream, change);
+                    pool.clone()
+                }
+                (None, Some(verifier)) => {
+                    // A pool of this name that still has clients goes on in the same counters, so that a `_total` of
+                    // this name never goes back.
+                    let former = former_pools.iter().filter_map(Weak::upgrade);
+                    let counters = former
+                        .filter(|f| f.key == p.key)
+                        .map(|f| f.counters.clone())
+                        .next()
+                        .unwrap_or_else(|| Arc::new(stats::Pool::new(p.key.clone())));
+                    Pool::new(&self.connector, &config, p, verifier, upstream, counters)
+                }
+                (None, None) => unreachable!("a pool that is new has a verifier"),
+            };
+            pools.insert(p.key.clone(), pool);
+        }
+
+        let mut former_upstreams = old.former_upstreams.clone();
+        former_upstreams.extend(
+            old.upstreams
+                .iter()
+                .map(|(name, shared)| (name.clone(), Arc::downgrade(shared))),
+        );
+        former_upstreams.retain(|name, u| u.strong_count() > 0 && !upstreams.contains_key(name));
+
+        let new = Arc::new(Current {
+            config,
+            pools,
+            upstreams,
+            former_pools,
+            former_upstreams,
+        });
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = new;
+
+        for key in &diff.added {
+            log::event(Level::Info, "pool_added", &pool_fields(key));
+        }
+        for (key, change) in &diff.changed {
+            let [database, user] = pool_fields(key);
+            let kinds = [
+                ("size", Value::Bool(change.size)),
+                ("password", Value::Bool(change.password)),
+                ("target", Value::Bool(change.target)),
+            ];
+            let [size, password, target] = kinds;
+            let fields = [database, user, size, password, target];
+            log::event(Level::Info, "pool_changed", &fields);
+        }
+    }
+
+    /// Changes the configuration sessions read without validating it, so that a limit may be below its lower bound.
+    /// Pools do not see it.
+    #[cfg(test)]
+    pub(crate) fn force_config(&self, change: impl FnOnce(&mut Config)) {
+        let old = self.current();
+        let mut config = Config::clone(&old.config);
+        change(&mut config);
+        *self.current.write().unwrap() = Arc::new(Current {
+            config: Arc::new(config),
+            pools: old.pools.clone(),
+            upstreams: old.upstreams.clone(),
+            former_pools: old.former_pools.clone(),
+            former_upstreams: old.former_upstreams.clone(),
+        });
+    }
+}
+
+fn pool_fields(key: &PoolKey) -> [(&'static str, Value<'_>); 2] {
+    [
+        ("database", Value::Str(&key.database)),
+        ("user", Value::Str(&key.user)),
+    ]
+}
+
+/// What a pool is at the moment.
+struct Setup<T> {
+    /// Changes with whatever makes open connections unfit for the next client.
+    epoch: u64,
+    /// The pool was removed.
+    retired: bool,
+    seat: Seat<T>,
+    /// The configuration in force, for the upstream and the settings of the node.
+    config: Arc<Config>,
+    pool: Arc<PoolConfig>,
+    /// What a client's login is checked against, derived from the password of `pool`.
+    verifier: Arc<ScramVerifier>,
+}
+
+/// The parameters a server reported when it was connected to.
+struct ServerParams {
+    epoch: u64,
+    created_at: std::time::Instant,
+    params: Vec<(String, String)>,
 }
 
 pub struct Pool<C: Connector> {
-    config: PoolConfig,
+    key: PoolKey,
     connector: Arc<C>,
-    shared: Shared<C::Conn>,
-    index: usize,
-    idle_timeout: Duration,
-    lifetime: Duration,
+    /// Replaced only with the lock of the seat's upstream held; read with or without it.
+    setup: watch::Sender<Arc<Setup<C::Conn>>>,
+    load: Arc<watch::Sender<Load>>,
+    /// Tells the reaper that the idle timeouts changed.
+    timeouts_changed: Arc<Notify>,
     counters: Arc<stats::Pool>,
     /// The open connections, idle or checked out. Locked only to add one and for snapshots.
     servers: Mutex<Vec<Weak<stats::Server>>>,
+    /// From the most recently opened connection.
+    server_params: Mutex<Option<ServerParams>>,
 }
 
 /// A reserved slot and budget unit for a connection being opened. Dropping it returns both.
 struct SlotGuard<C: Connector> {
     pool: Option<Arc<Pool<C>>>,
+    seat: Seat<C::Conn>,
 }
 
 impl<C: Connector> SlotGuard<C> {
-    fn new(pool: &Arc<Pool<C>>) -> Self {
+    fn new(pool: &Arc<Pool<C>>, seat: Seat<C::Conn>) -> Self {
         Self {
             pool: Some(pool.clone()),
+            seat,
         }
     }
 
     /// The slot now belongs to a live connection.
-    fn disarm(mut self) {
+    fn disarm(mut self) -> Seat<C::Conn> {
         self.pool = None;
+        self.seat.clone()
     }
 }
 
 impl<C: Connector> Drop for SlotGuard<C> {
     fn drop(&mut self) {
         if let Some(pool) = &self.pool {
-            pool.free_slot();
+            pool.free_slot(&self.seat);
         }
     }
 }
@@ -405,20 +821,15 @@ struct Waiting<C: Connector> {
 }
 
 impl<C: Connector> Waiting<C> {
-    async fn recv(&mut self, deadline: Instant) -> Option<Grant<C::Conn>> {
-        let rx = self.rx.as_mut()?;
+    async fn recv(&mut self, deadline: Instant) -> Result<Grant<C::Conn>, CheckoutError> {
+        let rx = self.rx.as_mut().ok_or(CheckoutError::WaitTimeout)?;
         match tokio::time::timeout_at(deadline, rx).await {
-            Ok(Ok(grant)) => {
+            Ok(granted) => {
                 self.rx = None;
-                Some(grant)
+                // The queue is only ever dropped by `retire`: a pool that moves takes it along.
+                granted.map_err(|_| CheckoutError::Removed)
             }
-            Ok(Err(_)) => {
-                // The sender lives in the pool's waiter queue, which the pool (and so this guard's `Arc`) keeps
-                // alive, and every path that removes it sends or checks `is_closed` first. Cannot happen.
-                debug_assert!(false, "waiter sender dropped without a grant");
-                None
-            }
-            Err(_) => None,
+            Err(_) => Err(CheckoutError::WaitTimeout),
         }
     }
 }
@@ -429,8 +840,8 @@ impl<C: Connector> Drop for Waiting<C> {
             // After close() no new grant can arrive (senders get it back); one sent earlier is still readable.
             rx.close();
             match rx.try_recv() {
-                Ok(Grant::Conn(entry)) => self.pool.give_back(entry, Instant::now()),
-                Ok(Grant::Slot) => self.pool.free_slot(),
+                Ok(Grant::Conn(entry, seat)) => self.pool.give_back(entry, &seat, Instant::now()),
+                Ok(Grant::Slot(seat)) => self.pool.free_slot(&seat),
                 Err(_) => {}
             }
         }
@@ -444,23 +855,103 @@ fn close_all<C: Connector>(entries: impl IntoIterator<Item = Entry<C::Conn>>) {
     }
 }
 
+/// How an attempt to open a connection ended.
+enum Opened<C: Connector> {
+    Conn(Checkout<C>),
+    /// The pool changed since the attempt began: what it led to does not count, and the slot is left.
+    Superseded(SlotGuard<C>),
+}
+
 impl<C: Connector> Pool<C> {
-    pub fn key(&self) -> &PoolKey {
-        &self.config.key
+    fn new(
+        connector: &Arc<C>,
+        config: &Arc<Config>,
+        pool: &PoolConfig,
+        verifier: Arc<ScramVerifier>,
+        upstream: &Shared<C::Conn>,
+        counters: Arc<stats::Pool>,
+    ) -> Arc<Self> {
+        let load = Arc::new(watch::Sender::new(Load::default()));
+        let seat = lock(upstream).join(PoolState::new(pool.pool_size, 0, load.clone()));
+        let setup = Setup {
+            epoch: 0,
+            retired: false,
+            seat,
+            config: config.clone(),
+            pool: Arc::new(pool.clone()),
+            verifier,
+        };
+        Arc::new(Self {
+            key: pool.key.clone(),
+            connector: connector.clone(),
+            setup: watch::Sender::new(Arc::new(setup)),
+            load,
+            timeouts_changed: Arc::default(),
+            counters,
+            servers: Mutex::default(),
+            server_params: Mutex::default(),
+        })
     }
 
-    pub fn config(&self) -> &PoolConfig {
-        &self.config
+    pub fn key(&self) -> &PoolKey {
+        &self.key
+    }
+
+    fn setup(&self) -> Arc<Setup<C::Conn>> {
+        self.setup.borrow().clone()
+    }
+
+    /// The pool's settings as they are now.
+    pub fn config(&self) -> Arc<PoolConfig> {
+        self.setup.borrow().pool.clone()
+    }
+
+    /// What a login is checked against now.
+    pub(crate) fn verifier(&self) -> Arc<ScramVerifier> {
+        self.setup.borrow().verifier.clone()
+    }
+
+    /// Whether the pool was removed: its clients are to be told and closed once they are outside a transaction.
+    pub fn is_retired(&self) -> bool {
+        self.setup.borrow().retired
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.load.borrow().paused
+    }
+
+    /// Runs `f` on the books with the pool's present place in them. `None`: the pool is retired and has none.
+    fn with_books<R>(
+        &self,
+        f: impl FnOnce(&mut UpstreamState<C::Conn>, usize, &Setup<C::Conn>) -> R,
+    ) -> Option<R> {
+        loop {
+            let setup = self.setup();
+            if setup.retired {
+                return None;
+            }
+            let mut st = lock(&setup.seat.upstream);
+            // If the seat was closed since `setup` was read, the next setup is already there: it came with the closing.
+            if let Some(i) = st.find(setup.seat.id).filter(|&i| !st.pools[i].closed) {
+                return Some(f(&mut st, i, &setup));
+            }
+        }
     }
 
     pub fn stats(&self) -> PoolStats {
-        let st = lock(&self.shared);
-        let p = &st.pools[self.index];
-        PoolStats {
-            idle: p.idle.len(),
-            active: p.total - p.idle.len(),
-            waiting: p.waiters.iter().filter(|tx| !tx.is_closed()).count(),
-        }
+        self.with_books(|st, i, _| {
+            let p = &st.pools[i];
+            PoolStats {
+                idle: p.idle.len(),
+                active: p.load.borrow().units - p.idle.len(),
+                waiting: p.waiters.iter().filter(|tx| !tx.is_closed()).count(),
+            }
+        })
+        .unwrap_or_else(|| PoolStats {
+            idle: 0,
+            active: self.load.borrow().units,
+            waiting: 0,
+        })
     }
 
     pub(crate) fn counters(&self) -> &Arc<stats::Pool> {
@@ -485,6 +976,38 @@ impl<C: Connector> Pool<C> {
         server
     }
 
+    /// Records the parameters the server reported on a connection opened in `epoch` at `created_at`, unless they are
+    /// known from a newer one or the pool has another password or target by now.
+    pub(crate) fn note_params(
+        &self,
+        epoch: u64,
+        created_at: std::time::Instant,
+        params: impl FnOnce() -> Vec<(String, String)>,
+    ) {
+        if self.setup.borrow().epoch != epoch {
+            return;
+        }
+        let mut known = lock(&self.server_params);
+        if known
+            .as_ref()
+            .is_none_or(|k| (k.epoch, k.created_at) < (epoch, created_at))
+        {
+            *known = Some(ServerParams {
+                epoch,
+                created_at,
+                params: params(),
+            });
+        }
+    }
+
+    /// The parameters last recorded, if they are of the server the pool connects to now.
+    pub(crate) fn cached_params(&self) -> Option<Vec<(String, String)>> {
+        let epoch = self.setup.borrow().epoch;
+        let known = lock(&self.server_params);
+        let known = known.as_ref().filter(|k| k.epoch == epoch)?;
+        Some(known.params.clone())
+    }
+
     /// Takes an idle connection, opens one if the pool and the upstream have room, or queues (FIFO). An idle
     /// connection that is no longer usable is closed and the checkout goes on as if it had not been there.
     ///
@@ -492,6 +1015,9 @@ impl<C: Connector> Pool<C> {
     /// (the spec binds a client waiting on a connection being opened to `query_wait_timeout`). On expiry the
     /// connect future is dropped, its slot and budget unit are returned and dispatched, and `WaitTimeout` is
     /// returned. Safe to drop at any await point.
+    ///
+    /// If the pool's password or target changes meanwhile, a connection of before is not returned: the checkout goes on
+    /// with the new ones, ahead of the queue. If the pool is removed it ends with `Removed` at once.
     pub async fn checkout(self: &Arc<Self>, wait: Duration) -> Result<Checkout<C>, CheckoutError> {
         self.checkout_from(Instant::now(), wait).await
     }
@@ -502,22 +1028,35 @@ impl<C: Connector> Pool<C> {
         start: Instant,
         wait: Duration,
     ) -> Result<Checkout<C>, CheckoutError> {
-        let deadline = start + wait;
-        let slot = loop {
-            match self.next_step() {
-                Step::Ready(e, now) => {
+        let mut queued = Duration::ZERO;
+        let taken = self.take(start, start + wait, &mut queued).await;
+        self.counters.wait.observe(queued);
+        taken
+    }
+
+    /// The checkout itself. Adds the time spent in the queue to `queued`.
+    async fn take(
+        self: &Arc<Self>,
+        start: Instant,
+        deadline: Instant,
+        queued: &mut Duration,
+    ) -> Result<Checkout<C>, CheckoutError> {
+        let mut since = start;
+        let mut step = self.next_step();
+        loop {
+            let slot = match step {
+                Step::Removed => return Err(CheckoutError::Removed),
+                Step::Ready(e, seat, now) => {
                     // Checked without the lock; the connection counts as checked out meanwhile.
-                    let mut conn = self.checked_out(e, now);
+                    let mut conn = self.checked_out(e, seat, now);
                     if C::is_usable(&mut *conn) {
-                        self.counters.wait.observe(Duration::ZERO);
                         return Ok(conn);
                     }
                     conn.discard();
+                    step = self.next_step();
+                    continue;
                 }
-                Step::Open => {
-                    self.counters.wait.observe(Duration::ZERO);
-                    break SlotGuard::new(self);
-                }
+                Step::Open(seat) => SlotGuard::new(self, seat),
                 Step::Wait(rx) => {
                     let mut waiting = Waiting {
                         rx: Some(rx),
@@ -525,44 +1064,95 @@ impl<C: Connector> Pool<C> {
                     };
                     let grant = waiting.recv(deadline).await;
                     let now = Instant::now();
-                    self.counters.wait.observe(now - start);
-                    match grant {
+                    *queued += now - since;
+                    match grant? {
                         // A connection already owns its slot and budget unit.
-                        Some(Grant::Conn(e)) => return Ok(self.checked_out(e, now)),
-                        Some(Grant::Slot) => break SlotGuard::new(self),
-                        None => return Err(CheckoutError::WaitTimeout),
+                        Grant::Conn(e, seat) if self.is_current(&seat, e.epoch) => {
+                            return Ok(self.checked_out(e, seat, now));
+                        }
+                        // The pool changed after this was sent.
+                        Grant::Conn(e, seat) => {
+                            C::close(e.conn);
+                            step = self.queue_again(SlotGuard::new(self, seat));
+                            since = now;
+                            continue;
+                        }
+                        Grant::Slot(seat) => SlotGuard::new(self, seat),
                     }
                 }
+            };
+            match self.open(slot, deadline).await? {
+                Opened::Conn(conn) => return Ok(conn),
+                Opened::Superseded(slot) => {
+                    step = self.queue_again(slot);
+                    since = Instant::now();
+                }
             }
+        }
+    }
+
+    /// Whether `seat` and `epoch` are still the pool's.
+    fn is_current(&self, seat: &Seat<C::Conn>, epoch: u64) -> bool {
+        self.with_books(|st, i, setup| setup.seat == *seat && st.pools[i].epoch == epoch)
+            .unwrap_or(false)
+    }
+
+    /// Opens a connection in `slot`. An attempt under settings that are replaced meanwhile is given up at once: the old
+    /// upstream may be the one that does not answer.
+    async fn open(
+        self: &Arc<Self>,
+        slot: SlotGuard<C>,
+        deadline: Instant,
+    ) -> Result<Opened<C>, CheckoutError> {
+        let mut changes = self.setup.subscribe();
+        let setup = changes.borrow_and_update().clone();
+        if setup.retired || setup.seat != slot.seat {
+            return Ok(Opened::Superseded(slot));
+        }
+        let superseded = async {
+            let _ = changes.wait_for(|s| s.epoch != setup.epoch).await;
         };
-        match tokio::time::timeout_at(deadline, self.connector.connect(&self.config)).await {
-            Err(_) => Err(CheckoutError::WaitTimeout),
-            Ok(Ok(conn)) => {
-                slot.disarm();
-                let now = Instant::now();
-                let server = self.opened(&conn, now);
-                let entry = Entry {
-                    conn,
-                    created: now,
-                    released: now,
-                    server,
-                };
-                Ok(self.checked_out(entry, now))
+        let connect = self.connector.connect(&setup.config, &setup.pool);
+        let opened = tokio::select! {
+            biased;
+            _ = superseded => return Ok(Opened::Superseded(slot)),
+            opened = tokio::time::timeout_at(deadline, connect) => opened,
+        };
+        let Ok(result) = opened else {
+            return Err(CheckoutError::WaitTimeout);
+        };
+        let now = Instant::now();
+        let opened = result.map(|conn| Entry {
+            server: self.opened(&conn, now),
+            conn,
+            created: now,
+            released: now,
+            epoch: setup.epoch,
+        });
+        // Asked last: neither a connection nor an error of settings no longer in force reaches the client.
+        let current = self.is_current(&slot.seat, setup.epoch);
+        match opened {
+            Ok(entry) if current => {
+                let seat = slot.disarm();
+                Ok(Opened::Conn(self.checked_out(entry, seat, now)))
             }
-            Ok(Err(e)) => Err(CheckoutError::Connect(e)),
+            Ok(entry) => {
+                C::close(entry.conn);
+                Ok(Opened::Superseded(slot))
+            }
+            Err(_) if !current => Ok(Opened::Superseded(slot)),
+            Err(e) => Err(CheckoutError::Connect(e)),
         }
     }
 
     /// What a checkout does next: use an idle connection, open one in the slot it was given, or wait in the queue.
     fn next_step(&self) -> Step<C::Conn> {
         let mut closing = Vec::new();
-        let step = {
-            let mut st = lock(&self.shared);
+        let step = self.with_books(|st, i, setup| {
             let now = Instant::now();
-            let i = self.index;
             let mut found = None;
             while let Some(e) = st.pools[i].idle.pop() {
-                if self.is_expired(&e, now) {
+                if is_expired(&setup.config, &e, now) {
                     st.free_one(i);
                     closing.push(e);
                 } else {
@@ -576,13 +1166,10 @@ impl<C: Connector> Pool<C> {
                 closing.extend(st.redistribute());
             }
             if let Some(e) = found {
-                Step::Ready(e, now)
-            } else if st.pools[i].total < st.pools[i].size
-                && st.used < st.max
-                && !st.has_live_waiter(i)
-            {
+                Step::Ready(e, st.seat(i), now)
+            } else if st.pools[i].has_room() && st.used < st.max && !st.has_live_waiter(i) {
                 st.take_budget(i);
-                Step::Open
+                Step::Open(st.seat(i))
             } else {
                 let (tx, rx) = oneshot::channel();
                 st.pools[i].waiters.retain(|w| !w.is_closed());
@@ -592,61 +1179,88 @@ impl<C: Connector> Pool<C> {
                 closing.extend(st.rebalance());
                 Step::Wait(rx)
             }
-        };
+        });
         close_all::<C>(closing);
-        step
+        step.unwrap_or(Step::Removed)
     }
 
-    fn checked_out(self: &Arc<Self>, entry: Entry<C::Conn>, now: Instant) -> Checkout<C> {
+    /// Gives up `slot`, whose connection cannot be used because the pool changed, and queues again: first, as the
+    /// checkout had been served already.
+    fn queue_again(&self, slot: SlotGuard<C>) -> Step<C::Conn> {
+        let (tx, rx) = oneshot::channel();
+        let evicted = self.with_books(|st, i, _| {
+            st.pools[i].waiters.push_front(tx);
+            st.redistribute()
+        });
+        // After queueing, so that a unit that goes back to this pool finds this checkout.
+        drop(slot);
+        match evicted {
+            Some(evicted) => {
+                close_all::<C>(evicted);
+                Step::Wait(rx)
+            }
+            None => Step::Removed,
+        }
+    }
+
+    fn checked_out(
+        self: &Arc<Self>,
+        entry: Entry<C::Conn>,
+        seat: Seat<C::Conn>,
+        now: Instant,
+    ) -> Checkout<C> {
         entry.server.active();
         Checkout {
             entry: Some(entry),
+            seat,
             pool: self.clone(),
             since: now,
         }
     }
 
-    fn is_expired(&self, e: &Entry<C::Conn>, now: Instant) -> bool {
-        e.released + self.idle_timeout <= now || e.created + self.lifetime <= now
-    }
-
     /// Frees a slot and budget unit and offers the budget to waiting pools.
-    fn free_slot(&self) {
+    fn free_slot(&self, seat: &Seat<C::Conn>) {
         let evicted = {
-            let mut st = lock(&self.shared);
-            st.free_one(self.index);
-            st.redistribute()
+            let mut st = lock(&seat.upstream);
+            let i = st.index(seat.id);
+            st.free_one(i);
+            let evicted = st.redistribute();
+            st.leave(i);
+            evicted
         };
         close_all::<C>(evicted);
     }
 
     /// Returns a connection to this pool: to the first waiter, else to the idle list. A connection past its
-    /// lifetime is closed instead.
-    fn give_back(self: &Arc<Self>, mut entry: Entry<C::Conn>, now: Instant) {
-        if !C::belongs_to(&entry.conn, &self.config.key) {
+    /// lifetime, or that the pool has no use for since it changed, is closed instead.
+    fn give_back(self: &Arc<Self>, mut entry: Entry<C::Conn>, seat: &Seat<C::Conn>, now: Instant) {
+        if !C::belongs_to(&entry.conn, &self.key) {
             // Not this pool's connection (swapped through DerefMut): same as discard.
             drop(entry);
-            self.free_slot();
+            self.free_slot(seat);
             return;
         }
         entry.server.has_statements(C::statements(&entry.conn));
+        let lifetime = self.setup.borrow().config.node.server_lifetime;
         let mut closing = Vec::new();
         let mut start_reaper = false;
         {
-            let mut st = lock(&self.shared);
-            if entry.created + self.lifetime <= now {
-                st.free_one(self.index);
+            let mut st = lock(&seat.upstream);
+            let i = st.index(seat.id);
+            if entry.created + lifetime <= now || st.is_unwanted(i, entry.epoch) {
+                st.free_one(i);
                 closing.push(entry);
                 closing.extend(st.redistribute());
-            } else if st.should_yield(self.index) {
+                st.leave(i);
+            } else if st.should_yield(i) {
                 // Another pool is starved of budget: give this unit back instead of keeping it.
-                st.yield_unit(self.index);
+                st.yield_unit(i);
                 closing.push(entry);
                 closing.extend(st.rebalance());
             } else {
                 entry.released = now;
-                if let Some(e) = st.hand_conn(self.index, entry) {
-                    let p = &mut st.pools[self.index];
+                if let Some(e) = st.hand_conn(i, entry) {
+                    let p = &mut st.pools[i];
                     e.server.idle(now);
                     p.idle.push(e);
                     if !p.reaper {
@@ -666,9 +1280,11 @@ impl<C: Connector> Pool<C> {
         let weak = Arc::downgrade(self);
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
-                rt.spawn(reap(weak));
+                rt.spawn(reap(weak, self.timeouts_changed.clone()));
             }
-            Err(_) => lock(&self.shared).pools[self.index].reaper = false,
+            Err(_) => {
+                self.with_books(|st, i, _| st.pools[i].reaper = false);
+            }
         }
     }
 
@@ -677,12 +1293,10 @@ impl<C: Connector> Pool<C> {
     fn sweep(&self) -> Option<Instant> {
         let now = Instant::now();
         let mut closing = Vec::new();
-        let next = {
-            let mut st = lock(&self.shared);
-            let i = self.index;
+        let next = self.with_books(|st, i, setup| {
             let mut keep = Vec::new();
             for e in std::mem::take(&mut st.pools[i].idle) {
-                if self.is_expired(&e, now) {
+                if is_expired(&setup.config, &e, now) {
                     st.free_one(i);
                     closing.push(e);
                 } else {
@@ -693,58 +1307,203 @@ impl<C: Connector> Pool<C> {
             if !closing.is_empty() {
                 closing.extend(st.redistribute());
             }
-            let next = st.pools[i]
-                .idle
-                .iter()
-                .map(|e| (e.released + self.idle_timeout).min(e.created + self.lifetime))
-                .min();
+            let idle = st.pools[i].idle.iter();
+            let next = idle.map(|e| expiry(&setup.config, e)).min();
             if next.is_none() {
                 st.pools[i].reaper = false;
             }
             next
-        };
+        });
         close_all::<C>(closing);
-        next
+        next.flatten()
+    }
+
+    /// Puts `pool` of `config` in force, `change` being what differs from before. Called by one apply at a time.
+    fn reconfigure(
+        &self,
+        config: &Arc<Config>,
+        pool: &PoolConfig,
+        verifier: Option<Arc<ScramVerifier>>,
+        upstream: &Shared<C::Conn>,
+        change: PoolChange,
+    ) {
+        let old = self.setup();
+        let moves = !Arc::ptr_eq(&old.seat.upstream, upstream);
+        let superseded = change.password || change.target || moves;
+        let epoch = old.epoch + u64::from(superseded);
+        let mut closing = Vec::new();
+        {
+            let mut st = lock(&old.seat.upstream);
+            let Some(i) = st.find(old.seat.id).filter(|&i| !st.pools[i].closed) else {
+                return; // retired by hand
+            };
+            if superseded {
+                closing.extend(st.evict_all(i));
+            }
+            // The only place that locks the books of two upstreams, and by one apply at a time. Both stay locked until
+            // the pool's setup says where it is.
+            let mut there = moves.then(|| lock(upstream));
+            let seat = match &mut there {
+                None => {
+                    st.pools[i].size = pool.pool_size;
+                    st.pools[i].epoch = epoch;
+                    old.seat.clone()
+                }
+                Some(there) => {
+                    let here = &mut st.pools[i];
+                    here.closed = true;
+                    let mut state = PoolState::new(pool.pool_size, epoch, self.load.clone());
+                    state.waiters = std::mem::take(&mut here.waiters);
+                    state.reaper = here.reaper;
+                    there.join(state)
+                }
+            };
+            self.setup.send_replace(Arc::new(Setup {
+                epoch,
+                retired: false,
+                seat,
+                config: config.clone(),
+                pool: Arc::new(pool.clone()),
+                verifier: verifier.unwrap_or_else(|| old.verifier.clone()),
+            }));
+            if let Some(there) = &mut there {
+                closing.extend(there.settle());
+            }
+            closing.extend(st.settle());
+            st.leave(i);
+        }
+        close_all::<C>(closing);
+        let timeouts = |c: &Config| (c.node.server_idle_timeout, c.node.server_lifetime);
+        if timeouts(&old.config) != timeouts(config) {
+            self.timeouts_changed.notify_one();
+        }
+    }
+
+    /// Stops serving: checkouts wait in the queue (and time out there as any), idle connections are closed, and so are
+    /// the others when they are returned. Ends when none is open, not even one being opened for a checkout from before,
+    /// so that the upstream can be restarted or replaced; or when the pool is resumed meanwhile. Does nothing until it
+    /// is awaited; if it is dropped then, the pool stays paused.
+    pub async fn pause(&self) {
+        let evicted = self.with_books(|st, i, _| {
+            if st.pools[i].paused {
+                return None;
+            }
+            st.pools[i].paused = true;
+            self.load.send_modify(|l| l.paused = true);
+            let mut evicted = st.evict_all(i);
+            evicted.extend(st.redistribute());
+            Some(evicted)
+        });
+        if let Some(Some(evicted)) = evicted {
+            close_all::<C>(evicted);
+            log::event(Level::Info, "pool_paused", &pool_fields(&self.key));
+        }
+        let mut load = self.load.subscribe();
+        let _ = load.wait_for(|l| l.units == 0 || !l.paused).await;
+    }
+
+    /// Ends a pause: the queue is served in order.
+    pub fn resume(&self) {
+        let evicted = self.with_books(|st, i, _| {
+            if !st.pools[i].paused {
+                return None;
+            }
+            st.pools[i].paused = false;
+            self.load.send_modify(|l| l.paused = false);
+            Some(st.redistribute())
+        });
+        if let Some(Some(evicted)) = evicted {
+            close_all::<C>(evicted);
+            log::event(Level::Info, "pool_resumed", &pool_fields(&self.key));
+        }
+    }
+
+    /// Ends the pool for good: checkouts, those waiting included, fail with `Removed`, idle connections are closed and
+    /// the others when they are returned.
+    pub fn retire(&self) {
+        let retired = self.with_books(|st, i, setup| {
+            let mut evicted = st.evict_all(i);
+            st.pools[i].closed = true;
+            let waiters = std::mem::take(&mut st.pools[i].waiters);
+            self.setup.send_replace(Arc::new(Setup {
+                epoch: st.pools[i].epoch + 1,
+                retired: true,
+                seat: setup.seat.clone(),
+                config: setup.config.clone(),
+                pool: setup.pool.clone(),
+                verifier: setup.verifier.clone(),
+            }));
+            evicted.extend(st.redistribute());
+            st.leave(i);
+            (evicted, waiters)
+        });
+        if let Some((evicted, waiters)) = retired {
+            // Wakes them.
+            drop(waiters);
+            close_all::<C>(evicted);
+            log::event(Level::Info, "pool_removed", &pool_fields(&self.key));
+        }
     }
 
     /// (used budget, sum of the totals of all pools of the upstream)
     #[cfg(test)]
     fn books(&self) -> (usize, usize) {
-        let st = lock(&self.shared);
+        let setup = self.setup();
+        let st = lock(&setup.seat.upstream);
         (st.used, st.pools.iter().map(|p| p.total).sum())
+    }
+
+    /// Pools and former places of pools in the books of the upstream.
+    #[cfg(test)]
+    fn seats(&self) -> usize {
+        lock(&self.setup().seat.upstream).pools.len()
     }
 
     #[cfg(test)]
     fn reaper_running(&self) -> bool {
-        lock(&self.shared).pools[self.index].reaper
+        self.with_books(|st, i, _| st.pools[i].reaper).unwrap()
     }
 }
 
+/// When an idle connection is to be closed.
+fn expiry<T>(config: &Config, e: &Entry<T>) -> Instant {
+    let node = &config.node;
+    (e.released + node.server_idle_timeout).min(e.created + node.server_lifetime)
+}
+
+fn is_expired<T>(config: &Config, e: &Entry<T>, now: Instant) -> bool {
+    expiry(config, e) <= now
+}
+
 /// Holds only a weak reference between wake-ups, so it never keeps a pool alive.
-async fn reap<C: Connector>(pool: Weak<Pool<C>>) {
+async fn reap<C: Connector>(pool: Weak<Pool<C>>, timeouts_changed: Arc<Notify>) {
     loop {
         let next = match pool.upgrade() {
             Some(p) => p.sweep(),
             None => return,
         };
-        match next {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => return,
+        let Some(at) = next else { return };
+        tokio::select! {
+            _ = tokio::time::sleep_until(at) => {}
+            _ = timeouts_changed.notified() => {}
         }
     }
 }
 
 enum Step<T> {
-    /// The connection, and the time the step was taken.
-    Ready(Entry<T>, Instant),
-    Open,
+    /// The connection, where it is counted, and the time the step was taken.
+    Ready(Entry<T>, Seat<T>, Instant),
+    Open(Seat<T>),
     Wait(oneshot::Receiver<Grant<T>>),
+    /// The pool is retired.
+    Removed,
 }
 
 /// A server connection on loan from exactly one pool. There is no constructor outside this module and no way to
 /// give the connection to another pool.
 pub struct Checkout<C: Connector> {
     entry: Option<Entry<C::Conn>>,
+    seat: Seat<C::Conn>,
     pool: Arc<Pool<C>>,
     since: Instant,
 }
@@ -755,11 +1514,19 @@ impl<C: Connector> Checkout<C> {
         self.since
     }
 
+    /// The pool's epoch the connection was opened in, for [`Pool::note_params`].
+    pub(crate) fn epoch(&self) -> u64 {
+        self.entry
+            .as_ref()
+            .expect("checkout holds a connection")
+            .epoch
+    }
+
     /// Returns the connection to the idle list of its own pool (or to the first waiter). Returns the time.
     pub fn release(mut self) -> Instant {
         let now = Instant::now();
         if let Some(entry) = self.entry.take() {
-            self.pool.give_back(entry, now);
+            self.pool.give_back(entry, &self.seat, now);
         }
         now
     }
@@ -772,7 +1539,7 @@ impl<C: Connector> Drop for Checkout<C> {
     fn drop(&mut self) {
         if let Some(entry) = self.entry.take() {
             drop(entry);
-            self.pool.free_slot();
+            self.pool.free_slot(&self.seat);
         }
     }
 }
@@ -813,6 +1580,8 @@ mod tests {
     struct FakeConn {
         id: usize,
         key: PoolKey,
+        /// `host/database/password`
+        opened_with: String,
         drops: Arc<AtomicUsize>,
         a_drops: Arc<AtomicUsize>,
         dead: Arc<Mutex<Vec<usize>>>,
@@ -851,7 +1620,11 @@ mod tests {
         fn close(conn: FakeConn) {
             conn.closes.fetch_add(1, SeqCst);
         }
-        async fn connect(&self, pool: &PoolConfig) -> Result<FakeConn, ServerError> {
+        async fn connect(
+            &self,
+            config: &Config,
+            pool: &PoolConfig,
+        ) -> Result<FakeConn, ServerError> {
             if let Some(g) = &self.gate {
                 g.notified().await;
             }
@@ -866,6 +1639,12 @@ mod tests {
             Ok(FakeConn {
                 id,
                 key: pool.key.clone(),
+                opened_with: format!(
+                    "{}/{}/{}",
+                    config.upstreams[&pool.upstream].host,
+                    pool.upstream_database,
+                    pool.password.expose()
+                ),
                 drops: self.drops.clone(),
                 a_drops: self.a_drops.clone(),
                 dead: self.dead.clone(),
@@ -1426,36 +2205,31 @@ mod tests {
         no_churn(&["a", "b", "c"], 8, 2, &[4, 2, 2]).await;
     }
 
+    fn load_of(units: usize) -> Arc<watch::Sender<Load>> {
+        let paused = false;
+        Arc::new(watch::Sender::new(Load { units, paused }))
+    }
+
     #[test]
     fn yielded_unit_returns_to_releaser_when_taker_vanished() {
         let pool = |total, waiters| PoolState::<u32> {
-            size: 2,
             total,
-            idle: Vec::new(),
             waiters,
-            reaper: false,
+            ..PoolState::new(2, 0, load_of(total))
         };
         let (a_tx, mut a_rx) = oneshot::channel();
         let (b_tx, b_rx) = oneshot::channel();
-        let mut st = UpstreamState {
-            max: 2,
-            used: 2,
-            pools: vec![
-                pool(1, VecDeque::from([a_tx])),
-                pool(1, VecDeque::from([b_tx])),
-            ],
-            cursor: 0,
-        };
+        let books = UpstreamState::new(2);
+        let mut st = lock(&books);
         // A holds 2 (over its share of 1) and has a waiter; B holds none and waits.
-        st.pools[1].total = 0;
-        st.max = 2;
+        st.join(pool(2, VecDeque::from([a_tx])));
+        st.join(pool(0, VecDeque::from([b_tx])));
         st.used = 2;
-        st.pools[0].total = 2;
         assert!(st.should_yield(0));
         drop(b_rx); // the starved waiter is cancelled between the check and the hand-off
         st.yield_unit(0);
         assert!(
-            matches!(a_rx.try_recv(), Ok(Grant::Slot)),
+            matches!(a_rx.try_recv(), Ok(Grant::Slot(_))),
             "unit must go back to the releaser's waiter"
         );
         assert_eq!((st.used, st.pools[0].total), (2, 2));
@@ -1633,10 +2407,7 @@ mod tests {
         let entry = c.entry.take().unwrap();
         drop(c);
         tokio::time::advance(Duration::from_secs(1)).await;
-        {
-            let mut st = lock(&a.shared);
-            st.pools[a.index].idle.push(entry);
-        }
+        a.with_books(|st, i, _| st.pools[i].idle.push(entry));
         let aw = spawn_checkout(&a);
         yield_now().await;
         // The unit freed by the expired entry goes to the pool that was already waiting, not to a.
@@ -1821,11 +2592,12 @@ mod tests {
         idle.release();
         // Two units, three pools: the share is 0 and c, holding nothing, may take a's idle connection. Keep a's
         // connection out of its reach while c queues, as if a had just taken it from its idle list.
-        let entry = lock(&a.shared).pools[a.index].idle.pop().unwrap();
+        let entry = a.with_books(|st, i, _| st.pools[i].idle.pop().unwrap());
+        let entry = entry.unwrap();
         let cw = spawn_checkout(&c);
         yield_now().await;
         assert_eq!(c.stats().waiting, 1);
-        lock(&a.shared).pools[a.index].idle.push(entry);
+        a.with_books(|st, i, _| st.pools[i].idle.push(entry));
         let aw = spawn_checkout(&a);
         yield_now().await;
         yield_now().await;
@@ -1905,26 +2677,25 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn one_pass_serves_every_entitled_waiter_and_stops_at_the_share() {
         let pool = |total, idle: usize, waiters| PoolState::<usize> {
-            size: 8,
             total,
             idle: (0..idle)
                 .map(|conn| Entry {
                     conn,
                     created: Instant::now(),
                     released: Instant::now(),
+                    epoch: 0,
                     server: Arc::new(stats::Server::new(0, Instant::now())),
                 })
                 .collect(),
             waiters,
-            reaper: false,
+            ..PoolState::new(8, 0, load_of(total))
         };
         let (txs, mut rxs): (VecDeque<_>, Vec<_>) = (0..6).map(|_| oneshot::channel()).unzip();
-        let mut st = UpstreamState {
-            max: 8,
-            used: 8,
-            pools: vec![pool(8, 8, VecDeque::new()), pool(0, 0, txs)],
-            cursor: 0,
-        };
+        let books = UpstreamState::new(8);
+        let mut st = lock(&books);
+        st.join(pool(8, 8, VecDeque::new()));
+        st.join(pool(0, 0, txs));
+        st.used = 8;
         let evicted = st.rebalance();
         // Oldest first; four of the six waiters are within the share of 8 / 2.
         let ids: Vec<_> = evicted.iter().map(|e| e.conn).collect();
@@ -1962,5 +2733,668 @@ mod tests {
         assert_eq!(counts(), (4, 4), "surplus");
         aw.await.unwrap().unwrap().discard();
         assert_eq!(counts(), (4, 5), "discarded");
+    }
+
+    impl Fake {
+        /// Connections open now.
+        fn live(&self) -> usize {
+            self.opens.load(SeqCst) - self.drops.load(SeqCst)
+        }
+    }
+
+    /// Puts what `change` makes of the configuration in force.
+    async fn apply(reg: &Registry<Fake>, change: impl FnOnce(&mut Config)) {
+        let old = reg.config();
+        let mut new = Config::clone(&old);
+        change(&mut new);
+        let diff = old.diff(&new);
+        reg.apply(Arc::new(new), &diff).await.unwrap();
+    }
+
+    fn pool_config(db: &str, size: usize) -> PoolConfig {
+        config(&[(db, size)], size, NodeConfig::default())
+            .pools
+            .remove(0)
+    }
+
+    fn retarget(c: &mut Config) {
+        c.upstreams.get_mut("up").unwrap().host = "h2".into();
+    }
+
+    /// Lets every task that can go on do so.
+    async fn settle() {
+        for _ in 0..20 {
+            yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn added_pool_serves() {
+        let (reg, fake) = setup(&[("a", 2)], 2);
+        let a = reg.pool(&key("a")).unwrap();
+        let held = [a.checkout(W).await.unwrap(), a.checkout(W).await.unwrap()];
+        apply(&reg, |c| c.pools.push(pool_config("b", 1))).await;
+        let b = reg.pool(&key("b")).unwrap();
+        // It shares the budget with those that were there: a is above its share now.
+        let bw = spawn_checkout(&b);
+        settle().await;
+        assert!(!bw.is_finished());
+        let [first, _second] = held;
+        first.release();
+        let c = bw.await.unwrap().unwrap();
+        assert_eq!(c.key, key("b"));
+        assert_books(&fake, &a);
+        assert!(Arc::ptr_eq(&a, &reg.pool(&key("a")).unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removed_pool_refuses_new_checkouts_and_closes_returns() {
+        let (reg, fake) = setup(&[("a", 2), ("b", 2)], 2);
+        let [a, b] = ["a", "b"].map(|n| reg.pool(&key(n)).unwrap());
+        let (a1, a2) = (a.checkout(W).await.unwrap(), a.checkout(W).await.unwrap());
+        let start = Instant::now();
+        let aw = spawn_checkout(&a);
+        settle().await;
+        a2.release();
+        aw.await.unwrap().unwrap().release();
+        let a2 = a.checkout(W).await.unwrap();
+        let aw = spawn_checkout(&a);
+        settle().await;
+
+        apply(&reg, |c| c.pools.retain(|p| p.key != key("a"))).await;
+        assert!(matches!(aw.await.unwrap(), Err(CheckoutError::Removed)));
+        assert!(matches!(a.checkout(W).await, Err(CheckoutError::Removed)));
+        assert_eq!(start.elapsed(), Duration::ZERO, "told at once");
+        assert!(reg.pool(&key("a")).is_none());
+        assert!(a.is_retired());
+
+        // What it has open counts until it is returned; then its budget is the others'.
+        assert_eq!((a.stats(), b.books()), (stats(0, 2, 0), (2, 2)));
+        let (b1, b2) = (spawn_checkout(&b), spawn_checkout(&b));
+        settle().await;
+        a1.release();
+        assert_eq!(fake.closes.load(SeqCst), 1);
+        let _b1 = b1.await.unwrap().unwrap();
+        a2.release();
+        let _b2 = b2.await.unwrap().unwrap();
+        assert_eq!((a.stats(), b.stats()), (stats(0, 0, 0), stats(0, 2, 0)));
+        assert_books(&fake, &b);
+        assert_eq!(b.seats(), 1, "the seat left with its last connection");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removed_pool_closes_its_idle_connections() {
+        let (reg, fake) = setup(&[("a", 1), ("b", 1)], 1);
+        let [a, b] = ["a", "b"].map(|n| reg.pool(&key(n)).unwrap());
+        a.checkout(W).await.unwrap().release();
+        apply(&reg, |c| c.pools.retain(|p| p.key != key("a"))).await;
+        assert_eq!((fake.live(), fake.closes.load(SeqCst)), (0, 1));
+        assert_eq!((b.books(), b.seats()), ((0, 0), 1));
+        b.checkout(W).await.unwrap().release();
+        // By hand, twice.
+        b.retire();
+        b.retire();
+        assert_eq!(fake.live(), 0);
+        assert!(reg.pool(&key("b")).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smaller_pool_size_closes_surplus_on_release() {
+        let (reg, fake) = setup(&[("a", 4)], 10);
+        let a = reg.pool(&key("a")).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(a.checkout(W).await.unwrap());
+        }
+        held.pop().unwrap().release();
+        apply(&reg, |c| c.pools[0].pool_size = 2).await;
+        assert_eq!(a.stats(), stats(0, 3, 0), "the idle one at once");
+        let waiter = spawn_checkout(&a);
+        settle().await;
+        held.pop().unwrap().release();
+        settle().await;
+        assert!(!waiter.is_finished(), "two are still in use");
+        assert_eq!((fake.live(), fake.closes.load(SeqCst)), (2, 2));
+        held.pop().unwrap().release();
+        let c = waiter.await.unwrap().unwrap();
+        assert_eq!(fake.opens.load(SeqCst), 4, "within the size: handed on");
+        c.release();
+        assert_eq!(a.stats(), stats(1, 1, 0));
+        assert_books(&fake, &a);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn larger_pool_size_serves_waiters_at_once() {
+        let (reg, fake) = setup(&[("a", 1)], 3);
+        let a = reg.pool(&key("a")).unwrap();
+        let _held = a.checkout(W).await.unwrap();
+        let start = Instant::now();
+        let waiters: Vec<_> = (0..3).map(|_| spawn_checkout(&a)).collect();
+        settle().await;
+        apply(&reg, |c| c.pools[0].pool_size = 3).await;
+        settle().await;
+        let served = waiters.iter().filter(|w| w.is_finished()).count();
+        assert_eq!((served, a.stats()), (2, stats(0, 3, 1)));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // The shared budget is the bound of the third.
+        apply(&reg, |c| {
+            c.upstreams.get_mut("up").unwrap().upstream_max = 4;
+            c.pools[0].pool_size = 4;
+        })
+        .await;
+        settle().await;
+        assert!(waiters.iter().all(|w| w.is_finished()));
+        assert_books(&fake, &a);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn password_or_target_change_closes_old_connections_after_their_transaction() {
+        type Change = fn(&mut Config);
+        let new_password: Change = |c| c.pools[0].password = Secret::new("new".into());
+        let new_database: Change = |c| c.pools[0].upstream_database = "db2".into();
+        for (change, opened_with) in [
+            (new_password, "h/a/new"),
+            (retarget as Change, "h2/a/pw"),
+            (new_database, "h/db2/pw"),
+        ] {
+            let (reg, fake) = setup(&[("a", 2), ("b", 2)], 4);
+            let [a, b] = ["a", "b"].map(|n| reg.pool(&key(n)).unwrap());
+            let old = a.checkout(W).await.unwrap();
+            let other = a.checkout(W).await.unwrap();
+            assert_eq!(old.opened_with, "h/a/pw");
+            other.release();
+            apply(&reg, change).await;
+            assert_eq!(a.stats(), stats(0, 1, 0), "the idle one is closed at once");
+            assert_eq!(fake.drops.load(SeqCst), 1);
+
+            let new = a.checkout(W).await.unwrap();
+            assert_eq!(new.opened_with, opened_with);
+            // The one in use counts against the size until it is returned, and is not handed on.
+            let waiter = spawn_checkout(&a);
+            settle().await;
+            assert!(!waiter.is_finished());
+            old.release();
+            assert_eq!(fake.closes.load(SeqCst), 2);
+            assert_eq!(waiter.await.unwrap().unwrap().opened_with, opened_with);
+            // A connection of now is kept.
+            let id = new.id;
+            new.release();
+            assert_eq!(a.checkout(W).await.unwrap().id, id);
+            assert_books(&fake, &b);
+        }
+    }
+
+    /// A connection of before must not reach a client even if it was on its way when the pool changed.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_handed_over_before_the_change_is_not_used_after_it() {
+        let (reg, fake) = setup(&[("a", 1)], 1);
+        let a = reg.pool(&key("a")).unwrap();
+        let held = a.checkout(W).await.unwrap();
+        let (first, second) = (spawn_checkout(&a), spawn_checkout(&a));
+        settle().await;
+        let old = reg.config();
+        let mut new = Config::clone(&old);
+        retarget(&mut new);
+        let diff = old.diff(&new);
+        // Sent to the first waiter, which has not run when the change is made.
+        held.release();
+        reg.put_in_force(
+            Arc::new(new),
+            &diff,
+            &diff.changed.iter().cloned().collect(),
+            HashMap::new(),
+        );
+        let c = first.await.unwrap().unwrap();
+        assert_eq!(c.opened_with, "h2/a/pw");
+        assert!(!second.is_finished(), "it kept its turn");
+        c.release();
+        assert_eq!(second.await.unwrap().unwrap().opened_with, "h2/a/pw");
+        assert_eq!(fake.opens.load(SeqCst), 2);
+        assert_books(&fake, &a);
+    }
+
+    /// The old upstream may be the one that does not answer: whoever waits for it goes on with the new one at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_under_old_settings_is_given_up() {
+        let (reg, fake) = setup(&[("a", 1)], 1);
+        let a = reg.pool(&key("a")).unwrap();
+        fake.delay_ms.store(20_000, SeqCst);
+        let waiter = spawn_checkout(&a);
+        settle().await;
+        fake.delay_ms.store(0, SeqCst);
+        let start = Instant::now();
+        apply(&reg, retarget).await;
+        let c = waiter.await.unwrap().unwrap();
+        assert_eq!(
+            (&*c.opened_with, start.elapsed()),
+            ("h2/a/pw", Duration::ZERO)
+        );
+        assert_eq!(fake.opens.load(SeqCst), 1);
+        assert_books(&fake, &a);
+        c.discard();
+
+        fake.delay_ms.store(20_000, SeqCst);
+        let waiter = spawn_checkout(&a);
+        settle().await;
+        a.retire();
+        assert!(matches!(waiter.await.unwrap(), Err(CheckoutError::Removed)));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(a.stats(), stats(0, 0, 0));
+    }
+
+    /// A pool that points at another upstream takes its queue along; what it has open stays in the old budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_moves_counts_in_the_upstream_of_each_connection() {
+        let fake = Fake::default();
+        let mut cfg = config(&[("a", 2), ("b", 2), ("c", 1)], 2, NodeConfig::default());
+        let other = Upstream {
+            host: "other".into(),
+            upstream_max: 1,
+            ..cfg.upstreams["up"].clone()
+        };
+        cfg.upstreams.insert("other".into(), other);
+        cfg.pools[2].upstream = "other".into();
+        let reg = Registry::new(&cfg, fake.clone()).unwrap();
+        let [a, b, c] = ["a", "b", "c"].map(|n| reg.pool(&key(n)).unwrap());
+        let (a1, a2) = (a.checkout(W).await.unwrap(), a.checkout(W).await.unwrap());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut waiters = Vec::new();
+        for n in 0..3 {
+            let (a, order) = (a.clone(), order.clone());
+            waiters.push(tokio::spawn(async move {
+                let c = a.checkout(W).await.unwrap();
+                assert_eq!(c.opened_with, "other/a/pw");
+                order.lock().unwrap().push(n);
+                yield_now().await;
+                c.release();
+            }));
+        }
+        settle().await;
+        apply(&reg, |c| {
+            c.pools[0].upstream = "other".into();
+            c.pools[0].pool_size = 1;
+        })
+        .await;
+        for w in waiters {
+            w.await.unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2]);
+        assert_eq!((b.books(), c.books()), ((2, 2), (1, 1)));
+        assert_eq!(a.stats(), stats(1, 2, 0));
+        let bw = spawn_checkout(&b);
+        settle().await;
+        assert!(!bw.is_finished());
+        a1.release();
+        let _b1 = bw.await.unwrap().unwrap();
+        a2.discard();
+        assert_eq!((b.books(), b.seats()), ((1, 1), 1));
+        assert_eq!((c.books(), c.seats()), ((1, 1), 2));
+        assert_eq!(fake.live(), 2);
+        // The reaper of the pool goes on in the new place.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(c.books(), (0, 0));
+        assert!(!a.reaper_running());
+    }
+
+    /// An upstream that is removed and comes back while a connection to it is open goes on with the same books.
+    #[tokio::test(start_paused = true)]
+    async fn an_upstream_that_comes_back_still_counts_what_is_open() {
+        let (reg, fake) = setup(&[("a", 1)], 1);
+        let a = reg.pool(&key("a")).unwrap();
+        let held = a.checkout(W).await.unwrap();
+        let whole = reg.config();
+        apply(&reg, |c| {
+            c.pools.clear();
+            c.upstreams.clear();
+        })
+        .await;
+        assert!(reg.upstreams().is_empty());
+        apply(&reg, |c| *c = Config::clone(&whole)).await;
+        let again = reg.pool(&key("a")).unwrap();
+        assert!(!Arc::ptr_eq(&a, &again));
+        assert!(Arc::ptr_eq(a.counters(), again.counters()));
+        assert_eq!(again.books(), (1, 1));
+        let waiter = spawn_checkout(&again);
+        settle().await;
+        assert!(!waiter.is_finished());
+        held.release();
+        waiter.await.unwrap().unwrap().release();
+        assert_books(&fake, &again);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_max_change_reshapes_shares() {
+        let set_max = |max| {
+            move |c: &mut Config| {
+                c.upstreams.get_mut("up").unwrap().upstream_max = max;
+                for p in &mut c.pools {
+                    p.pool_size = p.pool_size.min(max);
+                }
+            }
+        };
+        let (reg, fake) = setup(&[("a", 8), ("b", 8)], 8);
+        let [a, b] = ["a", "b"].map(|n| reg.pool(&key(n)).unwrap());
+        let (mut a_held, mut b_held) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            a_held.push(a.checkout(W).await.unwrap());
+            b_held.push(b.checkout(W).await.unwrap());
+        }
+        a_held.pop().unwrap().release();
+        let aw = spawn_checkout(&a);
+        settle().await;
+        a_held.push(aw.await.unwrap().unwrap());
+        apply(&reg, set_max(4)).await;
+        assert_eq!(a.books(), (8, 8), "no transaction is cut");
+        // b gives back what is above its share of two, though it has a waiter; then keeps the rest.
+        let bw = spawn_checkout(&b);
+        settle().await;
+        for left in [3, 2] {
+            b_held.pop().unwrap().release();
+            assert_eq!(b.stats(), stats(0, left, 1));
+        }
+        b_held.pop().unwrap().release();
+        b_held.push(bw.await.unwrap().unwrap());
+        assert_eq!((b.stats(), a.books()), (stats(0, 2, 0), (6, 6)));
+        for c in a_held.drain(..) {
+            c.release();
+        }
+        assert_eq!((a.stats(), a.books()), (stats(2, 0, 0), (4, 4)));
+
+        // Lower still: idle connections above the share of one go at once, and b's as they are returned.
+        apply(&reg, set_max(2)).await;
+        assert_eq!((a.stats(), b.stats()), (stats(1, 0, 0), stats(0, 2, 0)));
+        b_held.pop().unwrap().release();
+        assert_eq!((b.stats(), a.books()), (stats(0, 1, 0), (2, 2)));
+        // Higher: a waiter is served at once.
+        let _a1 = a.checkout(W).await.unwrap();
+        let aw = spawn_checkout(&a);
+        settle().await;
+        assert!(!aw.is_finished());
+        apply(&reg, set_max(3)).await;
+        settle().await;
+        assert!(aw.is_finished());
+        drop((aw.await.unwrap().unwrap(), b_held));
+        assert_books(&fake, &a);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_pool_queues_and_resume_serves_in_order() {
+        let (reg, fake) = setup(&[("a", 1), ("b", 1)], 2);
+        let [a, b] = ["a", "b"].map(|n| reg.pool(&key(n)).unwrap());
+        a.checkout(W).await.unwrap().release();
+        a.resume(); // it runs: nothing to do
+        a.pause().await;
+        a.pause().await;
+        assert!(a.is_paused() && !b.is_paused());
+        assert_eq!(fake.live(), 0, "idle connections are closed");
+
+        let start = Instant::now();
+        let r = a.checkout(Duration::from_secs(3)).await;
+        assert!(matches!(r, Err(CheckoutError::WaitTimeout)));
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut waiters = Vec::new();
+        for n in 0..4 {
+            let (a, order) = (a.clone(), order.clone());
+            waiters.push(tokio::spawn(async move {
+                let c = a.checkout(W).await.unwrap();
+                order.lock().unwrap().push((n, c.opened_with.clone()));
+                yield_now().await;
+                c.release();
+            }));
+            settle().await;
+        }
+        assert_eq!((a.stats(), fake.live()), (stats(0, 0, 4), 0));
+        // The other pool is not disturbed.
+        b.checkout(W).await.unwrap().release();
+        // Pointing it elsewhere is what a pause is for.
+        apply(&reg, retarget).await;
+        assert!(a.is_paused());
+        assert_eq!(a.stats(), stats(0, 0, 4));
+        a.resume();
+        a.resume();
+        for w in waiters {
+            w.await.unwrap();
+        }
+        let expected: Vec<_> = (0..4).map(|n| (n, "h2/a/pw".to_string())).collect();
+        assert_eq!(*order.lock().unwrap(), expected);
+        assert_books(&fake, &a);
+    }
+
+    /// The waiters of a paused pool cannot be served, so they claim no share that others could use.
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_pool_with_waiters_claims_no_share() {
+        let (reg, _fake) = setup(&[("a", 4), ("b", 4), ("c", 4)], 4);
+        let [a, b, c] = ["a", "b", "c"].map(|n| reg.pool(&key(n)).unwrap());
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(b.checkout(W).await.unwrap());
+        }
+        for c in held {
+            c.release();
+        }
+        a.pause().await;
+        let aw = spawn_checkout(&a);
+        settle().await;
+        // Two pools share the four units: c gets its two from b at once.
+        let served = [spawn_checkout(&c), spawn_checkout(&c)];
+        settle().await;
+        assert!(served.iter().all(|w| w.is_finished()));
+        assert_eq!((b.stats(), c.stats()), (stats(2, 0, 0), stats(0, 2, 0)));
+        assert!(!aw.is_finished());
+        aw.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_waits_for_active_transactions() {
+        let (reg, fake) = setup(&[("a", 3)], 3);
+        let a = reg.pool(&key("a")).unwrap();
+        let (one, two) = (a.checkout(W).await.unwrap(), a.checkout(W).await.unwrap());
+        // Being opened for a checkout from before the pause: that one is served.
+        fake.delay_ms.store(1_000, SeqCst);
+        let opening = spawn_checkout(&a);
+        settle().await;
+        let pause = |a: &Arc<Pool<Fake>>| {
+            let a = a.clone();
+            tokio::spawn(async move { a.pause().await })
+        };
+        let paused = pause(&a);
+        settle().await;
+        let waiter = spawn_checkout(&a);
+        settle().await;
+        one.release();
+        assert_eq!(fake.live(), 1, "closed, not kept nor handed on");
+        two.discard();
+        settle().await;
+        assert!(!paused.is_finished() && !waiter.is_finished());
+        let three = opening.await.unwrap().unwrap();
+        assert!(!paused.is_finished());
+        three.release();
+        paused.await.unwrap();
+        assert_eq!((a.stats(), fake.live()), (stats(0, 0, 1), 0));
+        a.resume();
+        let held = waiter.await.unwrap().unwrap();
+
+        // Resumed while it waits: the pause is over.
+        let paused = pause(&a);
+        settle().await;
+        assert!(!paused.is_finished());
+        a.resume();
+        paused.await.unwrap();
+        held.release();
+        assert_books(&fake, &a);
+
+        // The connections of an upstream it left count as well.
+        let held = a.checkout(W).await.unwrap();
+        apply(&reg, |c| {
+            let other = c.upstreams["up"].clone();
+            c.upstreams.insert("other".into(), other);
+            c.pools[0].upstream = "other".into();
+        })
+        .await;
+        let paused = pause(&a);
+        settle().await;
+        assert!(!paused.is_finished());
+        held.release();
+        paused.await.unwrap();
+        assert_eq!(fake.live(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeouts_of_idle_connections_change_while_they_are_idle() {
+        let (reg, fake) = setup(&[("a", 1)], 1);
+        let a = reg.pool(&key("a")).unwrap();
+        a.checkout(W).await.unwrap().release();
+        settle().await;
+        apply(&reg, |c| {
+            c.node.server_idle_timeout = Duration::from_secs(5)
+        })
+        .await;
+        assert_eq!((fake.live(), a.stats()), (1, stats(1, 0, 0)));
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert_eq!(fake.live(), 0);
+        assert!(!a.reaper_running());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_invalid_configuration_changes_nothing() {
+        let (reg, fake) = setup(&[("a", 2)], 2);
+        let a = reg.pool(&key("a")).unwrap();
+        a.checkout(W).await.unwrap().release();
+        let old = reg.config();
+        let mut new = Config::clone(&old);
+        new.pools[0].password = Secret::new("new".into());
+        new.pools.push(pool_config("b", 1));
+        new.pools.push(pool_config("b", 1));
+        let refused = reg.apply(Arc::new(new.clone()), &old.diff(&new)).await;
+        assert!(matches!(refused, Err(ConfigError::DuplicatePool(_))));
+        assert!(Arc::ptr_eq(&old, &reg.config()));
+        assert!(reg.pool(&key("b")).is_none());
+        assert_eq!((a.stats(), fake.live()), (stats(1, 0, 0), 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_needs_a_restart_stays_as_it_is() {
+        let (reg, _fake) = setup(&[("a", 1)], 1);
+        let listen = reg.config().node.listen;
+        apply(&reg, |c| {
+            c.node.listen.set_port(1);
+            c.node.max_clients = 3;
+        })
+        .await;
+        let config = reg.config();
+        assert_eq!((config.node.listen, config.node.max_clients), (listen, 3));
+    }
+
+    /// Two applies with differences taken from the same configuration: both are applied, one after the other.
+    #[tokio::test(start_paused = true)]
+    async fn applies_are_serialised() {
+        let (reg, _fake) = setup(&[("a", 1)], 1);
+        let a = reg.pool(&key("a")).unwrap();
+        let base = reg.config();
+        let with = |db: &str| {
+            let mut c = Config::clone(&base);
+            c.pools.push(pool_config(db, 1));
+            let diff = base.diff(&c);
+            (Arc::new(c), diff)
+        };
+        let ((c1, d1), (c2, d2)) = (with("x"), with("y"));
+        let (r1, r2) = tokio::join!(reg.apply(c1, &d1), reg.apply(c2, &d2));
+        assert!(r1.is_ok() && r2.is_ok());
+        let x = reg.pool(&key("x"));
+        assert!(x.is_none(), "the second does not have it");
+        assert!(reg.pool(&key("y")).is_some());
+        assert!(Arc::ptr_eq(&a, &reg.pool(&key("a")).unwrap()));
+    }
+
+    /// Everything at once, on several threads: every checkout ends, nobody gets a connection of another pool or of
+    /// settings that were replaced before it asked, and at the end the books are exact.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn changes_under_load_keep_the_books() {
+        const NAMES: [&str; 3] = ["a", "b", "c"];
+        let fake = Fake::default();
+        let mut cfg = config(&NAMES.map(|n| (n, 3)), 6, NodeConfig::default());
+        let other = cfg.upstreams["up"].clone();
+        cfg.upstreams.insert("other".into(), other);
+        for p in &mut cfg.pools {
+            p.password = Secret::new("0".into());
+        }
+        let reg = Arc::new(Registry::new(&cfg, fake.clone()).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        // The number in the password of the latest change that was completed.
+        let version = Arc::new(AtomicUsize::new(0));
+        let mut clients = Vec::new();
+        for i in 0..24 {
+            let name = NAMES[i % 3];
+            let (reg, stop, version) = (reg.clone(), stop.clone(), version.clone());
+            clients.push(tokio::spawn(async move {
+                let mut served = 0;
+                while !stop.load(SeqCst) {
+                    let Some(pool) = reg.pool(&key(name)) else {
+                        yield_now().await;
+                        continue;
+                    };
+                    let least = version.load(SeqCst);
+                    match pool.checkout(W).await {
+                        Ok(c) => {
+                            assert_eq!(c.key, key(name));
+                            let password = c.opened_with.rsplit('/').next().unwrap();
+                            assert!(password.parse::<usize>().unwrap() >= least);
+                            yield_now().await;
+                            served += 1;
+                            c.release();
+                        }
+                        Err(CheckoutError::Removed) => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                served
+            }));
+        }
+        let reshape = |c: &mut Config, n: usize| {
+            for (i, p) in c.pools.iter_mut().enumerate() {
+                p.password = Secret::new(n.to_string());
+                p.pool_size = 1 + (n + i) % 3;
+                let there = (n + i).is_multiple_of(4);
+                p.upstream = if there { "other" } else { "up" }.into();
+            }
+            for (i, u) in c.upstreams.values_mut().enumerate() {
+                u.upstream_max = 3 + (n + i) % 4;
+            }
+            // One pool is away every other time.
+            if n % 2 == 1 {
+                c.pools.remove(n % 3);
+            }
+        };
+        for n in 1..=60 {
+            let mut new = Config::clone(&cfg);
+            reshape(&mut new, n);
+            let diff = reg.config().diff(&new);
+            reg.apply(Arc::new(new), &diff).await.unwrap();
+            version.store(n, SeqCst);
+            if n % 5 == 0
+                && let Some(pool) = reg.pool(&key("a"))
+            {
+                pool.pause().await;
+                pool.resume();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        stop.store(true, SeqCst);
+        for c in clients {
+            let served = tokio::time::timeout(Duration::from_secs(20), c);
+            assert!(served.await.expect("no checkout hangs").unwrap() > 0);
+        }
+        let mut idle = 0;
+        for name in NAMES {
+            let pool = reg.pool(&key(name)).unwrap();
+            assert_eq!((pool.stats().active, pool.stats().waiting), (0, 0));
+            idle += pool.stats().idle;
+            pool.retire();
+        }
+        assert!(idle > 0);
+        assert_eq!(fake.live(), 0);
+        assert!(reg.upstreams().iter().all(|u| u.servers == 0));
     }
 }

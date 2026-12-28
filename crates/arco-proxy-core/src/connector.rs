@@ -1,21 +1,11 @@
 //! The production [`Connector`]: opens [`ServerConn`]s to the upstream a pool points at.
 
-use std::sync::Arc;
-
 use crate::config::{Config, PoolConfig, PoolKey};
 use crate::pool::Connector;
 use crate::server::{ServerConn, ServerError};
 
 /// Opens server connections with the pool's own credentials, bounded by `NodeConfig.connect_timeout`.
-pub struct UpstreamConnector {
-    config: Arc<Config>,
-}
-
-impl UpstreamConnector {
-    pub fn new(config: Arc<Config>) -> Self {
-        Self { config }
-    }
-}
+pub struct UpstreamConnector;
 
 impl Connector for UpstreamConnector {
     type Conn = ServerConn;
@@ -40,15 +30,13 @@ impl Connector for UpstreamConnector {
         conn.statements().len()
     }
 
-    async fn connect(&self, pool: &PoolConfig) -> Result<ServerConn, ServerError> {
-        // Registry::new validated the config, so the upstream exists.
-        let upstream = self
-            .config
+    async fn connect(&self, config: &Config, pool: &PoolConfig) -> Result<ServerConn, ServerError> {
+        // The registry validated the config, so the upstream exists.
+        let upstream = config
             .upstreams
             .get(&pool.upstream)
             .ok_or(ServerError::Protocol("pool refers to an unknown upstream"))?;
-        let conn =
-            ServerConn::connect(upstream, pool, &[], self.config.node.connect_timeout).await?;
-        Ok(conn.with_statement_cache(self.config.node.prepared_cache_size))
+        let conn = ServerConn::connect(upstream, pool, &[], config.node.connect_timeout).await?;
+        Ok(conn.with_statement_cache(config.node.prepared_cache_size))
     }
 }

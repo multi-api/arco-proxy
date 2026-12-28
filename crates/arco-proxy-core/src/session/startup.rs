@@ -128,7 +128,8 @@ where
             // timing; the registry checks the key, and bounds and times out the work.
             Startup::Cancel { pid, key } => {
                 let cancels = shared.cancels.clone();
-                tokio::spawn(async move { cancels.cancel(pid, &key).await });
+                let per_pool = shared.config().node.cancel_permits_per_pool;
+                tokio::spawn(async move { cancels.cancel(pid, &key, per_pool).await });
                 return Ok(None);
             }
             Startup::Params { version, params } => break (version, params),
@@ -136,12 +137,12 @@ where
     };
 
     // Spares a full proxy the SCRAM work. What enforces the cap is taking the place, once the proof is verified.
-    let max_clients = shared.config.node.max_clients;
-    if shared.clients() >= max_clients {
+    let config = shared.config();
+    if shared.clients() >= config.node.max_clients {
         shared.events.refused(Refusal::MaxClients, peer);
         return too_many_clients(&mut stream).await;
     }
-    if let Some(tls) = &shared.config.node.client_tls
+    if let Some(tls) = &config.node.client_tls
         && tls.required
         && !stream.is_tls()
     {
@@ -154,6 +155,7 @@ where
         )
         .await;
     }
+    drop(config);
 
     let minor = version & 0xFFFF;
     let unknown_options: Vec<&str> = params
@@ -223,16 +225,15 @@ where
     // An unknown (database, user) pair runs the same exchange against a verifier that no password matches and whose
     // salt is derived from the pair, so it fails exactly like a wrong password, shows a salt as stable and as
     // distinct as a real user's, and nothing reaches the server.
-    let unknown;
-    let verifier = match (&pool, shared.verifiers.get(&key)) {
-        (Some(_), Some(v)) => v,
-        _ => {
-            unknown = ScramVerifier::for_unknown_user(&shared.unknown_secret[..], database, user);
-            &unknown
+    let verifier = match &pool {
+        Some(pool) => pool.verifier(),
+        None => {
+            let secret = &shared.unknown_secret[..];
+            Arc::new(ScramVerifier::for_unknown_user(secret, database, user))
         }
     };
     let mut reader = FrontendReader::new();
-    let mut scram = ScramServer::new(verifier);
+    let mut scram = ScramServer::new(&verifier);
 
     let mut mechanisms = SCRAM_MECHANISM.as_bytes().to_vec();
     mechanisms.extend_from_slice(b"\0\0");
@@ -266,8 +267,13 @@ where
         // failure.
         Err(_) => return sasl_violation(&mut stream).await,
     };
+    // The pool may have been removed or its password changed since the salt was sent. Neither has a grace period, so a
+    // proof of the old password is as wrong as any, and a removed pool is unknown.
+    let pool = pool.filter(|p| !p.is_retired());
+    let counters = counters.filter(|_| pool.is_some());
+    let current = |p: &Arc<Pool<C>>| Arc::ptr_eq(&p.verifier(), &verifier);
     // The verdict and the limit are decided together, so parallel attempts reveal at most ten verdicts per key.
-    let proof_ok = server_final.is_some() && pool.is_some();
+    let proof_ok = server_final.is_some() && pool.as_ref().is_some_and(current);
     let why_not = if pool.is_some() {
         "wrong_password"
     } else {
@@ -276,7 +282,7 @@ where
     match (attempt.judge(proof_ok), server_final, pool) {
         (Verdict::Accepted, Some(server_final), Some(pool)) => {
             // In this order the socket is never out of both counts.
-            let Some(place) = Place::take(&shared.clients, max_clients) else {
+            let Some(place) = Place::take(&shared.clients, shared.config().node.max_clients) else {
                 shared.events.refused(Refusal::MaxClients, peer);
                 return too_many_clients(&mut stream).await;
             };

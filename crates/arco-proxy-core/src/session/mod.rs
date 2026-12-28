@@ -51,11 +51,10 @@ mod stream;
 
 pub use limiter::{AuthLimiter, LoginAttempt, Verdict};
 
-use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -71,9 +70,8 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use zeroize::Zeroizing;
 
-use crate::auth::ScramVerifier;
 use crate::cancel::{CancelKey, CancelRegistry};
-use crate::config::{ClientTls, Config, ConfigError, PoolKey};
+use crate::config::{ClientTls, Config, ConfigError};
 use crate::memory::{Budget, OUT_OF_MEMORY, Reservation};
 use crate::pool::{Checkout, CheckoutError, Connector, Pool, Registry};
 use crate::protocol::{
@@ -111,6 +109,8 @@ const UPSTREAM_UNAVAILABLE: &str = "could not open a server connection";
 const SERVER_LOST: &str = "the server connection was lost";
 const NO_CONNECTION: &str = "no server connection available";
 const SHUTTING_DOWN: &str = "terminating connection because the proxy is shutting down";
+const POOL_REMOVED: &str =
+    "terminating connection because the proxy no longer serves this database";
 const IDLE_IN_TRANSACTION: &str = "terminating connection due to idle-in-transaction timeout";
 const IDLE_SESSION: &str = "terminating connection due to idle-session timeout";
 /// The settings named by [`SessionError::ClientTimeout`].
@@ -143,6 +143,8 @@ pub enum SessionError {
     Refused(&'static str),
     /// A server connection could not be opened, or was lost while in use.
     Server(&'static str),
+    /// The client's pool was removed from the configuration.
+    PoolRemoved,
 }
 
 impl fmt::Display for SessionError {
@@ -158,6 +160,7 @@ impl fmt::Display for SessionError {
             Self::AuthFailed => f.write_str("client authentication failed"),
             Self::Refused(m) => write!(f, "client refused: {m}"),
             Self::Server(m) => write!(f, "server connection: {m}"),
+            Self::PoolRemoved => f.write_str("the pool of the client was removed"),
         }
     }
 }
@@ -180,26 +183,17 @@ impl From<CodecError> for SessionError {
     }
 }
 
-/// ParameterStatus values of a pool's most recently opened server connection.
-struct ServerParams {
-    created_at: std::time::Instant,
-    params: Vec<(String, String)>,
-}
-
 /// State shared by every session of the node.
 pub struct Shared<C: Connector> {
-    pub config: Arc<Config>,
+    /// The pools and the configuration in force.
     pub registry: Registry<C>,
     pub cancels: CancelRegistry,
     pub auth_limiter: AuthLimiter,
-    /// One SCRAM verifier per pool, derived from the pool's password at startup.
-    verifiers: HashMap<PoolKey, ScramVerifier>,
     /// Key for the salts shown to unknown (database, user) pairs; random per process, from the OS RNG.
     unknown_secret: Zeroizing<[u8; 32]>,
     /// Key of the server-side statement names; random per process, from the OS RNG.
     statement_key: StatementKey,
     tls: Option<TlsAcceptor>,
-    server_params: Mutex<HashMap<PoolKey, ServerParams>>,
     /// Sockets that have not finished authentication, and authenticated clients. A socket is in one of them; while it
     /// moves it is in both, never in neither.
     unauthenticated: Arc<AtomicUsize>,
@@ -217,7 +211,7 @@ impl<C: Connector> Shared<C> {
     /// Validates `config`, builds the pools and the client TLS acceptor, and derives the SCRAM verifiers on a
     /// blocking thread (4096 PBKDF2 rounds each).
     pub async fn new(config: Arc<Config>, connector: C) -> Result<Self, ConfigError> {
-        let registry = Registry::new(&config, connector)?;
+        config.validate()?;
         let tls = config
             .node
             .client_tls
@@ -231,37 +225,33 @@ impl<C: Connector> Shared<C> {
         let statement_key = StatementKey::random().ok_or_else(|| {
             ConfigError::Parse("the operating system's random number generator failed".into())
         })?;
-        let cancels = CancelRegistry::new(config.node.cancel_permits_per_pool);
-        let memory = Budget::new(config.node.memory_limit);
         let stats = Arc::new(stats::Node::new());
-        let cfg = config.clone();
-        // Each verifier is derived once, so a pool's salt is stable for the life of the process.
-        let verifiers = tokio::task::spawn_blocking(move || {
-            cfg.pools
-                .iter()
-                .map(|p| (p.key.clone(), ScramVerifier::from_password(&p.password)))
-                .collect::<HashMap<PoolKey, ScramVerifier>>()
-        })
-        .await
-        .map_err(|_| ConfigError::Parse("deriving the SCRAM verifiers failed".into()))?;
+        // Each verifier is derived once, so a pool's salt is stable for as long as its password is.
+        let registry = tokio::task::spawn_blocking(move || Registry::new(&config, connector))
+            .await
+            .map_err(|_| ConfigError::Parse("deriving the SCRAM verifiers failed".into()))??;
         Ok(Self {
-            config,
             registry,
-            cancels,
+            cancels: CancelRegistry::new(),
             auth_limiter: AuthLimiter::new(),
-            verifiers,
             unknown_secret,
             statement_key,
             tls,
-            server_params: Mutex::new(HashMap::new()),
             unauthenticated: Arc::default(),
             clients: Arc::default(),
-            memory,
+            memory: Budget::new(),
             events: Events::new(stats.clone()),
             stats,
             serving: Arc::default(),
             shutdown: watch::channel(false).0,
         })
+    }
+
+    /// The configuration in force. A limit or timeout is read here each time it is needed: it may have changed
+    /// by the next time. Not to be held while waiting for a client, or a replaced configuration stays in memory with its
+    /// passwords.
+    pub fn config(&self) -> Arc<Config> {
+        self.registry.config()
     }
 
     /// Starts a graceful shutdown: sessions outside a transaction close with `FATAL 57P01`, the others when their
@@ -273,7 +263,7 @@ impl<C: Connector> Shared<C> {
     /// Counts the socket just accepted from `peer` against `max_unauthenticated` and starts its `startup_timeout`.
     /// `None`: the cap is reached and the socket is to be closed at once.
     pub fn admit(&self, peer: SocketAddr) -> Option<Unauthenticated> {
-        let max = self.config.node.max_unauthenticated;
+        let max = self.config().node.max_unauthenticated;
         let Some(place) = Place::take(&self.unauthenticated, max) else {
             self.events.refused(Refusal::MaxUnauthenticated, peer);
             return None;
@@ -299,10 +289,6 @@ impl<C: Connector> Shared<C> {
         self.memory.used()
     }
 
-    pub(crate) fn memory_limit(&self) -> usize {
-        self.memory.limit()
-    }
-
     /// Logs the counts that the rate limits of repeated events are holding back: those whose window has ended, or
     /// `all` of them. To be called about once a second, and with `all` before the process ends.
     pub fn report_held_events(&self, all: bool) {
@@ -325,41 +311,6 @@ impl<C: Connector> Shared<C> {
     pub fn open_sockets(&self) -> usize {
         let unauthenticated = self.unauthenticated();
         unauthenticated + self.clients()
-    }
-}
-
-impl<C: Connector<Conn = ServerConn>> Shared<C> {
-    /// Records the parameters of `conn` if it is newer than the connection they were last taken from.
-    fn note_params(&self, conn: &ServerConn) {
-        let mut cache = self
-            .server_params
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if cache
-            .get(conn.pool())
-            .is_some_and(|p| p.created_at >= conn.created_at)
-        {
-            return;
-        }
-        cache.insert(
-            conn.pool().clone(),
-            ServerParams {
-                created_at: conn.created_at,
-                params: conn
-                    .params
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            },
-        );
-    }
-
-    fn cached_params(&self, key: &PoolKey) -> Option<Vec<(String, String)>> {
-        self.server_params
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .map(|p| p.params.clone())
     }
 }
 
@@ -441,7 +392,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
     pool: &mut Option<Arc<stats::Pool>>,
 ) -> Result<(), SessionError> {
     let accepted = admitted.since;
-    let deadline = accepted + shared.config.node.startup_timeout;
+    let deadline = accepted + shared.config().node.startup_timeout;
     let login = tokio::time::timeout_at(deadline, startup::login(stream, peer, shared, admitted))
         .await
         .map_err(|_| SessionError::StartupTimeout)??;
@@ -591,11 +542,13 @@ where
     async fn serve(&mut self) -> Result<(), SessionError> {
         let mut shutdown = self.shared.shutdown.subscribe();
         let shared = self.shared.clone();
-        let node = &shared.config.node;
         loop {
+            if self.checkout.is_none() && self.pool.is_retired() {
+                return self.pool_removed().await;
+            }
             // Each read has its own clock: time in the pool's queue or waiting for the server is not client silence.
             let read = if self.checkout.is_none() {
-                let limit = node.client_idle_timeout;
+                let limit = shared.config().node.client_idle_timeout;
                 tokio::select! {
                     biased;
                     _ = shutdown.wait_for(|stop| *stop) => Ok(Next::Shutdown),
@@ -603,7 +556,7 @@ where
                 }
             } else {
                 // Inside a transaction: let it finish even during shutdown.
-                let limit = node.idle_in_transaction_timeout;
+                let limit = shared.config().node.idle_in_transaction_timeout;
                 self.reader
                     .read_within(&mut self.stream, MAX_MESSAGE_LEN, limit)
                     .await
@@ -629,6 +582,10 @@ where
             };
             match msg.tag {
                 b'X' => return Ok(()),
+                // Removed while the client was idle.
+                _ if self.checkout.is_none() && self.pool.is_retired() => {
+                    return self.pool_removed().await;
+                }
                 b'Q' if self.extended_idle() => self.query(&msg).await?,
                 b'P' | b'B' | b'D' | b'E' | b'C' => self.buffer(msg).await?,
                 b'S' | b'H' | b'Q' => {
@@ -665,6 +622,12 @@ where
         }
     }
 
+    /// The client's pool is no more, and it is outside a transaction: FATAL, then the session ends.
+    async fn pool_removed(&mut self) -> Result<(), SessionError> {
+        self.farewell("57P01", POOL_REMOVED).await;
+        Err(SessionError::PoolRemoved)
+    }
+
     fn tx_status(&self) -> u8 {
         self.checkout.as_ref().map_or(b'I', |c| c.tx_status())
     }
@@ -680,11 +643,14 @@ where
     /// `client_idle_timeout` applies. After either the client must not be written to again, since it may have got half
     /// a message.
     async fn flush(&mut self) -> Result<(), SessionError> {
-        let node = &self.shared.config.node;
-        let (limit, setting) = if self.checkout.is_some() {
-            (Some(node.client_write_timeout), CLIENT_WRITE_TIMEOUT)
-        } else {
-            (node.client_idle_timeout, CLIENT_IDLE_TIMEOUT)
+        let (limit, setting) = {
+            let config = self.shared.config();
+            if self.checkout.is_some() {
+                let limit = config.node.client_write_timeout;
+                (Some(limit), CLIENT_WRITE_TIMEOUT)
+            } else {
+                (config.node.client_idle_timeout, CLIENT_IDLE_TIMEOUT)
+            }
         };
         let written = self.write_out(limit, setting).await;
         if matches!(written, Err(SessionError::ClientTimeout(_))) {
@@ -729,7 +695,7 @@ where
     async fn farewell(&mut self, sqlstate: &str, message: &str) {
         let mut limit = FAREWELL_TIMEOUT;
         if self.checkout.is_some() {
-            limit = limit.min(self.shared.config.node.client_write_timeout);
+            limit = limit.min(self.shared.config().node.client_write_timeout);
         }
         self.out
             .extend_from_slice(&error_response("FATAL", sqlstate, message));
@@ -743,7 +709,7 @@ where
     /// Takes a connection from the pool. The client is shown as waiting meanwhile, and then as holding it: whoever
     /// gives it back says when the client is idle again.
     async fn take_connection(&mut self) -> Result<Checkout<C>, CheckoutError> {
-        let limit = self.shared.config.node.query_wait_timeout;
+        let limit = self.shared.config().node.query_wait_timeout;
         let start = Instant::now();
         self.client.waiting(start);
         let taken = self.pool.checkout_from(start, limit).await;
@@ -757,16 +723,15 @@ where
     /// The ParameterStatus values to show a new client that sets none. If the pool has never connected, one connection
     /// is checked out (and opened) to learn them, then released.
     async fn pool_params(&mut self) -> Result<Vec<(String, String)>, CheckoutError> {
-        if let Some(p) = self.shared.cached_params(self.pool.key()) {
+        if let Some(p) = self.pool.cached_params() {
             return Ok(p);
         }
         let conn = self.take_connection().await?;
-        self.shared.note_params(&conn);
+        note_params(&self.pool, &conn);
+        // Of this connection: what is recorded for the pool may be gone already, if its target changed.
+        let params = reported(&conn);
         self.client.idle(conn.release());
-        Ok(self
-            .shared
-            .cached_params(self.pool.key())
-            .unwrap_or_default())
+        Ok(params)
     }
 
     /// The held connection, whose transaction is over or will be with the connection.
@@ -780,7 +745,7 @@ where
     async fn checkout(&mut self) -> Result<bool, SessionError> {
         match self.take_connection().await {
             Ok(conn) => {
-                self.shared.note_params(&conn);
+                note_params(&self.pool, &conn);
                 self.checkout = Some(conn);
                 self.replay_params().await?;
                 // Linked once the client's own statements are next: a cancel cannot hit the replay.
@@ -799,6 +764,7 @@ where
                 self.farewell("08006", UPSTREAM_UNAVAILABLE).await;
                 Err(SessionError::Server("could not open a server connection"))
             }
+            Err(CheckoutError::Removed) => self.pool_removed().await.map(|()| false),
         }
     }
 
@@ -829,14 +795,10 @@ where
             Ok(c) => c,
             Err(e) => return Err(self.login_checkout_failed(e).await),
         };
-        self.shared.note_params(&conn);
+        note_params(&self.pool, &conn);
         match replay(&self.params, &mut conn).await {
             Ok(()) => {
-                let reported = conn
-                    .params
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
+                let reported = reported(&conn);
                 self.client.idle(put_back(conn).await);
                 Ok(reported)
             }
@@ -857,14 +819,18 @@ where
                 self.farewell("08006", UPSTREAM_UNAVAILABLE).await;
                 SessionError::Server("could not open a server connection")
             }
+            CheckoutError::Removed => {
+                self.farewell("57P01", POOL_REMOVED).await;
+                SessionError::PoolRemoved
+            }
         }
     }
 
     fn connect_failed(&self, e: &ServerError) {
-        let upstream = &self.pool.config().upstream;
+        let config = self.pool.config();
         self.shared
             .events
-            .connect_failed(self.pool.counters(), upstream, e);
+            .connect_failed(self.pool.counters(), &config.upstream, e);
     }
 
     /// The replay failed on `conn` (no longer held): always an error. A server that rejected it gets the
@@ -1015,7 +981,8 @@ where
         }
         // A bare Sync or Flush sends the batch at once and holds nothing: never refused for memory.
         if !(matches!(msg.tag, b'S' | b'H') && msg.payload.is_empty()) {
-            let Some(memory) = self.shared.memory.reserve(batch_cost(&msg)) else {
+            let limit = self.shared.config().node.memory_limit;
+            let Some(memory) = self.shared.memory.reserve(batch_cost(&msg), limit) else {
                 return self.refuse_for_memory(msg.tag).await;
             };
             match &mut self.batch_memory {
@@ -1414,8 +1381,8 @@ where
 
     /// COPY FROM STDIN: forwards CopyData until CopyDone or CopyFail. The server sends nothing in between.
     async fn copy_in(&mut self) -> Result<(), SessionError> {
-        let silence = self.shared.config.node.idle_in_transaction_timeout;
         loop {
+            let silence = self.shared.config().node.idle_in_transaction_timeout;
             let read = self
                 .reader
                 .read_within(&mut self.stream, MAX_MESSAGE_LEN, silence)
@@ -1524,7 +1491,7 @@ where
             return self.flush().await;
         }
         // Not `flush`: its timeout would close the connection, whose reply is read to the end here.
-        let limit = RESET_FLUSH_TIMEOUT.min(self.shared.config.node.client_write_timeout);
+        let limit = RESET_FLUSH_TIMEOUT.min(self.shared.config().node.client_write_timeout);
         let flushed = match tokio::time::timeout(limit, self.write_out(None, "")).await {
             Ok(r) => r,
             Err(_) => Err(SessionError::ClientTimeout(CLIENT_WRITE_TIMEOUT)),
@@ -1631,6 +1598,17 @@ async fn within(
     }
 }
 
+/// The parameters the server has reported on `conn`.
+fn reported(conn: &ServerConn) -> Vec<(String, String)> {
+    let params = conn.params.iter();
+    params.map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// Records the parameters of `conn` for the clients of its pool that log in next.
+fn note_params<C: Connector<Conn = ServerConn>>(pool: &Pool<C>, conn: &Checkout<C>) {
+    pool.note_params(conn.epoch(), conn.created_at, || reported(conn));
+}
+
 /// Brings `conn` to the client's session parameters: [`SessionParams::diff_sql`] as one simple query whose replies
 /// are read and dropped (ParameterStatus values stay recorded on the connection).
 async fn replay(params: &SessionParams, conn: &mut ServerConn) -> Result<(), ServerError> {
@@ -1697,14 +1675,14 @@ fn is_fatal(payload: &[u8]) -> bool {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
     use tokio::io::DuplexStream;
     use tokio::net::TcpListener;
 
     use crate::auth::ScramClient;
-    use crate::config::{NodeConfig, PoolConfig, Upstream, UpstreamTls};
+    use crate::config::{NodeConfig, PoolConfig, PoolKey, Upstream, UpstreamTls};
     use crate::connector::UpstreamConnector;
-    use crate::memory::Budget;
     use crate::protocol::{command_complete, read_message, read_startup};
     use crate::secret::Secret;
     use crate::stats::{ClientState, PoolSnapshot, ServerState, Snapshot};
@@ -1810,13 +1788,17 @@ mod tests {
 
     /// Logs in up to the server's challenge; returns the client-final message that answers it.
     async fn login_until_proof(c: &mut DuplexStream) -> Vec<u8> {
+        login_until_proof_of(c, "pw").await
+    }
+
+    async fn login_until_proof_of(c: &mut DuplexStream, password: &str) -> Vec<u8> {
         let mut body = 196_608u32.to_be_bytes().to_vec();
         body.extend_from_slice(b"user\0u\0database\0d\0\0");
         let mut packet = ((body.len() + 4) as u32).to_be_bytes().to_vec();
         packet.extend_from_slice(&body);
         c.write_all(&packet).await.unwrap();
         assert_eq!(recv(c).await.tag, b'R');
-        let mut scram = ScramClient::new(&Secret::new("pw".into()));
+        let mut scram = ScramClient::new(&Secret::new(password.into()));
         let first = scram.client_first();
         let mut p = b"SCRAM-SHA-256\0".to_vec();
         p.extend_from_slice(&(first.len() as i32).to_be_bytes());
@@ -1832,11 +1814,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(copy_both_server(listener));
         let cfg = Arc::new(config(port));
-        let shared = Arc::new(
-            Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
-                .await
-                .unwrap(),
-        );
+        let shared = Arc::new(Shared::new(cfg, UpstreamConnector).await.unwrap());
         let pool = shared
             .registry
             .pool(&PoolKey {
@@ -1894,13 +1872,10 @@ mod tests {
         const CAP: usize = 7;
         const THREADS: usize = 16;
         let cfg = Arc::new(config(1));
-        let mut shared = Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
-            .await
-            .unwrap();
+        let shared = Shared::new(cfg, UpstreamConnector).await.unwrap();
         // Below the validated minimum, so that the threads crowd the last places.
-        let mut changed = config(1);
-        changed.node.max_unauthenticated = CAP;
-        shared.config = Arc::new(changed);
+        let few = |c: &mut Config| c.node.max_unauthenticated = CAP;
+        shared.registry.force_config(few);
         for _ in 0..100 {
             let start = std::sync::Barrier::new(THREADS);
             let guards: Vec<Unauthenticated> = std::thread::scope(|scope| {
@@ -1986,10 +1961,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(extended_server(listener));
         let cfg = Arc::new(config(port));
-        let mut shared = Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
-            .await
-            .unwrap();
-        shared.memory = Budget::new(LIMIT);
+        let shared = Shared::new(cfg, UpstreamConnector).await.unwrap();
+        let little = |c: &mut Config| c.node.memory_limit = LIMIT;
+        shared.registry.force_config(little);
         Arc::new(shared)
     }
 
@@ -2309,9 +2283,7 @@ mod tests {
         });
         tokio::spawn(stale_server(listener, server.clone()));
         let cfg = Arc::new(config(port));
-        let shared = Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
-            .await
-            .unwrap();
+        let shared = Shared::new(cfg, UpstreamConnector).await.unwrap();
         let shared = Arc::new(shared);
         let (mut c, _session) = logged_in(&shared).await;
         send(&mut c, b'P', &parse_payload("s", 1000)).await;
@@ -2510,12 +2482,8 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         tokio::spawn(stall_server(listener, log.clone()));
         let cfg = Arc::new(config(port));
-        let mut shared = Shared::new(cfg.clone(), UpstreamConnector::new(cfg.clone()))
-            .await
-            .unwrap();
-        let mut changed = config(port);
-        change(&mut changed.node);
-        shared.config = Arc::new(changed);
+        let shared = Shared::new(cfg, UpstreamConnector).await.unwrap();
+        shared.registry.force_config(|c| change(&mut c.node));
         let shared = Arc::new(shared);
         let pool = shared
             .registry
@@ -2881,11 +2849,7 @@ mod tests {
         let mut cfg = config(port);
         change(&mut cfg);
         let cfg = Arc::new(cfg);
-        Arc::new(
-            Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
-                .await
-                .unwrap(),
-        )
+        Arc::new(Shared::new(cfg, UpstreamConnector).await.unwrap())
     }
 
     /// The snapshot of the only pool.
@@ -3268,5 +3232,348 @@ mod tests {
                 "{secret}"
             );
         }
+    }
+
+    /// A scripted PostgreSQL that says who it is, as `server_version` and in each CommandComplete: trust login; `BEGIN`
+    /// opens a transaction and anything else leaves it. Counts the cancel requests it gets.
+    async fn named_server(name: &'static str) -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let seen = cancels.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let cancels = cancels.clone();
+                tokio::spawn(async move {
+                    if let crate::protocol::Startup::Cancel { .. } =
+                        read_startup(&mut s).await.unwrap()
+                    {
+                        cancels.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    let mut out = BytesMut::new();
+                    write_message(&mut out, b'R', &0i32.to_be_bytes());
+                    out.extend_from_slice(&parameter_status("server_version", name));
+                    out.extend_from_slice(&backend_key_data(1, &[0; 4]));
+                    out.extend_from_slice(&ready_for_query(b'I'));
+                    s.write_all(&out).await.unwrap();
+                    let mut buf = BytesMut::new();
+                    while let Ok(m) = read_message(&mut s, &mut buf).await {
+                        if m.tag != b'Q' {
+                            continue;
+                        }
+                        let begins = m.payload.starts_with(b"BEGIN");
+                        let mut r = command_complete(name).to_vec();
+                        r.extend_from_slice(&ready_for_query(if begins { b'T' } else { b'I' }));
+                        if s.write_all(&r).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    async fn named_setup(name: &'static str) -> (Arc<Shared<UpstreamConnector>>, Arc<AtomicUsize>) {
+        let (port, cancels) = named_server(name).await;
+        let shared = Shared::new(Arc::new(config(port)), UpstreamConnector);
+        (Arc::new(shared.await.unwrap()), cancels)
+    }
+
+    /// Puts what `change` makes of the configuration in force.
+    async fn reconfigure(shared: &Shared<UpstreamConnector>, change: impl FnOnce(&mut Config)) {
+        let old = shared.config();
+        let mut new = Config::clone(&old);
+        change(&mut new);
+        let diff = old.diff(&new);
+        shared.registry.apply(Arc::new(new), &diff).await.unwrap();
+    }
+
+    fn connect(
+        shared: &Arc<Shared<UpstreamConnector>>,
+    ) -> (
+        DuplexStream,
+        tokio::task::JoinHandle<Result<(), SessionError>>,
+    ) {
+        let (c, server_side) = tokio::io::duplex(64 * 1024);
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let admitted = shared.admit(peer).unwrap();
+        let session = serve_client(server_side, peer, shared.clone(), admitted);
+        (c, tokio::spawn(session))
+    }
+
+    /// Answers the challenge with `proof`: the messages after AuthenticationOk up to ReadyForQuery, or the error.
+    async fn finish_login(
+        c: &mut DuplexStream,
+        proof: &[u8],
+    ) -> Result<Vec<Message>, (String, String)> {
+        send(c, b'p', proof).await;
+        let mut messages = Vec::new();
+        loop {
+            let m = recv(c).await;
+            match m.tag {
+                b'E' => return Err(error_of(&m)),
+                b'R' => {}
+                b'Z' => return Ok(messages),
+                _ => messages.push(m),
+            }
+        }
+    }
+
+    async fn login_with(
+        shared: &Arc<Shared<UpstreamConnector>>,
+        password: &str,
+    ) -> Result<(DuplexStream, Vec<Message>), (String, String)> {
+        let (mut c, _session) = connect(shared);
+        let proof = login_until_proof_of(&mut c, password).await;
+        let messages = finish_login(&mut c, &proof).await?;
+        Ok((c, messages))
+    }
+
+    /// Runs a query; which server answered, and the transaction status.
+    async fn answer(c: &mut DuplexStream, sql: &[u8]) -> (String, u8) {
+        send(c, b'Q', sql).await;
+        let complete = recv(c).await;
+        assert_eq!(complete.tag, b'C', "{complete:?}");
+        let name = String::from_utf8_lossy(&complete.payload);
+        let ready = recv(c).await;
+        (name.trim_end_matches('\0').to_string(), ready.payload[0])
+    }
+
+    async fn expect_removed(c: &mut DuplexStream) {
+        let m = recv(c).await;
+        assert_eq!(error_of(&m), ("FATAL".into(), "57P01".into()));
+        let end = read_message(c, &mut BytesMut::new()).await;
+        assert!(end.is_err(), "closed");
+    }
+
+    fn wrong_password() -> (String, String) {
+        ("FATAL".into(), "28P01".into())
+    }
+
+    #[tokio::test]
+    async fn a_new_password_is_required_at_once() {
+        let (shared, _) = named_setup("one").await;
+        let (mut before, _) = login_with(&shared, "pw").await.unwrap();
+        assert_eq!(answer(&mut before, b"BEGIN\0").await, ("one".into(), b'T'));
+        // One has its challenge when the password changes.
+        let (mut halfway, _session) = connect(&shared);
+        let proof = login_until_proof(&mut halfway).await;
+        reconfigure(&shared, |c| c.pools[0].password = Secret::new("new".into())).await;
+
+        let refused = finish_login(&mut halfway, &proof).await;
+        assert_eq!(refused.unwrap_err(), wrong_password());
+        let refused = login_with(&shared, "pw").await;
+        assert_eq!(refused.unwrap_err(), wrong_password());
+        // Room for the login of `new`, which needs a connection of its own.
+        assert_eq!(answer(&mut before, b"COMMIT\0").await.1, b'I');
+        assert!(login_with(&shared, "new").await.is_ok());
+        assert_eq!(answer(&mut before, b"SELECT\0").await, ("one".into(), b'I'));
+        let pool = pool_now(&shared);
+        assert_eq!(
+            (pool.login_failures_total, pool.server_connects_total),
+            (2, 2)
+        );
+    }
+
+    /// A key at its limit of wrong passwords stays there when the password changes.
+    #[tokio::test]
+    async fn the_login_limit_outlives_a_password_change() {
+        let (shared, _) = named_setup("one").await;
+        for _ in 0..10 {
+            let refused = login_with(&shared, "wrong").await;
+            assert_eq!(refused.unwrap_err(), wrong_password());
+        }
+        reconfigure(&shared, |c| c.pools[0].password = Secret::new("new".into())).await;
+        // Refused before a challenge.
+        let (mut c, _session) = connect(&shared);
+        let mut body = 196_608u32.to_be_bytes().to_vec();
+        body.extend_from_slice(b"user\0u\0database\0d\0\0");
+        c.write_all(&((body.len() + 4) as u32).to_be_bytes())
+            .await
+            .unwrap();
+        c.write_all(&body).await.unwrap();
+        assert_eq!(error_of(&recv(&mut c).await).1, "53300");
+    }
+
+    #[tokio::test]
+    async fn clients_of_a_removed_pool_are_closed_outside_a_transaction() {
+        let (shared, _) = named_setup("one").await;
+        let (mut busy, _) = login_with(&shared, "pw").await.unwrap();
+        let (mut idle, _) = login_with(&shared, "pw").await.unwrap();
+        let (mut waiting, _) = login_with(&shared, "pw").await.unwrap();
+        let (mut halfway, _session) = connect(&shared);
+        let proof = login_until_proof(&mut halfway).await;
+        assert_eq!(answer(&mut busy, b"BEGIN\0").await.1, b'T');
+        send(&mut waiting, b'Q', b"SELECT\0").await;
+        becomes(&shared, "waiting", |s| s.pools[0].clients_waiting == 1).await;
+
+        reconfigure(&shared, |c| c.pools.clear()).await;
+        expect_removed(&mut waiting).await;
+        let refused = finish_login(&mut halfway, &proof).await;
+        assert_eq!(refused.unwrap_err(), wrong_password());
+        let refused = login_with(&shared, "pw").await;
+        assert_eq!(refused.unwrap_err(), wrong_password());
+        let s = shared.snapshot();
+        assert_eq!(s.node.login_failures_unknown_total, 2);
+        assert_eq!(s.pools[0].login_failures_total, 0);
+
+        // A message that needs no connection is a request as any.
+        send(&mut idle, b'Q', b"DEALLOCATE x\0").await;
+        expect_removed(&mut idle).await;
+
+        // Inside its transaction the client goes on, and gets the reply that ends it.
+        assert_eq!(answer(&mut busy, b"BEGIN again\0").await.1, b'T');
+        becomes(&shared, "left by the others", |s| s.clients.len() == 1).await;
+        let s = shared.snapshot();
+        assert_eq!((s.pools.len(), s.pools[0].clients_active), (1, 1));
+        assert_eq!(s.node.upstreams[0].servers, 1);
+        assert_eq!(answer(&mut busy, b"COMMIT\0").await, ("one".into(), b'I'));
+        expect_removed(&mut busy).await;
+        becomes(&shared, "forgotten", |s| s.pools.is_empty()).await;
+        assert_eq!(shared.snapshot().node.upstreams[0].servers, 0);
+    }
+
+    /// A pool that comes back while a client of its former self is in a transaction has one row, with the counters of
+    /// both.
+    #[tokio::test]
+    async fn a_pool_that_comes_back_has_one_row() {
+        let (shared, _) = named_setup("one").await;
+        let (mut old, _) = login_with(&shared, "pw").await.unwrap();
+        assert_eq!(answer(&mut old, b"BEGIN\0").await.1, b'T');
+        let whole = shared.config();
+        reconfigure(&shared, |c| c.pools.clear()).await;
+        reconfigure(&shared, |c| {
+            *c = Config::clone(&whole);
+            c.upstreams.get_mut("main").unwrap().upstream_max = 3;
+        })
+        .await;
+        let (mut new, _) = login_with(&shared, "pw").await.unwrap();
+        assert_eq!(answer(&mut new, b"BEGIN\0").await.1, b'T');
+        let s = shared.snapshot();
+        assert_eq!((s.pools.len(), s.servers.len()), (1, 2));
+        let row = &s.pools[0];
+        assert_eq!((row.clients_active, row.servers_active), (2, 2));
+        assert_eq!(row.queries_total, 2);
+        assert_eq!(answer(&mut old, b"COMMIT\0").await.1, b'I');
+        expect_removed(&mut old).await;
+        assert_eq!(answer(&mut new, b"COMMIT\0").await.1, b'I');
+        assert_eq!(answer(&mut new, b"SELECT\0").await.1, b'I');
+    }
+
+    #[tokio::test]
+    async fn a_new_target_serves_the_next_transaction_and_cancels_reach_the_old_one() {
+        let (shared, old_cancels) = named_setup("one").await;
+        let (port, new_cancels) = named_server("two").await;
+        let (mut c, messages) = login_with(&shared, "pw").await.unwrap();
+        let key = messages.iter().find(|m| m.tag == b'K').unwrap().clone();
+        assert_eq!(answer(&mut c, b"BEGIN\0").await, ("one".into(), b'T'));
+        reconfigure(&shared, |c| {
+            c.upstreams.get_mut("main").unwrap().port = port
+        })
+        .await;
+
+        let mut packet = (12 + key.payload.len() as u32 - 4).to_be_bytes().to_vec();
+        packet.extend_from_slice(&80_877_102u32.to_be_bytes());
+        packet.extend_from_slice(&key.payload);
+        let (mut cancel, _session) = connect(&shared);
+        cancel.write_all(&packet).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while old_cancels.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the cancel follows the connection");
+
+        assert_eq!(answer(&mut c, b"BEGIN\0").await, ("one".into(), b'T'));
+        assert_eq!(answer(&mut c, b"COMMIT\0").await, ("one".into(), b'I'));
+        // The next statement of the same client runs on the new server, and it is told what differs there.
+        send(&mut c, b'Q', b"SELECT\0").await;
+        let status = recv(&mut c).await;
+        assert_eq!(&status.payload[..], b"server_version\0two\0");
+        assert_eq!(&recv(&mut c).await.payload[..], b"two\0");
+        assert_eq!(recv(&mut c).await.tag, b'Z');
+        let (_later, messages) = login_with(&shared, "pw").await.unwrap();
+        assert_eq!(&messages[0].payload[..], b"server_version\0two\0");
+        assert_eq!(new_cancels.load(Ordering::SeqCst), 0);
+    }
+
+    /// Nothing the old server said is told to a client that logs in after the change, even before anyone connected to
+    /// the new one.
+    #[tokio::test]
+    async fn the_first_login_after_a_new_target_learns_from_the_new_server() {
+        let (shared, _) = named_setup("one").await;
+        let (port, _) = named_server("two").await;
+        login_with(&shared, "pw").await.unwrap();
+        reconfigure(&shared, |c| {
+            c.upstreams.get_mut("main").unwrap().port = port
+        })
+        .await;
+        let (_c, messages) = login_with(&shared, "pw").await.unwrap();
+        assert_eq!(&messages[0].payload[..], b"server_version\0two\0");
+    }
+
+    /// A client logged in before a setting changed obeys the new value at its next wait.
+    #[tokio::test]
+    async fn settings_are_read_when_they_are_needed() {
+        let (shared, _) = named_setup("one").await;
+        let (mut busy, _) = login_with(&shared, "pw").await.unwrap();
+        let (mut other, _) = login_with(&shared, "pw").await.unwrap();
+        assert_eq!(answer(&mut busy, b"BEGIN\0").await.1, b'T');
+        reconfigure(&shared, |c| {
+            c.node.query_wait_timeout = Duration::from_millis(100);
+            c.node.idle_in_transaction_timeout = Some(Duration::from_secs(1));
+            c.node.max_clients = 2;
+        })
+        .await;
+        let start = Instant::now();
+        send(&mut other, b'Q', b"SELECT\0").await;
+        assert_eq!(error_of(&recv(&mut other).await).1, "53300");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(recv(&mut other).await.tag, b'Z');
+        assert_eq!(shared.snapshot().node.max_clients, 2);
+        assert_eq!(answer(&mut busy, b"BEGIN\0").await.1, b'T');
+        assert_eq!(error_of(&recv(&mut busy).await).1, "25P03");
+    }
+
+    #[tokio::test]
+    async fn a_paused_pool_accepts_logins_and_holds_their_queries() {
+        let (shared, _) = named_setup("one").await;
+        login_with(&shared, "pw").await.unwrap();
+        let key = shared.config().pools[0].key.clone();
+        let pool = shared.registry.pool(&key).unwrap();
+        pool.pause().await;
+        let (mut c, _) = login_with(&shared, "pw").await.unwrap();
+        send(&mut c, b'Q', b"SELECT\0").await;
+        becomes(&shared, "waiting", |s| s.pools[0].clients_waiting == 1).await;
+        let row = pool_now(&shared);
+        assert_eq!(
+            (row.paused, row.servers_active + row.servers_idle),
+            (true, 0)
+        );
+        pool.resume();
+        assert_eq!(&recv(&mut c).await.payload[..], b"one\0");
+        assert!(!pool_now(&shared).paused);
+    }
+
+    /// A replaced configuration holds the old passwords: nothing may keep it, not even a client that says nothing.
+    #[tokio::test]
+    async fn an_idle_client_does_not_keep_a_replaced_configuration() {
+        let (shared, _) = named_setup("one").await;
+        let (mut idle, _) = login_with(&shared, "pw").await.unwrap();
+        assert_eq!(answer(&mut idle, b"SELECT\0").await.1, b'I');
+        let old = Arc::downgrade(&shared.config());
+        reconfigure(&shared, |c| c.pools[0].password = Secret::new("new".into())).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while old.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the old configuration is dropped");
+        assert_eq!(answer(&mut idle, b"SELECT\0").await.1, b'I');
     }
 }
