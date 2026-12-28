@@ -23,8 +23,8 @@ use test_support::raw::{
     Frame, RawClient, bind, close, error_fields, execute, parse, query, sync, tags, values,
 };
 use test_support::{
-    TempDir, TestPg, TestProxy, UpstreamTls, assert_upstream_encryption, create_tenant, free_port,
-    parse_log_line, skipped, spawn_proxy_with_env, test_pg,
+    TempDir, TestPg, TestProxy, UpstreamTls, admin_client, assert_upstream_encryption,
+    create_tenant, free_port, parse_log_line, skipped, spawn_proxy_with_env, test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -971,11 +971,16 @@ async fn a_batch_that_waits_for_its_first_statement_stays_counted() {
     let Some(env) = setup("waits", &node, false).await else {
         return;
     };
+    // The first statement waits for this lock, so it runs until the test has seen enough, however slow the machine is.
+    let pg = test_pg().expect("a server, as `setup` found one");
+    let holder = admin_client(&pg, &env.name).await;
+    let lock = holder.execute("select pg_advisory_lock(1)", &[]).await;
+    lock.expect("nobody else holds it");
     let mut c = env.client().await;
     let long = [&[0xFF; 1024][..], b"\0select 1\0\0\0"].concat();
     let mut frames = vec![
         (b'P', long.clone()),
-        parse("", "select pg_sleep(4)::text", &[]),
+        parse("", "select pg_advisory_xact_lock(1)::text", &[]),
         bind("", "", &[]),
         execute("", 0),
     ];
@@ -984,7 +989,7 @@ async fn a_batch_that_waits_for_its_first_statement_stays_counted() {
     c.send_all(&frames).await;
     // Written, so that nothing but what waits is left: the bytes of the names alone are 20 MB.
     let least = PARSES * 300;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut most = 0;
     let used = loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -997,6 +1002,7 @@ async fn a_batch_that_waits_for_its_first_statement_stays_counted() {
     println!("{most} bytes counted, {used} once written");
     assert!(used < most / 2, "never written");
     assert!(used >= least, "only {used} bytes are counted");
+    drop(holder);
     let reply = c.until_ready().await;
     let name = "?".repeat(63);
     let error = format!("prepared statement \"{name}\" already exists");

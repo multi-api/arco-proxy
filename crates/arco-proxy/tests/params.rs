@@ -839,7 +839,7 @@ async fn what_is_free_stays_free() {
 
     // The measure sees a reset.
     env.proxy = pool_proxy(&env.pg, &env.name, &env.pw, "").await;
-    let round = simply(&["set statement_timeout = 1; select 1"]);
+    let round = simply(&["set statement_timeout = '7s'; select 1"]);
     let (direct, proxied) = three_tries(&env, &admin, &round).await;
     let seen = format!("direct {direct:?}, proxy {proxied:?}");
     eprintln!("a case that resets: {seen}");
