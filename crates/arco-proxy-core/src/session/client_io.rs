@@ -74,15 +74,34 @@ where
     ) -> Result<(), SessionError> {
         // What the client was sent cannot be taken back.
         self.end_retry();
+        #[cfg(test)]
+        {
+            self.most_out = self.most_out.max(self.out.capacity());
+        }
         for chunk in self.out.chunks(FLUSH_AT) {
             within(limit, setting, self.stream.write_all(chunk)).await?;
         }
         self.out.clear();
         within(limit, setting, self.stream.flush()).await?;
-        if self.out.capacity() > 4 * FLUSH_AT {
+        if self.out.capacity() > FLUSH_AT {
             self.out = BytesMut::new();
         }
         Ok(())
+    }
+
+    /// Makes room in `out` for a server's message with `payload` bytes. It is flushed as soon as it has [`FLUSH_AT`]
+    /// bytes, and a message that is not streamed is hardly longer than that, so what waits for the client fits in two
+    /// chunks. Growing by doubling would take more.
+    pub(super) fn make_room(&mut self, payload: usize) {
+        let more = 5 + payload;
+        let needed = self.out.len() + more;
+        // Below a chunk, doubling stays within two; past it only the few messages that cannot be flushed yet come here.
+        if self.out.len() >= FLUSH_AT || needed <= FLUSH_AT || self.out.try_reclaim(more) {
+            return;
+        }
+        let mut out = BytesMut::with_capacity(needed);
+        out.extend_from_slice(&self.out);
+        self.out = out;
     }
 
     /// Writes a part of a message, at most [`FLUSH_AT`] bytes, for no longer than `client_write_timeout`.

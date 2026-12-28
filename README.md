@@ -618,7 +618,7 @@ Metrics of each pool, with the labels `database`, `user` and `upstream`:
 | `arco_proxy_wait_timeouts_total` | Waits that ended at `query_wait_timeout` |
 | `arco_proxy_server_connects_total` | Server connections opened |
 | `arco_proxy_server_connect_errors_total` | Attempts to open one that failed. **Not by itself proof that the upstream is down**: an attempt given up at `query_wait_timeout` counts too, and when a pool is saturated that can be a client that got its turn with almost no time left. The log has no `server_connect_failed` for such an attempt, only the client's `query_wait_timeout` |
-| `arco_proxy_server_lost_total` | Server connections closed because they broke, could no longer be trusted, or sent a message larger than `max_server_message`, while a client was using them. The log has the reason |
+| `arco_proxy_server_lost_total` | Server connections closed because they broke, could no longer be trusted, or sent a message larger than `max_server_message`, or than 1 MiB if it is of a kind that is read whole, while a client was using them. The log has the reason |
 | `arco_proxy_server_close_timeouts_total` | Server connections that PostgreSQL had not let go of 1 second after the proxy closed them or gave up opening them, as when a long statement goes on running there, or a server does not answer. Their places were given away, so for a while PostgreSQL could have more connections than `upstream_max` |
 | `arco_proxy_login_failures_total`, `arco_proxy_login_limited_total` | Wrong passwords, and logins refused after too many of them |
 | `arco_proxy_client_timeouts_total{kind}` | Clients closed by a timeout: `write`, `idle_in_transaction`, `idle_session`, `message` (a long message took too long to arrive) |

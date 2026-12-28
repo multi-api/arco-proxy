@@ -141,6 +141,7 @@ fn direct(
         stream: Counted::new(stream::ClientStream::Plain(server_side), counters),
         reader: FrontendReader::new(),
         out: BytesMut::new(),
+        most_out: 0,
         shared: shared.clone(),
         pool: pool.clone(),
         checkout: None,

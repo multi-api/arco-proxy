@@ -194,7 +194,8 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 let pid = &msg.payload[..4];
                 out.pid = i32::from_be_bytes([pid[0], pid[1], pid[2], pid[3]]);
-                out.key = msg.payload.slice(4..);
+                // A copy: a slice would keep all of the read buffer for as long as the connection lives.
+                out.key = Bytes::copy_from_slice(&msg.payload[4..]);
             }
             b'Z' if authenticated => {
                 out.tx_status = *msg

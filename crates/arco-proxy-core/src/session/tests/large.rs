@@ -130,6 +130,22 @@ async fn a_write_timeout_within_a_row_closes_in_silence() {
     assert!(start.elapsed() >= limit);
     let (active, idle, _closing) = pool.connections();
     assert_eq!((active, idle), (0, 0), "never returned");
+    assert_eq!(pool.counters().server_lost.get(), 0, "it is the client's");
+}
+
+/// The rest of the row has no reader: the connection is closed, and it is not the server that was lost.
+#[tokio::test]
+async fn a_client_gone_within_a_row_leaves_no_connection() {
+    let (shared, pool, _gone) = half_a_row(|_| {}).await;
+    let (mut c, session) = logged_in(&shared).await;
+    send(&mut c, b'Q', b"SELECT\0").await;
+    let mut some = vec![0; LONG / 4];
+    c.read_exact(&mut some).await.unwrap();
+    drop(c);
+    assert!(matches!(ended(session).await, Err(SessionError::Client(_))));
+    let (active, idle, _closing) = pool.connections();
+    assert_eq!((active, idle), (0, 0));
+    assert_eq!(pool.counters().server_lost.get(), 0);
 }
 
 #[tokio::test]
@@ -159,6 +175,7 @@ async fn a_large_row_nobody_is_owed_is_dropped() {
     // The first connection fails every `Execute` at length and is closed by its server when told to; the second
     // answers a `Parse` with a row.
     let opened = Arc::new(AtomicUsize::new(0));
+    let opens = opened.clone();
     let gone = Arc::new(Notify::new());
     let told = gone.clone();
     let (shared, pool) = scripted(
@@ -202,7 +219,18 @@ async fn a_large_row_nobody_is_owed_is_dropped() {
         assert_eq!(pool.stats().idle, 1, "read to its end, and in step");
     }
     gone.notify_one();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Its end is seen when the pool is next asked for a connection, and then another is opened.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while opens.load(Ordering::SeqCst) == 1 {
+            tokio::task::yield_now().await;
+            pool.checkout(Duration::from_secs(5))
+                .await
+                .unwrap()
+                .release();
+        }
+    })
+    .await
+    .expect("closed");
 
     run_statement(&mut c).await;
     let told = recv(&mut c).await;
@@ -367,4 +395,94 @@ async fn a_report_over_its_own_limit_is_told_as_it_is() {
     let text = String::from_utf8_lossy(&told.payload).into_owned();
     assert!(text.contains("max_server_message"), "{text}");
     assert!(text.contains("1 MiB"), "{text}");
+}
+
+/// Runs one query, simple or extended, to its ReadyForQuery on a session driven by the test, for a client that reads. The
+/// server answers it with `reply`. Returns the session as it is then.
+async fn answered_with(extended: bool, reply: Vec<u8>) -> Direct {
+    let reply = Arc::new(reply);
+    let (shared, pool) = scripted(
+        |_| {},
+        move |mut s| {
+            let reply = reply.clone();
+            async move {
+                let mut buf = BytesMut::new();
+                while let Ok(m) = read_message(&mut s, &mut buf).await {
+                    let sent = match m.tag {
+                        b'Q' => s.write_all(&reply).await,
+                        b'S' => s.write_all(&[&b"2\0\0\0\x04"[..], &reply].concat()).await,
+                        _ => Ok(()),
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    let (mut c, mut session) = direct(&shared, &pool, 64 * 1024);
+    tokio::spawn(async move { tokio::io::copy(&mut c, &mut tokio::io::sink()).await });
+    let messages = match extended {
+        false => vec![(b'Q', &b"SELECT\0"[..])],
+        true => vec![(b'B', &[0; 8][..]), (b'E', &[0; 5]), (b'S', b"")],
+    };
+    for (tag, payload) in messages {
+        let msg = Message {
+            tag,
+            payload: payload.into(),
+        };
+        let incoming = Incoming {
+            msg,
+            memory: None,
+            dropped: false,
+            full: None,
+        };
+        match tag {
+            b'Q' => session.query(incoming).await.unwrap(),
+            _ => session.buffer(incoming).await.unwrap(),
+        }
+    }
+    session.flush_batch().await.unwrap();
+    assert_eq!(pool.counters().server_lost.get(), 0);
+    session
+}
+
+/// Rows of 60 KiB, and what makes a buffer that grows by doubling the largest: one it has just doubled for, with a chunk
+/// not quite full, and then the longest message that is not streamed.
+#[tokio::test]
+async fn out_never_holds_more_than_two_chunks() {
+    let row = |len| framed(b'D', &vec![b'x'; len]);
+    let report = [b"a\0", &vec![b'x'; FLUSH_AT - 7][..], b"\0"].concat();
+    for longest in [row(FLUSH_AT - 4), framed(b'S', &report)] {
+        let doubled = [row(40_000), row(1000), longest].concat();
+        for extended in [false, true] {
+            let rows = [&doubled[..], &row(60 * 1024).repeat(1000), &doubled].concat();
+            let end = [&command_complete("SELECT 1")[..], &ready_for_query(b'I')].concat();
+            let session = answered_with(extended, [rows, end].concat()).await;
+            let most = session.most_out;
+            assert!((FLUSH_AT..=2 * FLUSH_AT).contains(&most), "{most}");
+        }
+    }
+}
+
+/// The client's own buffer, after a reply and after a report of a kind that is read whole.
+#[tokio::test]
+async fn an_idle_connection_keeps_little() {
+    let report = [b"application_name\0", &vec![b'v'; 900 * 1024][..], b"\0"].concat();
+    let long = framed(b'S', &report);
+    let rows = framed(b'D', &[b'x'; 60 * 1024]).repeat(3);
+    let end = [&command_complete("SELECT 1")[..], &ready_for_query(b'I')].concat();
+    for extended in [false, true] {
+        for reply in [&long, &rows] {
+            let reply = [&reply[..], &end].concat();
+            let mut session = answered_with(extended, reply).await;
+            assert!(session.most_out > FLUSH_AT, "nothing to give back");
+            assert!(session.out.is_empty());
+            assert!(
+                !session.out.try_reclaim(FLUSH_AT + 1),
+                "a longer one is kept"
+            );
+        }
+    }
 }

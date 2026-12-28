@@ -219,6 +219,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         stream: Counted::new(login.stream, counters),
         reader: login.reader,
         out: BytesMut::new(),
+        #[cfg(test)]
+        most_out: 0,
         shared: shared.clone(),
         pool: login.pool,
         checkout: None,
@@ -283,6 +285,9 @@ struct Session<S, C: Connector> {
     reader: FrontendReader,
     /// Bytes waiting to be written to the client.
     out: BytesMut,
+    /// The most room `out` had when it was written.
+    #[cfg(test)]
+    most_out: usize,
     shared: Arc<Shared<C>>,
     pool: Arc<Pool<C>>,
     /// Held only while the server reports a transaction or extended-protocol messages await a `Sync`.

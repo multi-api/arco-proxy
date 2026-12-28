@@ -126,6 +126,9 @@ where
                 Err(e) => return self.server_failed(&e).await,
             };
             debug_assert!(!self.mid_message);
+            if !sent {
+                self.make_room(msg.payload.len());
+            }
             let conn = self.checkout.as_mut().expect("relay needs a connection");
             if clears_statements(&msg) {
                 self.statements.clear();

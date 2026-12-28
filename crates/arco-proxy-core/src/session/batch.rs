@@ -545,6 +545,7 @@ where
             if self.retry.as_ref().is_some_and(|r| r.stale.is_none()) {
                 self.end_retry();
             }
+            self.make_room(msg.payload.len());
             self.params.relay_status(&msg, &mut self.out);
             // Not between a batch's failure and its second send.
             if self.out.len() >= FLUSH_AT && self.retry.is_none() {
@@ -581,6 +582,9 @@ where
     /// Passes a message through the reply slots. `large`: only its [`summary`] is left, and the client has it already if it
     /// is to have it.
     async fn on_reply(&mut self, msg: Message, large: bool) -> Result<bool, SessionError> {
+        if !large {
+            self.make_room(msg.payload.len());
+        }
         let conn = self.checkout.as_mut().expect("a reply needs a connection");
         if matches!(msg.tag, b'C' | b'I' | b's') {
             let (cleared, server) = (clears_statements(&msg), conn.statements_mut());
