@@ -249,22 +249,39 @@ fn parse_duration(s: &str) -> Option<Duration> {
     }
 }
 
-/// Builds a message from the deserializer error without echoing input values (they may be passwords).
+/// Builds a message from the deserializer error. Safe by construction: the result holds only the line number,
+/// fixed text, and serde's expectation text (which never comes from the file). Anything unrecognised becomes
+/// a generic message, because serde echoes input values (they may be passwords).
 fn describe(text: &str, e: &toml::de::Error) -> String {
     let line = e
         .span()
         .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1);
-    let msg = e.message();
-    let msg = match msg.find(", expected") {
-        // "invalid type: string \"x\", expected usize": drop the echoed value.
-        Some(i) if msg.starts_with("invalid ") => format!("invalid value{}", &msg[i..]),
-        _ if msg.contains("invalid ") && msg.contains('"') => "invalid value".to_string(),
-        _ => msg.to_string(),
-    };
-    match line {
-        Some(l) => format!("line {l}: {msg}"),
-        None => msg,
+    describe_message(line, e.message())
+}
+
+fn describe_message(line: Option<usize>, msg: &str) -> String {
+    let at = line.map_or(String::new(), |l| format!(" at line {l}"));
+    // `invalid type: string "x", expected T`: keep only T. The last ", expected " is serde's own,
+    // so a value that contains the same text cannot survive.
+    if msg.starts_with("invalid type: ") || msg.starts_with("invalid value: ") {
+        if let Some(i) = msg.rfind(", expected ") {
+            let expected = &msg[i + ", expected ".len()..];
+            if !expected.contains(['"', '`']) {
+                return format!("invalid value{at}, expected {expected}");
+            }
+        }
+    } else if let Some(name) = msg
+        .strip_prefix("missing field `")
+        .and_then(|r| r.strip_suffix('`'))
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    {
+        return format!("missing field `{name}`{at}");
+    } else if msg.starts_with("unknown field ") {
+        // The key comes from the file: do not show it.
+        return format!("unknown field{at}");
     }
+    format!("invalid configuration{at}")
 }
 
 #[cfg(test)]
@@ -386,6 +403,67 @@ pool_size = 20
     }
 
     #[test]
+    fn describe_message_drops_echoed_values() {
+        let d = describe_message;
+        assert_eq!(
+            d(
+                Some(3),
+                "invalid type: string \"hunter2\", expected struct RawPassword"
+            ),
+            "invalid value at line 3, expected struct RawPassword"
+        );
+        assert_eq!(
+            d(
+                Some(3),
+                "invalid type: string \"a, expected hunter2\", expected usize"
+            ),
+            "invalid value at line 3, expected usize"
+        );
+        assert_eq!(
+            d(Some(1), "invalid value: integer `-1`, expected usize"),
+            "invalid value at line 1, expected usize"
+        );
+        assert_eq!(
+            d(Some(2), "missing field `pool_size`"),
+            "missing field `pool_size` at line 2"
+        );
+        assert_eq!(
+            d(Some(2), "unknown field `hunter2`, expected one of `a`, `b`"),
+            "unknown field at line 2"
+        );
+        assert_eq!(
+            d(Some(2), "missing field `hunter2\"x`"),
+            "invalid configuration at line 2"
+        );
+        assert_eq!(
+            d(None, "something \"hunter2\" else"),
+            "invalid configuration"
+        );
+        assert_eq!(
+            d(
+                Some(4),
+                "invalid type: string \"x\", expected a \"hunter2\""
+            ),
+            "invalid configuration at line 4"
+        );
+    }
+
+    #[test]
+    fn describe_on_real_toml_errors_hides_values() {
+        for src in [
+            "password = \"hunter2\"",
+            "password = \"a, expected hunter2\"",
+            "password = { value = [\"hunter2\"] }",
+            "hunter2 = 1",
+        ] {
+            let toml_src = format!("[[pools]]\n{src}\n");
+            let e = toml::from_str::<RawConfig>(&toml_src).err().unwrap();
+            let m = describe(&toml_src, &e);
+            assert!(!m.contains("hunter2"), "{m}");
+        }
+    }
+
+    #[test]
     fn error_never_contains_the_password() {
         for bad in [
             SPEC.replace("pool_size = 20", "pool_size = \"twenty\""),
@@ -397,6 +475,17 @@ pool_size = 20
             ),
             SPEC.replace("{ value = \"s3cret\" }", "{ value = 12345 }"),
             SPEC.replace("pool_size = 20", "pool_size = 20\nuser2 = \"hunter2\" x"),
+            SPEC.replace("{ value = \"s3cret\" }", "\"hunter2\""),
+            SPEC.replace("{ value = \"s3cret\" }", "{ value = [\"hunter2\"] }"),
+            SPEC.replace(
+                "{ value = \"s3cret\" }",
+                "{ value = \"hunter2\", file = 5 }",
+            ),
+            SPEC.replace("{ value = \"s3cret\" }", "\"a, expected hunter2\""),
+            SPEC.replace(
+                "{ value = \"s3cret\" }",
+                "{ value = [\"a, expected hunter2\"] }",
+            ),
         ] {
             let bad = bad.replace("s3cret", "hunter2");
             let e = parse(&bad, &no_env).unwrap_err();
