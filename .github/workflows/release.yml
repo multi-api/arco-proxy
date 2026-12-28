@@ -1,11 +1,14 @@
 name: Release
 
 # A tag v<version> publishes that version: a GitHub release with an archive for each architecture, and a container image
-# for both. Nothing else starts it. Before tagging, set the date of the version in CHANGELOG.md, start CI by hand on that
-# commit (Actions, CI, Run workflow) and wait for the full matrix: the test suites are not repeated here, and while the
-# repository is private a green push has run only a part of them.
+# for both. Nothing else starts it. Before tagging, set the date of the version in CHANGELOG.md, bring the documents to
+# the state of a published release and merge that into main; then start CI by hand on that commit (Actions, CI, Run
+# workflow) and wait for the full matrix: the test suites are not repeated here, and while the repository is private a
+# green push has run only a part of them. A tag on a commit that is not on main, or whose documents still say that
+# nothing is published, is refused.
 # A version that is out is never replaced, neither by a second run nor by a tag that was moved. If publishing failed
-# halfway, use "Re-run failed jobs", which publishes the same files; "Re-run all jobs" builds others, which are refused.
+# halfway, use "Re-run failed jobs" within 7 days, while the files are kept: it publishes the same files. "Re-run all
+# jobs" builds others, which are refused.
 # What a tag or the repository is called reaches a `run:` only through `env:`, never as part of the script.
 
 on:
@@ -32,9 +35,17 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # With the whole history, and so with origin/main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Refuse a commit that is not on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "the tagged commit $GITHUB_SHA is not on main: merge it first, and tag what is on main" >&2
+            exit 1
+          fi
       - name: Compare the tag with Cargo.toml and CHANGELOG.md
         id: version
         env:
@@ -50,6 +61,24 @@ jobs:
             exit 1
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
+      # They are true until the first release and would be wrong in it. A sentence can go over the end of a line.
+      - name: Refuse documents that say nothing is released
+        run: |
+          stopped=0
+          while IFS='|' read -r file sentence; do
+            text="$(tr -s '[:space:]' ' ' <"$file")"
+            if grep -qiF -- "$sentence" <<<"$text"; then
+              echo "$file still says \"$sentence\": describe the release before tagging it" >&2
+              stopped=1
+            fi
+          done <<'SENTENCES'
+          README.md|Not there yet: a published release
+          README.md|The CI workflow has never run
+          README.md|Vulnerability reports are not yet accepted
+          docs/operations.md|Nothing is published yet
+          SECURITY.md|Reports are not yet accepted
+          SENTENCES
+          exit "$stopped"
       - name: Refuse a version that is out
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -86,7 +115,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and check
-        run: scripts/release-build --check "$ARCH"
+        run: scripts/release-build --release "$ARCH"
+      - name: The image names the tagged commit
+        run: |
+          commit="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "arco-proxy:$VERSION")"
+          if [ "$label" != "$commit" ]; then
+            echo "the image says it was built from '$label', but the tagged commit is $commit" >&2
+            exit 1
+          fi
       # An archive keeps the licences with the binary, and the binary executable. The image gets a name of its own, as
       # both architectures are loaded on one machine later.
       - name: Pack
@@ -182,7 +219,8 @@ jobs:
                 exit 1
               fi
               echo "$IMAGE:$tag is there already, with this image"
-            elif ! grep -q ': not found$' "$RUNNER_TEMP/error"; then
+            elif grep -qiE 'denied|unauthorized' "$RUNNER_TEMP/error" ||
+              ! grep -qE ': not found$|(manifest|name) unknown' "$RUNNER_TEMP/error"; then
               echo "cannot tell whether $IMAGE:$tag is there: $(cat "$RUNNER_TEMP/error")" >&2
               exit 1
             fi
@@ -195,6 +233,9 @@ jobs:
             docker push "$IMAGE:$VERSION-$arch"
           done
           docker buildx imagetools create -t "$IMAGE:$VERSION" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+      - name: Log out of the registry
+        if: always()
+        run: docker logout ghcr.io
       # Last, so that a release never names an image that is not there.
       - name: Create the GitHub release
         env:
