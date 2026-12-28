@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -19,6 +20,7 @@ use rand::rngs::OsRng;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::memory::Reservation;
 use crate::protocol::{Message, write_message};
 
 /// Named statements one client may hold at once. A `Parse` beyond it fails with `53400`.
@@ -180,7 +182,22 @@ impl fmt::Debug for ParseBody {
     }
 }
 
-type Entry = (StatementId, Arc<ParseBody>);
+/// A stored statement body and the bytes of the node's memory budget it holds, given back when the last reference
+/// (the client's entry, or the undo record of a `Close` not yet answered) goes.
+pub struct Stored {
+    body: ParseBody,
+    _memory: Option<Reservation>,
+}
+
+impl Deref for Stored {
+    type Target = ParseBody;
+
+    fn deref(&self) -> &ParseBody {
+        &self.body
+    }
+}
+
+type Entry = (StatementId, Arc<Stored>);
 
 /// One client's named statements: client name (raw bytes) -> (id, body). Bounded by the session through
 /// [`ClientStatements::fits`]: at most [`MAX_CLIENT_STATEMENTS`] names and [`MAX_CLIENT_STATEMENT_BYTES`] bytes.
@@ -209,8 +226,22 @@ impl ClientStatements {
 
     /// Records `parse` under `client_name`, replacing any entry of that name.
     pub fn insert(&mut self, client_name: &[u8], parse: ParseBody) -> StatementId {
+        self.insert_reserved(client_name, parse, None)
+    }
+
+    /// [`ClientStatements::insert`] with the budget reservation of its [`stored_cost`].
+    pub(crate) fn insert_reserved(
+        &mut self,
+        client_name: &[u8],
+        parse: ParseBody,
+        memory: Option<Reservation>,
+    ) -> StatementId {
         let id = parse.id;
-        self.restore(client_name.to_vec(), (id, Arc::new(parse)));
+        let stored = Stored {
+            body: parse,
+            _memory: memory,
+        };
+        self.restore(client_name.to_vec(), (id, Arc::new(stored)));
         id
     }
 
@@ -249,7 +280,7 @@ impl ClientStatements {
     /// Whether `parse` under the new name `client_name` stays within both limits.
     pub fn fits(&self, client_name: &[u8], parse: &ParseBody) -> bool {
         self.map.len() < MAX_CLIENT_STATEMENTS
-            && self.bytes + client_name.len() + parse.cost() <= MAX_CLIENT_STATEMENT_BYTES
+            && self.bytes + stored_cost(client_name, parse) <= MAX_CLIENT_STATEMENT_BYTES
     }
 
     pub(crate) fn take(&mut self, client_name: &[u8]) -> Option<Entry> {
@@ -269,6 +300,11 @@ impl ClientStatements {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
+}
+
+/// Bytes a named statement costs: its client name, query text and parameter types.
+pub(crate) fn stored_cost(client_name: &[u8], parse: &ParseBody) -> usize {
+    client_name.len() + parse.cost()
 }
 
 /// The statements one server connection has prepared, least recently used first out. It lives on the server

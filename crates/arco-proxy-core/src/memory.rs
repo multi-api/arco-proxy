@@ -1,0 +1,127 @@
+//! One byte budget for the client data the node buffers: unsynced extended-protocol batches and stored prepared
+//! statements.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The text of the `53200` error a client gets when its data does not fit.
+pub(crate) const OUT_OF_MEMORY: &str = "out of memory: the proxy's memory_limit is reached";
+
+/// How many bytes may be reserved at once, and how many are.
+pub struct Budget {
+    limit: usize,
+    used: Arc<AtomicUsize>,
+}
+
+impl Budget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: Arc::default(),
+        }
+    }
+
+    /// Reserves `bytes` until the reservation is dropped; `None`, reserving nothing, if that would pass the limit.
+    pub fn reserve(&self, bytes: usize) -> Option<Reservation> {
+        // One atomic step, so that concurrent reservers cannot pass the limit together.
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= self.limit)
+            })
+            .ok()?;
+        Some(Reservation {
+            used: self.used.clone(),
+            bytes,
+        })
+    }
+
+    /// Bytes reserved now.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+}
+
+/// Bytes taken from a [`Budget`], given back on drop.
+#[must_use = "the bytes are given back as soon as this is dropped"]
+pub struct Reservation {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Reservation {
+    /// Takes over the bytes of `other`, a reservation of the same budget.
+    pub(crate) fn absorb(&mut self, mut other: Reservation) {
+        debug_assert!(Arc::ptr_eq(&self.used, &other.used));
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservation_returns_on_drop() {
+        let budget = Budget::new(100);
+        let a = budget.reserve(60).expect("fits");
+        let b = budget.reserve(40).expect("fills the budget exactly");
+        assert_eq!(budget.used(), 100);
+        assert!(budget.reserve(1).is_none());
+        assert!(budget.reserve(usize::MAX).is_none(), "no overflow");
+        assert_eq!(budget.used(), 100, "a refusal reserves nothing");
+        drop(a);
+        assert_eq!(budget.used(), 40);
+        drop(b);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn absorbed_reservations_return_together() {
+        let budget = Budget::new(100);
+        let mut a = budget.reserve(10).unwrap();
+        a.absorb(budget.reserve(20).unwrap());
+        assert_eq!(budget.used(), 30);
+        drop(a);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn reserve_fails_at_the_limit_without_overshoot() {
+        const THREADS: usize = 16;
+        const LIMIT: usize = 1000;
+        let budget = Budget::new(LIMIT);
+        for _ in 0..100 {
+            let start = std::sync::Barrier::new(THREADS);
+            let held: Vec<Reservation> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            (0..LIMIT)
+                                .filter_map(|_| {
+                                    let r = budget.reserve(7);
+                                    assert!(budget.used() <= LIMIT);
+                                    r
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .flat_map(|t| t.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(held.len(), LIMIT / 7);
+            assert_eq!(budget.used(), held.len() * 7);
+            drop(held);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+}

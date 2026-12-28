@@ -9,7 +9,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use test_support::raw::{RawClient, error_fields, tags};
+use arco_proxy_core::protocol::Message;
+use test_support::raw::{Frame, RawClient, close, error_fields, parse, sync, tags};
 use test_support::{TempDir, TestPg, TestProxy, create_tenant, spawn_proxy, test_pg};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -337,4 +338,80 @@ async fn shutdown_waits_for_sockets_in_startup() {
         assert!(Instant::now() < deadline, "the proxy did not exit");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+const MIB: usize = 1024 * 1024;
+const OUT_OF_MEMORY: &str = "out of memory: the proxy's memory_limit is reached";
+
+/// An unsynced batch or a statement of `mib` MiB: one `Parse` of a query that is mostly a comment.
+fn big_parse(name: &str, mib: usize) -> Frame {
+    parse(
+        name,
+        &format!("select 1 /*{}*/", "x".repeat(mib * MIB)),
+        &[],
+    )
+}
+
+fn refusal(m: &Message) {
+    assert_eq!(m.tag, b'E', "{m:?}");
+    assert_eq!(error_fields(m), ("53200".into(), OUT_OF_MEMORY.into()));
+}
+
+/// Four clients each buffer 20 MiB without a Sync under a 64 MiB limit: exactly one is refused, the others
+/// complete, and everything is given back (one batch of 60 MiB fits afterwards).
+#[tokio::test]
+async fn memory_limit_refuses_with_53200() {
+    let Some(env) = setup("memory", "memory_limit = \"64MiB\"", false).await else {
+        return;
+    };
+    let frame = [big_parse("", 20)];
+    let mut clients = Vec::new();
+    for _ in 0..4 {
+        let mut c = env.client().await;
+        c.send_all(&frame).await;
+        clients.push(c);
+    }
+    // Nothing is sent to a client whose batch is still open: only the refused one hears from the proxy, and by then
+    // the other three batches are held.
+    let start = Instant::now();
+    let refused = 'found: loop {
+        assert!(start.elapsed() < Duration::from_secs(30), "no refusal");
+        for (i, c) in clients.iter_mut().enumerate() {
+            if let Ok(m) = tokio::time::timeout(Duration::from_millis(100), c.recv()).await {
+                refusal(&m);
+                break 'found i;
+            }
+        }
+    };
+    for (i, c) in clients.iter_mut().enumerate() {
+        let expected = if i == refused { "Z" } else { "1Z" };
+        assert_eq!(tags(&c.exchange(&[sync()]).await), expected);
+    }
+    let c = &mut clients[refused];
+    assert_eq!(tags(&c.query("select 1").await), "TDCZ");
+    let reply = c.exchange(&[big_parse("", 60), sync()]).await;
+    assert_eq!(tags(&reply), "1Z");
+}
+
+#[tokio::test]
+async fn stored_statements_count_toward_the_limit() {
+    let Some(env) = setup("stored", "memory_limit = \"64MiB\"", false).await else {
+        return;
+    };
+    let frames = [big_parse("s", 20), sync()];
+    let (mut a, mut b, mut c) = (env.client().await, env.client().await, env.client().await);
+    assert_eq!(tags(&a.exchange(&frames).await), "1Z");
+    assert_eq!(tags(&b.exchange(&frames).await), "1Z");
+    // 40 MiB are stored: the batch fits, the statement does not.
+    let reply = c.exchange(&frames).await;
+    assert_eq!(tags(&reply), "EZ");
+    refusal(&reply[0]);
+    assert_eq!(tags(&c.query("select 1").await), "TDCZ");
+    // A closed statement and a client that leaves give their bytes back.
+    assert_eq!(tags(&a.exchange(&[close(b'S', "s"), sync()]).await), "3Z");
+    assert_eq!(tags(&c.exchange(&frames).await), "1Z");
+    assert_eq!(tags(&a.exchange(&frames).await), "EZ");
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(tags(&a.exchange(&frames).await), "1Z");
 }

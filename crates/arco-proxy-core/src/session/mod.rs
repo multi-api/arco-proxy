@@ -12,6 +12,10 @@
 //! prepared statements ([`extended`]), sent, and the replies are put back in the order PostgreSQL would have sent
 //! them. A batch that ends with `Flush` keeps the connection until a later `Sync` is answered.
 //!
+//! What a client makes the proxy hold (its batch until it is sent, its named statements) is reserved in the node's
+//! `memory_limit` ([`crate::memory`]). A batch that does not fit is dropped and answered `ERROR 53200`, and the rest
+//! up to `Sync` is skipped, as after any error.
+//!
 //! # Bounds on the client
 //!
 //! While a connection is held, a client that does not accept a whole chunk of output (64 KiB, or what is left) within
@@ -60,13 +64,13 @@ use zeroize::Zeroizing;
 use crate::auth::ScramVerifier;
 use crate::cancel::{CancelKey, CancelRegistry};
 use crate::config::{ClientTls, Config, ConfigError, PoolKey};
+use crate::memory::{Budget, OUT_OF_MEMORY, Reservation};
 use crate::pool::{Checkout, CheckoutError, Connector, Pool, Registry};
 use crate::protocol::{
     CodecError, MAX_MESSAGE_LEN, Message, backend_key_data, command_complete, error_response,
     parameter_status, ready_for_query, write_message,
 };
-use crate::server::WritePos;
-use crate::server::{ServerConn, ServerError};
+use crate::server::{Outgoing, ServerConn, ServerError, WritePos};
 use extended::{Event, IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Replies, Request};
 use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams};
 use statements::{
@@ -188,6 +192,8 @@ pub struct Shared<C: Connector> {
     /// moves it is in both, never in neither.
     unauthenticated: Arc<AtomicUsize>,
     clients: Arc<AtomicUsize>,
+    /// `memory_limit`: unsynced batches and stored statements of every client.
+    memory: Budget,
     shutdown: watch::Sender<bool>,
 }
 
@@ -210,6 +216,7 @@ impl<C: Connector> Shared<C> {
             ConfigError::Parse("the operating system's random number generator failed".into())
         })?;
         let cancels = CancelRegistry::new(config.node.cancel_permits_per_pool);
+        let memory = Budget::new(config.node.memory_limit);
         let cfg = config.clone();
         // Each verifier is derived once, so a pool's salt is stable for the life of the process.
         let verifiers = tokio::task::spawn_blocking(move || {
@@ -232,6 +239,7 @@ impl<C: Connector> Shared<C> {
             server_params: Mutex::new(HashMap::new()),
             unauthenticated: Arc::default(),
             clients: Arc::default(),
+            memory,
             shutdown: watch::channel(false).0,
         })
     }
@@ -260,6 +268,11 @@ impl<C: Connector> Shared<C> {
     /// Sockets that have not finished authentication.
     pub fn unauthenticated(&self) -> usize {
         self.unauthenticated.load(Ordering::SeqCst)
+    }
+
+    /// Bytes of client data reserved against `memory_limit`.
+    pub fn memory_used(&self) -> usize {
+        self.memory.used()
     }
 
     /// Client sockets, authenticated or not. Zero only if there is none: one that logs in between the two reads is
@@ -409,6 +422,7 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         statements: ClientStatements::new(),
         batch: Vec::new(),
         batch_bytes: 0,
+        batch_memory: None,
         replies: Replies::default(),
         unsynced: false,
         poisoned: false,
@@ -460,6 +474,8 @@ struct Session<S, C: Connector> {
     /// Extended-protocol messages read since the last `Sync` or `Flush`, and their size on the wire.
     batch: Vec<Message>,
     batch_bytes: usize,
+    /// The batch's bytes in the node's memory budget.
+    batch_memory: Option<Reservation>,
     /// Replies still owed for what was sent, and whether the server skips to the next `Sync`.
     replies: Replies,
     /// Extended-protocol messages reached the server after its last ReadyForQuery.
@@ -811,7 +827,7 @@ where
             return self.flush().await;
         }
         let plan = extended::refuse_query(sqlstate, message);
-        self.send_plan(plan).await
+        self.send_plan(plan, None).await
     }
 
     /// Relays server messages to the client up to ReadyForQuery. Releases the connection there if the server is
@@ -858,8 +874,12 @@ where
         }
     }
 
-    /// Adds an extended-protocol message to the batch.
+    /// Adds an extended-protocol message to the batch, unless the batch already failed here or at the server: then
+    /// everything up to `Sync` is skipped, and only the `Sync` is kept.
     async fn buffer(&mut self, msg: Message) -> Result<(), SessionError> {
+        if self.replies.discarding() && msg.tag != b'S' {
+            return Ok(());
+        }
         self.batch_bytes += batch_cost(&msg);
         if self.batch_bytes > MAX_BATCH_BYTES {
             self.batch = Vec::new();
@@ -867,13 +887,53 @@ where
             self.farewell("54000", BATCH_TOO_LARGE).await;
             return Err(SessionError::Protocol("extended query batch too large"));
         }
+        // A bare Sync or Flush sends the batch at once and holds nothing: never refused for memory.
+        if !(matches!(msg.tag, b'S' | b'H') && msg.payload.is_empty()) {
+            let Some(memory) = self.shared.memory.reserve(batch_cost(&msg)) else {
+                return self.refuse_for_memory(msg.tag).await;
+            };
+            match &mut self.batch_memory {
+                Some(held) => held.absorb(memory),
+                None => self.batch_memory = Some(memory),
+            }
+        }
         self.batch.push(msg);
         Ok(())
     }
 
+    /// The message `tag` does not fit in `memory_limit`: the batch is dropped and `ERROR 53200` reported. A simple
+    /// Query ends with ReadyForQuery, as any failed one; otherwise what follows is skipped up to `Sync`. A held
+    /// connection is made to fail as well, so that its transaction is aborted.
+    async fn refuse_for_memory(&mut self, tag: u8) -> Result<(), SessionError> {
+        self.batch = Vec::new();
+        self.batch_bytes = 0;
+        self.batch_memory = None;
+        // Only a Sync with a payload, which the protocol does not allow, gets here as one.
+        if matches!(tag, b'Q' | b'S') {
+            if self.checkout.is_none() {
+                self.replies.synced();
+            }
+            return self.refuse("53200", OUT_OF_MEMORY).await;
+        }
+        if self.checkout.is_some() {
+            let plan = extended::refuse_batch("53200", OUT_OF_MEMORY);
+            return self.send_plan(plan, None).await;
+        }
+        self.out
+            .extend_from_slice(&error_response("ERROR", "53200", OUT_OF_MEMORY));
+        self.replies.start_discarding();
+        self.flush().await
+    }
+
     /// Sends the buffered batch (it ends with Sync, Flush or Query) and relays the replies.
     async fn flush_batch(&mut self) -> Result<(), SessionError> {
+        // Nothing was kept: the message that ends the batch was skipped or refused.
+        if self.batch.is_empty() {
+            return self.flush().await;
+        }
         self.batch_bytes = 0;
+        // Kept until the batch is written to the server, or dropped on the way.
+        let memory = self.batch_memory.take();
         let mut reqs = Vec::with_capacity(self.batch.len());
         let search_path = self.params.search_path().map(str::to_owned);
         for msg in std::mem::take(&mut self.batch) {
@@ -911,33 +971,51 @@ where
         let conn = self.checkout.as_mut().expect("checked out above");
         let failed_tx = conn.tx_status() == b'E';
         let sets = self.params.tag_batch(&reqs, &self.statements);
-        let mut plan = extended::plan(reqs, &mut self.statements, conn.statements_mut(), failed_tx);
+        let mut plan = extended::plan(
+            reqs,
+            &mut self.statements,
+            conn.statements_mut(),
+            failed_tx,
+            &self.shared.memory,
+        );
         plan.tag_executes(sets);
-        self.send_plan(plan).await
+        self.send_plan(plan, memory).await
     }
 
-    /// Sends a planned batch on the held connection and relays the replies.
-    async fn send_plan(&mut self, plan: Plan) -> Result<(), SessionError> {
+    /// Sends a planned batch on the held connection and relays the replies. `memory`: the budget held by the client
+    /// messages in the plan.
+    async fn send_plan(
+        &mut self,
+        plan: Plan,
+        memory: Option<Reservation>,
+    ) -> Result<(), SessionError> {
         let conn = self.checkout.as_mut().expect("a plan needs a connection");
         self.unsynced = true;
         self.replies.push(plan.slots);
         self.replies
             .advance(&mut self.out, &mut self.statements, conn.statements_mut());
-        self.exchange(&plan.out).await
+        self.exchange(plan.out, memory).await
     }
 
     /// Writes `batch` to the server while relaying its replies, then relays the rest of them.
-    async fn exchange(&mut self, batch: &crate::server::Outgoing) -> Result<(), SessionError> {
+    async fn exchange(
+        &mut self,
+        batch: Outgoing,
+        memory: Option<Reservation>,
+    ) -> Result<(), SessionError> {
         let mut pos = WritePos::default();
         let mut client_copy = false;
         // A ReadyForQuery that releases the connection can only follow the last byte, but stop if it did.
         while let Some(conn) = self.checkout.as_mut() {
-            match conn.send_or_recv(batch, &mut pos).await {
+            match conn.send_or_recv(&batch, &mut pos).await {
                 Ok(Some(msg)) => client_copy |= self.on_server(msg).await?,
                 Ok(None) => break,
                 Err(_) => return self.server_lost().await,
             }
         }
+        // Written: the client's messages are freed now, however long the replies take.
+        drop(batch);
+        drop(memory);
         loop {
             if client_copy {
                 client_copy = false;
@@ -1324,6 +1402,7 @@ mod tests {
     use crate::auth::ScramClient;
     use crate::config::{NodeConfig, PoolConfig, Upstream, UpstreamTls};
     use crate::connector::UpstreamConnector;
+    use crate::memory::Budget;
     use crate::protocol::{command_complete, read_message, read_startup};
     use crate::secret::Secret;
 
@@ -1540,6 +1619,269 @@ mod tests {
             drop(guards);
             assert_eq!(shared.unauthenticated(), 0);
         }
+    }
+
+    /// A scripted PostgreSQL for the extended protocol: trust login; `Parse`, `Bind` and `Close` succeed; an
+    /// `Execute` of the proxy's probe portal fails and everything up to `Sync` is skipped; `BEGIN` opens a
+    /// transaction, which a failure aborts and `ROLLBACK` ends.
+    async fn extended_server(listener: TcpListener) {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                read_startup(&mut s).await.unwrap();
+                let mut out = BytesMut::new();
+                write_message(&mut out, b'R', &0i32.to_be_bytes());
+                out.extend_from_slice(&parameter_status("server_version", "16.0"));
+                out.extend_from_slice(&backend_key_data(1, &[0; 4]));
+                out.extend_from_slice(&ready_for_query(b'I'));
+                s.write_all(&out).await.unwrap();
+                let mut buf = BytesMut::new();
+                let (mut status, mut skipping) = (b'I', false);
+                while let Ok(m) = read_message(&mut s, &mut buf).await {
+                    let mut r = BytesMut::new();
+                    match m.tag {
+                        b'Q' => {
+                            status = if m.payload.starts_with(b"BEGIN") {
+                                b'T'
+                            } else {
+                                b'I'
+                            };
+                            r.extend_from_slice(&command_complete("OK"));
+                            r.extend_from_slice(&ready_for_query(status));
+                        }
+                        b'S' => {
+                            skipping = false;
+                            r.extend_from_slice(&ready_for_query(status));
+                        }
+                        _ if skipping => {}
+                        b'P' => write_message(&mut r, b'1', &[]),
+                        b'C' => write_message(&mut r, b'3', &[]),
+                        b'E' => {
+                            skipping = true;
+                            if status == b'T' {
+                                status = b'E';
+                            }
+                            r.extend_from_slice(&error_response("ERROR", "34000", "no portal"));
+                        }
+                        _ => {}
+                    }
+                    if s.write_all(&r).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// The budget of the memory tests: far below the validated minimum, so that a few KiB fill it.
+    const LIMIT: usize = 8 * 1024;
+
+    async fn memory_setup() -> Arc<Shared<UpstreamConnector>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(extended_server(listener));
+        let cfg = Arc::new(config(port));
+        let mut shared = Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
+            .await
+            .unwrap();
+        shared.memory = Budget::new(LIMIT);
+        Arc::new(shared)
+    }
+
+    async fn logged_in(
+        shared: &Arc<Shared<UpstreamConnector>>,
+    ) -> (
+        DuplexStream,
+        tokio::task::JoinHandle<Result<(), SessionError>>,
+    ) {
+        let (mut c, server_side) = tokio::io::duplex(64 * 1024);
+        let session = tokio::spawn(serve_client(
+            server_side,
+            "127.0.0.1:1".parse().unwrap(),
+            shared.clone(),
+            shared.admit().unwrap(),
+        ));
+        login(&mut c).await;
+        (c, session)
+    }
+
+    /// A `Parse` of `len` bytes of text.
+    fn parse_payload(name: &str, len: usize) -> Vec<u8> {
+        let mut p = name.as_bytes().to_vec();
+        p.push(0);
+        p.extend_from_slice(&vec![b'x'; len]);
+        p.extend_from_slice(&[0, 0, 0]);
+        p
+    }
+
+    async fn used_becomes(shared: &Shared<UpstreamConnector>, done: impl Fn(usize) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done(shared.memory_used()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("memory used stayed at {}", shared.memory_used()));
+    }
+
+    /// The tags of the messages up to ReadyForQuery, its status appended.
+    async fn until_ready(c: &mut DuplexStream) -> String {
+        let mut tags = String::new();
+        loop {
+            let m = recv(c).await;
+            tags.push(m.tag as char);
+            if m.tag == b'Z' {
+                tags.push(m.payload[0] as char);
+                return tags;
+            }
+        }
+    }
+
+    async fn expect_refusal(c: &mut DuplexStream) {
+        let m = recv(c).await;
+        assert_eq!(error_of(&m), ("ERROR".into(), "53200".into()));
+        let text = b"Mout of memory: the proxy's memory_limit is reached\0";
+        assert!(m.payload.windows(text.len()).any(|w| w == text), "{m:?}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_reserved_until_it_is_sent() {
+        let shared = memory_setup().await;
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut c, b'P', &parse_payload("", 1000)).await;
+        used_becomes(&shared, |n| n > 1000).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "1ZI");
+        assert_eq!(shared.memory_used(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_returns_its_reservations() {
+        let shared = memory_setup().await;
+        let (mut c, session) = logged_in(&shared).await;
+        send(&mut c, b'P', &parse_payload("s", 1000)).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "1ZI");
+        let stored = shared.memory_used();
+        assert!((1000..2000).contains(&stored), "{stored}");
+        send(&mut c, b'P', &parse_payload("", 1000)).await;
+        used_becomes(&shared, |n| n > stored + 1000).await;
+        drop(c);
+        let _ = session.await.unwrap();
+        assert_eq!(shared.memory_used(), 0);
+    }
+
+    #[tokio::test]
+    async fn closed_and_deallocated_statements_return_their_bytes() {
+        let shared = memory_setup().await;
+        let (mut c, _session) = logged_in(&shared).await;
+        for name in ["a", "b", "c"] {
+            send(&mut c, b'P', &parse_payload(name, 1000)).await;
+        }
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "111ZI");
+        let three = shared.memory_used();
+        send(&mut c, b'C', b"Sa\0").await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "3ZI");
+        assert_eq!(shared.memory_used(), three / 3 * 2);
+        send(&mut c, b'Q', b"DEALLOCATE b\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZI");
+        assert_eq!(shared.memory_used(), three / 3);
+        send(&mut c, b'Q', b"DEALLOCATE ALL\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZI");
+        assert_eq!(shared.memory_used(), 0);
+    }
+
+    /// Outside a transaction: the batch is dropped, its remaining messages are skipped without being buffered, and
+    /// the client goes on. Another client keeps what it holds.
+    #[tokio::test]
+    async fn a_batch_over_the_limit_is_refused_and_the_client_goes_on() {
+        let shared = memory_setup().await;
+        let (mut other, _o) = logged_in(&shared).await;
+        send(&mut other, b'P', &parse_payload("", 5000)).await;
+        used_becomes(&shared, |n| n > 5000).await;
+        let held = shared.memory_used();
+
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut c, b'P', &parse_payload("", 1000)).await;
+        send(&mut c, b'P', &parse_payload("", 4000)).await;
+        expect_refusal(&mut c).await;
+        assert_eq!(shared.memory_used(), held);
+        send(&mut c, b'P', &parse_payload("", 500)).await;
+        send(&mut c, b'H', b"").await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "ZI");
+        assert_eq!(shared.memory_used(), held);
+        send(&mut c, b'P', &parse_payload("", 500)).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "1ZI");
+
+        send(&mut other, b'S', b"").await;
+        assert_eq!(until_ready(&mut other).await, "1ZI");
+        assert_eq!(shared.memory_used(), 0);
+    }
+
+    /// A simple Query that does not fit in a batch is answered like a failed query: no `Sync` is needed.
+    #[tokio::test]
+    async fn a_query_over_the_limit_ends_with_ready_for_query() {
+        let shared = memory_setup().await;
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut c, b'P', &parse_payload("", 1000)).await;
+        send(&mut c, b'Q', &[b'x'; LIMIT]).await;
+        expect_refusal(&mut c).await;
+        assert_eq!(until_ready(&mut c).await, "ZI");
+        assert_eq!(shared.memory_used(), 0);
+    }
+
+    /// Inside a transaction the server fails too, so the transaction is aborted as by any error.
+    #[tokio::test]
+    async fn a_refusal_in_a_transaction_aborts_it() {
+        let shared = memory_setup().await;
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut c, b'Q', b"BEGIN\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZT");
+        send(&mut c, b'P', &parse_payload("", LIMIT)).await;
+        expect_refusal(&mut c).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "ZE");
+        send(&mut c, b'Q', b"ROLLBACK\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZI");
+        assert_eq!(shared.memory_used(), 0);
+    }
+
+    /// The refusal of a Query inside a transaction leaves no batch open behind it: a FunctionCall next is refused
+    /// with a plain error, not as part of a batch.
+    #[tokio::test]
+    async fn a_query_refused_in_a_transaction_closes_the_batch() {
+        let shared = memory_setup().await;
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut c, b'Q', b"BEGIN\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZT");
+        send(&mut c, b'P', &parse_payload("", 1000)).await;
+        send(&mut c, b'Q', &[b'x'; LIMIT]).await;
+        expect_refusal(&mut c).await;
+        assert_eq!(until_ready(&mut c).await, "ZE");
+        send(&mut c, b'F', b"").await;
+        assert_eq!(
+            error_of(&recv(&mut c).await),
+            ("ERROR".into(), "0A000".into())
+        );
+        assert_eq!(until_ready(&mut c).await, "ZE");
+    }
+
+    /// A statement that fits in the batch but not in the budget once stored fails at its `Parse`.
+    #[tokio::test]
+    async fn a_statement_that_does_not_fit_is_refused_at_its_parse() {
+        let shared = memory_setup().await;
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut c, b'P', &parse_payload("a", 100)).await;
+        send(&mut c, b'P', &parse_payload("big", LIMIT / 2)).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(recv(&mut c).await.tag, b'1');
+        expect_refusal(&mut c).await;
+        assert_eq!(until_ready(&mut c).await, "ZI");
+        assert!((100..200).contains(&shared.memory_used()));
     }
 
     /// Size of the large replies of [`stall_server`]: far beyond the client buffer of [`stalled_client`], far below

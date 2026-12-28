@@ -34,9 +34,10 @@ use bytes::{Bytes, BytesMut};
 use super::params::SetStmt;
 use super::statements::{
     ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, ServerStatements, StatementId,
-    StatementKey, is_transaction_exit, rewrite_bind_parts, rewrite_describe, split_cstr,
-    touches_server_names,
+    StatementKey, Stored, is_transaction_exit, rewrite_bind_parts, rewrite_describe, split_cstr,
+    stored_cost, touches_server_names,
 };
+use crate::memory::{Budget, OUT_OF_MEMORY};
 use crate::protocol::{
     Message, close_complete, error_response, parse_complete, ready_for_query, write_message,
 };
@@ -217,7 +218,7 @@ enum Undo {
     },
     ClientRemoved {
         name: Vec<u8>,
-        entry: (StatementId, Arc<ParseBody>),
+        entry: (StatementId, Arc<Stored>),
         generation: u64,
     },
     ServerAdded {
@@ -274,14 +275,17 @@ impl Plan {
 
 /// Plans `reqs` against the client's statements and those of the server connection that will run them. Changes both
 /// maps as if every message succeeds; [`Replies`] undoes what fails or is skipped. `failed_tx`: the connection's
-/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`.
+/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`. A statement to be stored is
+/// reserved in `memory` first.
 pub(crate) fn plan(
     reqs: Vec<Request>,
     client: &mut ClientStatements,
     server: &mut ServerStatements,
     failed_tx: bool,
+    memory: &Budget,
 ) -> Plan {
     let mut p = Planner {
+        memory,
         client,
         server,
         failed_tx,
@@ -304,6 +308,25 @@ pub(crate) fn refuse_query(sqlstate: &str, message: &str) -> Plan {
     let mut out = Outgoing::new();
     let mut slots = Vec::new();
     refusal(&mut out, &mut slots, sqlstate, message);
+    Plan {
+        out: out.finish(),
+        slots,
+    }
+}
+
+/// A plan that makes the server fail here and reports `ERROR sqlstate message` in its place; the server then skips
+/// to the client's next `Sync`, which is still to come.
+pub(crate) fn refuse_batch(sqlstate: &str, message: &str) -> Plan {
+    let mut out = Outgoing::new();
+    let mut slots = Vec::new();
+    probe(&mut out, &mut slots, sqlstate, message);
+    out.message(b'H', &Bytes::new());
+    slots.push(Slot {
+        kind: Kind::Flush,
+        undo: Vec::new(),
+        shared: false,
+        set: None,
+    });
     Plan {
         out: out.finish(),
         slots,
@@ -336,6 +359,7 @@ fn refusal(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &
 }
 
 struct Planner<'a> {
+    memory: &'a Budget,
     client: &'a mut ClientStatements,
     server: &'a mut ServerStatements,
     failed_tx: bool,
@@ -441,9 +465,9 @@ impl Planner<'_> {
             self.fail("53400", TOO_MANY_STATEMENTS);
         } else if !self.client.fits(&name, &body) {
             self.fail("53400", STATEMENTS_TOO_LARGE);
-        } else {
+        } else if let Some(memory) = self.memory.reserve(stored_cost(&name, &body)) {
             let generation = self.client.generation();
-            self.client.insert(&name, body);
+            self.client.insert_reserved(&name, body, Some(memory));
             let (_, body) = self.client.get(&name).expect("just inserted");
             let undo = vec![Undo::ClientAdded { name, generation }];
             if self.server.contains(id) {
@@ -452,6 +476,8 @@ impl Planner<'_> {
                 let parse = body.message_parts(&id.server_name());
                 self.prepare(id, parse, Kind::Server(Expect::Parse), undo);
             }
+        } else {
+            self.fail("53200", OUT_OF_MEMORY);
         }
     }
 
@@ -958,7 +984,13 @@ mod tests {
         /// Plans `msgs`, returns what goes to the server.
         fn send(&mut self, msgs: Vec<Message>) -> Vec<(char, String)> {
             let reqs = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
-            let plan = plan(reqs, &mut self.client, &mut self.server, self.failed_tx);
+            let plan = plan(
+                reqs,
+                &mut self.client,
+                &mut self.server,
+                self.failed_tx,
+                &Budget::new(usize::MAX),
+            );
             self.replies.push(plan.slots);
             self.replies
                 .advance(&mut self.out, &mut self.client, &mut self.server);

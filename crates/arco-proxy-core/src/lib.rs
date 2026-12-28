@@ -5,6 +5,7 @@ pub mod auth;
 pub mod cancel;
 pub mod config;
 pub mod connector;
+pub mod memory;
 pub mod pool;
 pub mod protocol;
 pub mod secret;
