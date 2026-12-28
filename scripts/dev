@@ -4,7 +4,11 @@
 # Integration tests reach the throwaway PostgreSQL started by scripts/test-pg.sh as arco-test-pg:5432.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-image="${ARCO_RUST_IMAGE:-rust:1-bookworm}"
+image="${ARCO_RUST_IMAGE:-arco-proxy-dev}"
+if [ "$image" = arco-proxy-dev ] && ! docker image inspect arco-proxy-dev >/dev/null 2>&1; then
+  # rust:1-bookworm ships without rustfmt and clippy.
+  printf 'FROM rust:1-bookworm\nRUN rustup component add rustfmt clippy\n' | docker build -q -t arco-proxy-dev - >/dev/null
+fi
 docker network inspect arco-test >/dev/null 2>&1 || docker network create arco-test >/dev/null
 pg_env=()
 if docker ps --format '{{.Names}}' | grep -qx arco-test-pg; then pg_env=(-e ARCO_TEST_PG=arco-test-pg:5432); fi
