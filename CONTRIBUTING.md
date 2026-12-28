@@ -19,8 +19,8 @@ scripts/test-pg.sh up                       # throwaway PostgreSQL (PG_VERSION=1
 ARCO_TEST_REQUIRED=1 scripts/dev cargo test --locked --workspace      # unit and integration tests
 ```
 
-Test suites run one at a time: they share one PostgreSQL. `scripts/test-pg.sh down` removes it when you are done, also
-goes before `up` with another `PG_VERSION`.
+Test suites run one at a time: they share one PostgreSQL. `scripts/test-pg.sh down` removes it when you are done; run it
+also before `up` with another `PG_VERSION`.
 
 **Without a PostgreSQL the integration tests skip themselves and still pass.** Set `ARCO_TEST_REQUIRED=1` whenever the run
 is meant to prove something: a test that finds no PostgreSQL then fails instead. Without it, look for lines
@@ -37,7 +37,7 @@ request shows both.
 The gate checks that a client never gets another tenant's connection or data. It takes a few minutes.
 
 ```sh
-scripts/dev cargo test --locked -p arco-proxy --test isolation -- --ignored --nocapture
+ARCO_TEST_REQUIRED=1 scripts/dev cargo test --locked -p arco-proxy --test isolation -- --ignored --nocapture
 ```
 
 **Run it, alone, before committing any change to the pool, server, cancel or session code**
@@ -64,8 +64,10 @@ the iterations succeed. It prints its seed; set
 
 ## The other suites
 
+Start with `scripts/test-pg.sh up`: the tests and the comparison with PgBouncer need that PostgreSQL.
+
 ```sh
-ARCO_RANDOM_ROUNDS=3000 scripts/dev cargo test --locked -p arco-proxy --test params -- random_transactions
+ARCO_TEST_REQUIRED=1 ARCO_RANDOM_ROUNDS=3000 scripts/dev cargo test --locked -p arco-proxy --test params -- random_transactions
 ARCO_COST_MIB=16 scripts/dev cargo test --locked --release -p arco-proxy-core --test classifier_cost
 php/run.sh 8.4                              # the PDO suite on PHP 8.4 (also 8.3, 8.5)
 scripts/test-pgbouncer.sh up                # then the comparison with PgBouncer
@@ -104,6 +106,7 @@ scripts/release-build --check               # or: scripts/release-build --check 
 It writes the static binary, its `.sha256` and `THIRD-PARTY-LICENSES` to `dist/` and loads the image
 `arco-proxy:<version>`; `--check` then tests both. It pushes nothing. Without an architecture it builds this machine's;
 the other one is emulated and slow. Do not run two at once, or one beside a test suite: it uses `arco-test-pg`.
+The image names the commit it was built from, marked `-dirty` if there are changes that are not committed.
 
 ### A new dependency
 
@@ -127,7 +130,7 @@ template asks for the failing test and the gate's seed. Say in [`CHANGELOG.md`](
 runs the proxy.
 
 No password, key, statement text or parameter value may appear in a log line, an error message, a metric, an admin
-console row or an HTTP response, nor in a test fixture that is meant to be a real one.
+console row or an HTTP response, and no real one belongs in a test fixture.
 
 ## Reporting a defect
 

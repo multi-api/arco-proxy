@@ -17,6 +17,7 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
   clients up to `query_wait_timeout` and never closes or bans the pool.
 - No server connection is kept while a pool is idle, and no keep-alive query is ever sent, so an Aurora cluster scaled
   to 0 ACU can pause.
-- Prepared statements and session settings are kept per client across server connections.
+- Prepared statements and session settings are kept per client across server connections, with the limits the README
+  lists under 'What is not detected or supported'.
 - SCRAM-SHA-256 authentication of clients; TLS toward PostgreSQL verifies the certificate and the host name by default.
 - Timeouts and limits, a memory budget, reload, an admin console, Prometheus metrics, a status page and JSON logs.

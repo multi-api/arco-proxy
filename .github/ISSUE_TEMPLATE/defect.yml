@@ -6,10 +6,11 @@ body:
     attributes:
       value: |
         **Do not report a security defect here.** One client seeing another's session state or data, a bypass of
-        authentication, a secret in a log or a metric, or a client or server that crashes or stalls the proxy are security
-        defects: see SECURITY.md at the root of the repository.
+        authentication, a secret in a log, a metric, the admin console, the status page or an error message of the
+        proxy's own, or a client or server that crashes or stalls the proxy are security defects: see SECURITY.md at the
+        root of the repository.
 
-        Remove passwords, keys and real data from everything you paste.
+        Remove passwords, keys, statement text, parameter values and real data from everything you paste.
   - type: input
     id: version
     attributes:
@@ -34,7 +35,7 @@ body:
   - type: textarea
     id: configuration
     attributes:
-      label: Configuration, without passwords
+      label: Configuration, without passwords, keys, statement text or parameter values
       render: toml
     validations:
       required: true

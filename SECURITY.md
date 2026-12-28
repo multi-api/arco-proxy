@@ -16,11 +16,13 @@ include real credentials or production data in it.
 
 - A client sees another client's session state or data.
 - Authentication can be bypassed.
-- A password, key, statement text or parameter value appears in a log or a metric.
+- A password, key, statement text or parameter value appears in a log, a metric, the admin console, the status page or an
+  error message of the proxy's own.
 - A client or a server can crash or stall the proxy.
 
-What the README lists under [What is not detected or supported](README.md#what-is-not-detected-or-supported) is known
-behaviour of transaction pooling, between clients of the same database and user.
+The cases the README lists under [What is not detected or supported](README.md#what-is-not-detected-or-supported) are
+known and documented, and are not security defects by themselves. Anything else that passes from one client to another is
+a defect, also between clients of the same database and user. If in doubt, report it privately.
 
 ## Supported versions
 
