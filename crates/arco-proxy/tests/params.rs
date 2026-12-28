@@ -1131,10 +1131,10 @@ async fn an_unnamed_set_of_another_client_reaches_nobody_else() {
         a.query(&format!("set {name} = '1234'")).await;
         let own = show(&mut a, name).await;
         let batch = [&[set("1234")][..], &run].concat();
-        assert_eq!(tags(&b.exchange(&batch).await), "12CZ");
+        // From PostgreSQL 18 on the client is told a search_path.
+        assert_eq!(tags(&b.exchange(&batch).await).replace('S', ""), "12CZ");
         assert_eq!(tags(&a.exchange(&[set("4321"), sync()]).await), "1Z");
         let replies = tags(&b.exchange(&run).await);
-        // From PostgreSQL 18 on the client is told a search_path.
         assert_eq!(replies.replace('S', ""), "2CZ", "{name}");
         assert_eq!(
             first_value(&mut a, name).await,
