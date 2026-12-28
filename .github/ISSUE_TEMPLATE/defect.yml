@@ -1,0 +1,59 @@
+name: Defect
+description: Something the proxy does wrong
+title: "defect: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not report a security defect here.** One client seeing another's session state or data, a bypass of
+        authentication, a secret in a log or a metric, or a client or server that crashes or stalls the proxy are security
+        defects: see SECURITY.md at the root of the repository.
+
+        Remove passwords, keys and real data from everything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The version (`SHOW VERSION` in the admin console) or the commit, and how you run it (binary, image, own build).
+    validations:
+      required: true
+  - type: input
+    id: postgresql
+    attributes:
+      label: PostgreSQL version
+      description: And where it runs, for example RDS or Aurora.
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Client library
+      description: With its version, for example PDO on PHP 8.4 with libpq 17.
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: Configuration, without passwords
+      render: toml
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: With the steps to make it happen again, if you know them.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: The proxy's lines around the time it happened.
+      render: text

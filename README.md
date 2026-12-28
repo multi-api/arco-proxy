@@ -902,53 +902,8 @@ If the burst of 1,000 clients misses on a `t4g.nano`, `t4g.micro` becomes the de
 
 ## Running the tests
 
-Everything runs in Docker; no local Rust or PHP is needed.
-
-```sh
-scripts/test-pg.sh up                       # throwaway PostgreSQL (PG_VERSION=14..18, default 16)
-scripts/dev cargo test --workspace          # unit and integration tests (integration tests skip without it)
-scripts/dev cargo test -p arco-proxy --test isolation -- --ignored --nocapture   # the isolation gate
-php/run.sh 8.4                              # the PDO suite on PHP 8.4 (also 8.3, 8.5)
-scripts/test-pgbouncer.sh up                # then: the comparison with PgBouncer
-scripts/dev cargo test -p arco-proxy --test differential -- --nocapture
-scripts/test-pgbouncer.sh down
-scripts/test-pg.sh down
-```
-
-`scripts/dev` runs any command in a Rust toolchain container on the `arco-test` Docker network, e.g.
-`scripts/dev cargo clippy --workspace --all-targets -- -D warnings`.
-
-With `ARCO_TEST_UPSTREAM_TLS=1` in the environment, all of these run with the proxy connected to PostgreSQL over TLS
-(`verify-full`, with a CA of the tests' own); without it the connection is plain. A test that cannot run where it is
-prints a line `skipped: <test>: <reason>`. With `ARCO_TEST_REQUIRED=1` a test that finds no PostgreSQL fails instead, so that a
-run without a server does not look like one that passed.
-
-The **comparison with PgBouncer** (`differential.rs`) sends the same scripts through the proxy and through PgBouncer in
-transaction mode, and compares every message the clients get. The table `KNOWN` in it lists each difference with its
-reason; any other fails the test. `random_input.rs` puts 200,000 random and damaged inputs into each parser of untrusted
-bytes and is part of the workspace tests; `fuzz/` has the same parsers as targets for cargo-fuzz.
-
-Two tests run shorter than they can. `ARCO_RANDOM_ROUNDS=3000` makes the random transactions of `params.rs` run 3000
-rounds instead of 400 (about a minute), and `ARCO_COST_MIB=16` makes `classifier_cost.rs` read texts of 16 MiB instead of 2
-(use `--release` with it). CI runs the short ones with every PostgreSQL version, and the long ones too: the first beside the
-isolation gate on PostgreSQL 16 and 18, the second once.
-
-The **isolation gate** runs 400 clients of 4 tenants (100 each) on one PostgreSQL through pools of 3 server
-connections under an `upstream_max` of 8, 200 iterations each: prepared selects (with the same text in every tenant,
-and with a text that names the tenant), a transaction with an insert and a rollback, a plain query, a statement
-prepared and closed on the spot, and, on a second raw-protocol session, a statement of the same client-side name in
-every tenant with a tenant-specific text; plus, with 5 % probability each, an abrupt disconnect (idle inside a
-transaction, while a statement runs, or between a Parse and its Sync), a cancel of a `pg_sleep`, and a
-`SET application_name` of the client's own. With 2 % probability a further connection of the client freezes while it
-holds a server connection: it stops reading a large result, or goes silent inside a transaction. The time limits for
-both are 1 s here; the proxy must cut that connection, and the tenant's other clients must go on completing iterations
-meanwhile. Every row is checked for `current_user`, `current_database()`, the
-tenant's own `who` column or literal, and the client's own `application_name`. The first mismatch, a hang or any
-error fails it, except a `57014` on the client's own cancelled `pg_sleep` and, on a connection that froze, the cut
-itself. Afterwards no row of a rolled-back
-transaction may remain. It also fails if PostgreSQL ever shows more than 8 tenant backends, or if fewer than 95 % of
-the iterations succeed. It prints its seed; set
-`ARCO_ISOLATION_SEED` to repeat the clients' decisions.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test with Docker, and what the
+[isolation gate](CONTRIBUTING.md#the-isolation-gate) checks.
 
 ## Security
 

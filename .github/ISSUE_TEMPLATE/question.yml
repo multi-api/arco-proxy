@@ -1,0 +1,20 @@
+name: Question
+description: How something works, or whether something is a defect
+title: "question: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not report a security defect here**: see SECURITY.md at the root of the repository. Remove passwords and
+        keys from everything you paste.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: What you are trying to do, the versions, and what you have read or tried.
