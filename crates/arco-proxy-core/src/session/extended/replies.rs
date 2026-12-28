@@ -232,6 +232,11 @@ impl Replies {
         self.slots.front().and_then(|s| s.set.as_ref())
     }
 
+    /// Whether the `Execute` whose replies come next was planned to leave no prepared statements.
+    pub(crate) fn head_clears(&self) -> bool {
+        self.slots.front().is_some_and(|s| s.clears)
+    }
+
     /// An error was reported and nothing up to the next `Sync` will be answered.
     pub(crate) fn discarding(&self) -> bool {
         self.discarding

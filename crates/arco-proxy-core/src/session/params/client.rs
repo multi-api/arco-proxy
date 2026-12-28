@@ -8,10 +8,30 @@ use super::super::statements::{ClientStatements, split_cstr};
 use super::classify::tracks;
 use super::startup::e_literal;
 use super::{
-    Effect, MAX_HELD, MAX_PARAM_BYTES, MAX_PORTAL_NAME, MAX_PORTALS, NOT_RESET, ParamState,
+    Act, Effect, MAX_HELD, MAX_PARAM_BYTES, MAX_PORTAL_NAME, MAX_PORTALS, NOT_RESET, ParamState,
     ServerSession, SetStmt, classify_bytes,
 };
 use crate::protocol::{Message, parameter_status, write_message};
+
+/// What is known of the statement behind a portal.
+#[derive(Clone, Default)]
+struct Known {
+    set: Option<Arc<SetStmt>>,
+    act: Act,
+}
+
+impl Known {
+    fn len(&self) -> usize {
+        self.set.as_ref().map_or(0, |set| set.len())
+    }
+}
+
+/// What each `Execute` of a batch does, in order.
+pub(crate) struct Tags {
+    /// To session parameters.
+    pub(crate) sets: Vec<Option<Arc<SetStmt>>>,
+    pub(crate) acts: Vec<Act>,
+}
 
 /// One client session's parameters, and the changes its current transaction made.
 pub(crate) struct SessionParams {
@@ -32,10 +52,10 @@ pub(crate) struct SessionParams {
     query: Option<Arc<SetStmt>>,
     /// The unnamed prepared statement of this transaction, classified. The next one may find another client's: a `SET` run
     /// from it then is one the proxy does not know.
-    unnamed: Option<Arc<SetStmt>>,
-    /// The portals of a `SET` or `RESET`, and the bytes of their names and statements. However many share a statement, each
-    /// counts it.
-    portals: HashMap<Vec<u8>, Arc<SetStmt>>,
+    unnamed: Known,
+    /// The portals of a `SET` or `RESET`, or of a statement with an [`Act`], and the bytes of their names and statements.
+    /// However many share a statement, each counts it.
+    portals: HashMap<Vec<u8>, Known>,
     portal_bytes: usize,
     /// The last value the client was told for each reported parameter.
     told: BTreeMap<String, String>,
@@ -77,7 +97,7 @@ impl SessionParams {
             failed: false,
             savepoint: false,
             query: None,
-            unnamed: None,
+            unnamed: Known::default(),
             portals: HashMap::new(),
             portal_bytes: 0,
             told: BTreeMap::new(),
@@ -230,13 +250,10 @@ impl SessionParams {
     /// statement that is forgotten meanwhile, for which nothing is reserved. So the `Execute`s of a batch get no more of them
     /// than a transaction holds, [`MAX_HELD`] and [`MAX_PARAM_BYTES`]; beyond either they are `TooMany`. Those that share one
     /// record ([`SetStmt::record`]) take no room.
-    pub(crate) fn tag_batch(
-        &mut self,
-        reqs: &[Request],
-        statements: &ClientStatements,
-    ) -> Vec<Option<Arc<SetStmt>>> {
+    pub(crate) fn tag_batch(&mut self, reqs: &[Request], statements: &ClientStatements) -> Tags {
         let mut parsed: HashMap<&[u8], &Effect> = HashMap::new();
         let mut executes = Vec::new();
+        let mut acts = Vec::new();
         let (mut sets, mut bytes) = (0, 0);
         // The unnamed statement is a BEGIN of this batch.
         let mut begins = false;
@@ -248,21 +265,24 @@ impl SessionParams {
                         parsed.insert(name, effect);
                         continue;
                     }
-                    let Effect { set, mixes } = Effect::of(body.query());
+                    let Effect { set, mixes, act } = Effect::of(body.query());
                     self.mixed |= mixes;
                     begins = !mixes && set.is_none();
-                    self.unnamed = set;
+                    self.unnamed = Known { set, act };
                 }
                 Request::Bind { stmt, msg } => {
                     let s = if stmt.is_empty() {
-                        self.mixed |= !tracks(self.unnamed.as_deref()) && !begins;
+                        self.mixed |= !tracks(self.unnamed.set.as_deref()) && !begins;
                         self.unnamed.clone()
                     } else {
                         let effect = parsed.get(&stmt[..]).copied();
                         let effect = effect.or_else(|| statements.effect(stmt));
                         // The `Bind` of none is an error.
                         self.mixed |= effect.is_none_or(|e| e.mixes);
-                        effect.and_then(|e| e.set.clone())
+                        effect.map_or_else(Known::default, |e| Known {
+                            set: e.set.clone(),
+                            act: e.act,
+                        })
                     };
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
                     self.remember_portal(portal, s);
@@ -272,7 +292,8 @@ impl SessionParams {
                 } => self.forget_portal(name),
                 Request::Execute(msg) => {
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
-                    let set = self.portals.get(portal).map(|set| {
+                    let known = self.portals.get(portal);
+                    let set = known.and_then(|k| k.set.as_ref()).map(|set| {
                         sets += usize::from(set.len() > 0);
                         bytes += set.len();
                         let too_many = sets > MAX_HELD || bytes > MAX_PARAM_BYTES;
@@ -283,17 +304,40 @@ impl SessionParams {
                         }
                     });
                     executes.push(set);
+                    acts.push(known.map_or(Act::Other, |k| k.act));
                 }
                 _ => {}
             }
         }
-        executes
+        Tags {
+            sets: executes,
+            acts,
+        }
     }
 
-    /// `portal` was bound to a statement that does `stmt`.
-    fn remember_portal(&mut self, portal: &[u8], stmt: Option<Arc<SetStmt>>) {
+    /// Whether an `Execute` of the next batch can run a statement of an earlier one that clears the statements.
+    pub(crate) fn may_clear_statements(&self) -> bool {
+        let clears = |k: &Known| k.act == Act::ClearsStatements;
+        clears(&self.unnamed) || self.portals.values().any(clears)
+    }
+
+    /// The messages after an error were skipped, so a portal, or the unnamed statement, may not be what the batch made of
+    /// it: none counts as one that clears the statements.
+    fn doubt_clears(&mut self) {
+        let portals = self.portals.values_mut();
+        for known in portals.chain([&mut self.unnamed]) {
+            if known.act == Act::ClearsStatements {
+                known.act = Act::Other;
+            }
+        }
+    }
+
+    /// `portal` was bound to `stmt`.
+    fn remember_portal(&mut self, portal: &[u8], stmt: Known) {
         self.forget_portal(portal);
-        let Some(stmt) = stmt else { return };
+        if stmt.set.is_none() && stmt.act == Act::Other {
+            return;
+        }
         let bytes = self.portal_bytes + portal.len() + stmt.len();
         if portal.len() <= MAX_PORTAL_NAME
             && self.portals.len() < MAX_PORTALS
@@ -342,7 +386,7 @@ impl SessionParams {
         self.take_held();
         self.failed = false;
         self.savepoint = false;
-        self.unnamed = None;
+        self.unnamed = Known::default();
         self.forget_portals();
         self.mixed = false;
         self.restored = false;
@@ -471,8 +515,10 @@ impl SessionParams {
                         self.client.0.insert("datestyle".into(), whole);
                     }
                     self.savepoint = false;
-                    self.unnamed = None;
+                    self.unnamed = Known::default();
                     self.forget_portals();
+                } else if self.failed {
+                    self.doubt_clears();
                 }
                 self.failed = false;
                 self.mixed = false;

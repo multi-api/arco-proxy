@@ -291,6 +291,22 @@ impl ClientStatements {
         self.generation += 1;
     }
 
+    /// [`Self::clear`] that can be taken back: returns what there was, for [`Self::put_back`].
+    pub(crate) fn set_aside(&mut self) -> Self {
+        let next = Self {
+            generation: self.generation + 1,
+            ..Self::default()
+        };
+        std::mem::replace(self, next)
+    }
+
+    /// Takes back the [`Self::set_aside`] that returned `was`, unless there was a [`Self::clear`] since.
+    pub(crate) fn put_back(&mut self, was: Self) {
+        if self.generation == was.generation + 1 {
+            *self = was;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -410,6 +426,22 @@ impl ServerStatements {
         self.last_use.clear();
         self.by_age.clear();
         self.generation += 1;
+    }
+
+    /// As [`ClientStatements::set_aside`].
+    pub(crate) fn set_aside(&mut self) -> Self {
+        let next = Self {
+            generation: self.generation + 1,
+            ..Self::new(self.capacity)
+        };
+        std::mem::replace(self, next)
+    }
+
+    /// As [`ClientStatements::put_back`].
+    pub(crate) fn put_back(&mut self, was: Self) {
+        if self.generation == was.generation + 1 {
+            *self = was;
+        }
     }
 
     pub fn len(&self) -> usize {

@@ -10,7 +10,7 @@ use super::request::{Request, query_text};
 use crate::memory::Reservation;
 use crate::protocol::{Message, close_complete, error_response, parse_complete};
 use crate::server::Outgoing;
-use crate::session::params::SetStmt;
+use crate::session::params::{Act, SetStmt};
 use crate::session::statements::{
     ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, ServerStatements, StatementId, Stored,
     is_transaction_exit, rewrite_bind_parts, rewrite_describe, touches_server_names,
@@ -60,10 +60,12 @@ pub(crate) struct Slot {
     pub(super) uses: Option<StatementId>,
     /// For an `Execute`: what its statement does to session parameters, set by [`Plan::tag_executes`].
     pub(super) set: Option<Arc<SetStmt>>,
+    /// An `Execute` that was planned to leave no prepared statements: those in the maps came after it.
+    pub(super) clears: bool,
 }
 
-/// How to take back a change to the statement maps made while planning. Records taken before a `clear` (whose
-/// generation no longer matches) are ignored.
+/// How to take back a change to the statement maps made while planning. Records taken before a `clear` that was not
+/// planned (whose generation no longer matches) are ignored.
 pub(super) enum Undo {
     ClientAdded {
         name: Bytes,
@@ -82,6 +84,9 @@ pub(super) enum Undo {
         id: StatementId,
         generation: u64,
     },
+    /// All of them were cleared. They keep their reservations.
+    ClientCleared(Box<ClientStatements>),
+    ServerCleared(Box<ServerStatements>),
 }
 
 pub(super) fn undo(
@@ -106,6 +111,8 @@ pub(super) fn undo(
                 // Undone in reverse order, so the statement that took its place is gone again: nothing is evicted.
                 server.insert(id);
             }
+            Undo::ClientCleared(was) => client.put_back(*was),
+            Undo::ServerCleared(was) => server.put_back(*was),
             _ => {}
         }
     }
@@ -164,19 +171,22 @@ pub(crate) fn repeatable(reqs: &[Request]) -> bool {
 
 /// Plans `reqs` against the client's statements and those of the server connection that will run them. Changes both
 /// maps as if every message succeeds; [`Replies`] undoes what fails or is skipped. `failed_tx`: the connection's
-/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`. `may_repeat`: the batch can be sent
+/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`. `acts`: what each `Execute` does, in
+/// order: the messages after it are planned for that. `may_repeat`: the batch can be sent
 /// again, so [`Plan::described`] is wanted; it is empty otherwise.
 pub(crate) fn plan(
     reqs: &[Request],
     client: &mut ClientStatements,
     server: &mut ServerStatements,
     failed_tx: bool,
+    acts: &[Act],
     may_repeat: bool,
 ) -> Plan {
     let mut p = Planner {
         client,
         server,
         failed_tx,
+        acts: acts.iter(),
         may_repeat,
         shared_portals: HashMap::new(),
         described: Vec::new(),
@@ -228,6 +238,7 @@ pub(crate) fn refuse_batch(sqlstate: &str, message: &str) -> Plan {
         shared: false,
         uses: None,
         set: None,
+        clears: false,
     });
     Plan {
         out: out.finish(),
@@ -248,6 +259,7 @@ fn probe(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &st
         shared: false,
         uses: None,
         set: None,
+        clears: false,
     });
 }
 
@@ -261,6 +273,7 @@ fn refusal(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &
         shared: false,
         uses: None,
         set: None,
+        clears: false,
     });
 }
 
@@ -271,6 +284,7 @@ struct Planner<'a> {
     client: &'a mut ClientStatements,
     server: &'a mut ServerStatements,
     failed_tx: bool,
+    acts: std::slice::Iter<'a, Act>,
     may_repeat: bool,
     /// Portals this batch bound from a shared statement, and which: their `Execute` runs the proxy's statement.
     shared_portals: HashMap<&'a [u8], Named<'a>>,
@@ -358,8 +372,12 @@ impl<'a> Planner<'a> {
                 self.queries += 1;
                 self.out.message(msg.tag, &msg.payload);
                 self.shared_slot(Kind::Server(Expect::Execute), Vec::new(), None);
+                self.act();
             }
-            Request::Execute(msg) => self.raw(msg, Expect::Execute),
+            Request::Execute(msg) => {
+                self.raw(msg, Expect::Execute);
+                self.act();
+            }
             Request::Sync(msg) => self.raw(msg, Expect::Sync),
             Request::Query(msg) if touches_server_names(query_text(msg)) => {
                 refusal(&mut self.out, &mut self.slots, "42939", RESERVED_NAME);
@@ -374,6 +392,28 @@ impl<'a> Planner<'a> {
                 self.slot(Kind::Copy { end: *end }, Vec::new());
             }
         }
+    }
+
+    /// The `Execute` just planned changes what the rest of the batch finds. Should it fail, that is undone with it.
+    fn act(&mut self) {
+        match self.acts.next() {
+            Some(Act::ClearsStatements) => self.clear(),
+            Some(Act::Other) | None => {}
+        }
+    }
+
+    fn clear(&mut self) {
+        let mut undo = Vec::new();
+        if !self.client.is_empty() {
+            undo.push(Undo::ClientCleared(Box::new(self.client.set_aside())));
+        }
+        if !self.server.is_empty() {
+            undo.push(Undo::ServerCleared(Box::new(self.server.set_aside())));
+        }
+        undo.shrink_to_fit();
+        let slot = self.slots.last_mut().expect("the slot of the Execute");
+        slot.undo = undo;
+        slot.clears = true;
     }
 
     /// The client asks for the description of a statement.
@@ -449,6 +489,7 @@ impl<'a> Planner<'a> {
             shared: false,
             uses: None,
             set: None,
+            clears: false,
         });
     }
 
@@ -459,6 +500,7 @@ impl<'a> Planner<'a> {
             shared: true,
             uses,
             set: None,
+            clears: false,
         });
     }
 
@@ -645,6 +687,77 @@ mod tests {
         w.reply(vec![ok(b'1'), rfq_with(b'E')]);
         assert!(w.client.get(b"c").is_some());
         assert!(w.server.contains(body("COMMIT").id()));
+    }
+
+    fn done(tag: &str) -> Message {
+        m(b'C', &[tag.as_bytes(), b"\0"].concat())
+    }
+
+    /// The batch goes out in one piece, planned for what a `DISCARD ALL` in it leaves.
+    #[test]
+    fn what_follows_a_discard_all_is_prepared_again() {
+        let mut w = World::new(10);
+        let (one, all) = (body("select 1").id(), body("discard all").id());
+        w.client.insert(b"old", body("select 1"));
+        w.server.insert(one);
+        w.server.insert(all);
+        let to_server = w.send(vec![
+            parse("d", "discard all"),
+            bind("d"),
+            execute(),
+            parse("s1", "select 1"),
+            bind("s1"),
+            execute(),
+            ok(b'S'),
+        ]);
+        assert_eq!(tags(&to_server), "BEPBES");
+        assert_eq!(to_server[2].1, one.server_name());
+        w.reply(vec![ok(b'2'), done("DISCARD ALL"), ok(b'1'), ok(b'2')]);
+        w.reply(vec![done("SELECT 1"), rfq()]);
+        assert_eq!(tags(&w.seen()), "12C12CZ");
+        assert_eq!(w.client.len(), 1);
+        assert_eq!(w.client.id(b"s1"), Some(one));
+        assert!(w.server.contains(one) && !w.server.contains(all));
+        // A name of before is unknown to the rest of the batch.
+        w.send(vec![parse("", "deallocate all"), bind(""), execute()]);
+        let to_server = w.send(vec![bind("s1"), ok(b'S')]);
+        assert_eq!(tags(&to_server), "ES", "a probe");
+    }
+
+    /// Whatever of a batch fails, the statements are those that the messages before it left.
+    #[test]
+    fn a_discard_all_that_did_not_run_is_undone() {
+        let discard = |name| [parse(name, "discard all"), bind(name), execute()];
+        let replies = |tag| [ok(b'1'), ok(b'2'), done(tag)];
+        // How many of the statements before the error run.
+        for ran in 0..3 {
+            let mut w = World::new(10);
+            w.client.insert(b"old", body("select 1"));
+            w.server.insert(body("select 1").id());
+            let mut batch = Vec::new();
+            for name in ["d0", "d1", "d2"] {
+                batch.extend(discard(name));
+                batch.push(parse(&format!("after {name}"), "select 1"));
+            }
+            batch.push(ok(b'S'));
+            assert_eq!(tags(&w.send(batch)), "PBEPPBEPPBEPS");
+            for _ in 0..ran {
+                w.reply(replies("DISCARD ALL").into());
+                w.reply(vec![ok(b'1')]);
+            }
+            w.reply(vec![ok(b'1'), ok(b'2'), err(), rfq()]);
+            assert_eq!(w.client.len(), 2, "after {ran}");
+            let left = match ran {
+                0 => "old".to_string(),
+                n => format!("after d{}", n - 1),
+            };
+            let failed = format!("d{ran}");
+            for name in [&left, &failed] {
+                let id = w.client.id(name.as_bytes()).expect(name);
+                assert!(w.server.contains(id), "{name}");
+            }
+            assert_eq!(w.server.len(), 2);
+        }
     }
 
     #[test]

@@ -513,7 +513,7 @@ fn executes_are_tagged_from_the_parse_behind_their_portal() {
         value: "1".into(),
     };
     assert_eq!(
-        p.tag_batch(&reqs, &statements),
+        p.tag_batch(&reqs, &statements).sets,
         [Some(timeout("1")), None, Some(lock), None].map(|s| s.map(Arc::new))
     );
     // The unnamed statement carries over to the next batch.
@@ -522,7 +522,7 @@ fn executes_are_tagged_from_the_parse_behind_their_portal() {
         .map(|m| decode(m, &key, None).unwrap())
         .collect();
     assert_eq!(
-        p.tag_batch(&next, &statements),
+        p.tag_batch(&next, &statements).sets,
         [Some(Arc::new(timeout("1")))]
     );
 }
@@ -581,7 +581,7 @@ fn a_batch_keeps_no_more_of_its_sets_than_a_transaction() {
                 .map(|m| decode(m, &key, None).unwrap())
                 .collect();
             let mut p = SessionParams::new(ParamState::default());
-            let sets = p.tag_batch(&reqs, &stored);
+            let sets = p.tag_batch(&reqs, &stored).sets;
             assert_eq!(sets.len(), many);
             let unknown = Some(Arc::new(SetStmt::TooMany));
             let first = sets.iter().take_while(|s| **s != unknown).count();
@@ -628,9 +628,9 @@ fn run_batch(
         .collect();
     let mut client = ClientStatements::new();
     let mut prepared = ServerStatements::new(sql.len());
-    let sets = p.tag_batch(&reqs, &client);
-    let mut plan = plan(&reqs, &mut client, &mut prepared, false, false);
-    plan.tag_executes(sets);
+    let tags = p.tag_batch(&reqs, &client);
+    let mut plan = plan(&reqs, &mut client, &mut prepared, false, &tags.acts, false);
+    plan.tag_executes(tags.sets);
     let mut replies = Replies::default();
     replies.push(plan.slots);
     let mut answer = |m: Message| {
@@ -743,7 +743,7 @@ fn a_portal_with_a_long_name_is_not_known() {
             .into_iter()
             .map(|m| decode(m, &key, None).unwrap())
             .collect();
-        p.tag_batch(&reqs, &ClientStatements::new())
+        p.tag_batch(&reqs, &ClientStatements::new()).sets
     };
     let set = Some(Arc::new(timeout("1")));
     let batch = vec![

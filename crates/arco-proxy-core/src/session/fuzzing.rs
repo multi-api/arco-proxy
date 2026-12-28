@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 pub(crate) use super::extended::Replies;
 use super::extended::{self, Plan, Request};
-use super::params::{self, ServerSession, SessionParams};
+use super::params::{self, ServerSession, SessionParams, Tags};
 use super::statements::{self, ClientStatements, ServerStatements, StatementKey};
 use super::stream::FrontendReader;
 use crate::protocol::{CodecError, MAX_MESSAGE_LEN, Message, error_response};
@@ -138,8 +138,12 @@ impl Transaction {
     pub(crate) fn counted(&self, messages: Vec<Message>) -> usize {
         let held: usize = messages.iter().map(extended::memory_cost).sum();
         let reqs = self.decode(messages);
-        held + reqs.iter().map(Request::effect_cost).sum::<usize>()
-            + extended::repreparing_cost(&reqs, &self.client, 200).all
+        held + reqs.iter().map(Request::effect_cost).sum::<usize>() + self.repreparing(&reqs).all
+    }
+
+    fn repreparing(&self, reqs: &[Request]) -> extended::PlanCost {
+        let clears = self.params.may_clear_statements();
+        extended::repreparing_cost(reqs, &self.client, 200, clears)
     }
 
     /// The part of [`Self::counted`] that stays until the batch is answered.
@@ -160,9 +164,7 @@ impl Transaction {
                 _ => {}
             }
         }
-        extended::unanswered_cost(&reqs)
-            + extended::repreparing_cost(&reqs, &self.client, 200).unanswered
-            + stored
+        extended::unanswered_cost(&reqs) + self.repreparing(&reqs).unanswered + stored
     }
 
     /// Plans a batch as the session does and keeps what it keeps once the batch is written.
@@ -191,8 +193,9 @@ impl Transaction {
 
     fn plan(&mut self, messages: Vec<Message>) -> Plan {
         let reqs = self.decode(messages);
-        let sets = self.params.tag_batch(&reqs, &self.client);
-        let mut plan = extended::plan(&reqs, &mut self.client, &mut self.prepared, false, false);
+        let Tags { sets, acts } = self.params.tag_batch(&reqs, &self.client);
+        let (client, prepared) = (&mut self.client, &mut self.prepared);
+        let mut plan = extended::plan(&reqs, client, prepared, false, &acts, false);
         plan.tag_executes(sets);
         plan
     }

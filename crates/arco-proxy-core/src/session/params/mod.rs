@@ -80,9 +80,9 @@ mod client;
 mod startup;
 mod state;
 
-pub(crate) use classify::{Effect, classify_bytes};
+pub(crate) use classify::{Act, Effect, classify_bytes};
 pub use classify::{SetStmt, classify};
-pub(crate) use client::SessionParams;
+pub(crate) use client::{SessionParams, Tags};
 pub(crate) use startup::startup_state;
 pub use state::{ParamState, ServerSession};
 
@@ -95,8 +95,8 @@ pub const MAX_PARAM_BYTES: usize = 64 * 1024;
 /// Changes held in one transaction, and at most [`MAX_PARAM_BYTES`] of names and values, those they were seen to give
 /// included; as many are kept of one batch. Beyond either, what the transaction changes is not known.
 const MAX_HELD: usize = 1024;
-/// Portals of `SET`s remembered per session until the transaction ends, with at most [`MAX_PARAM_BYTES`] of their names and
-/// statements. A `SET` run through another one counts as `Unreadable`.
+/// Portals of `SET`s and of statements with an [`Act`] remembered per session until the transaction ends, with at most
+/// [`MAX_PARAM_BYTES`] of their names and statements. A `SET` run through another one counts as `Unreadable`.
 const MAX_PORTALS: usize = 1024;
 /// PostgreSQL cuts the name of a portal to this length. A longer one is not remembered.
 const MAX_PORTAL_NAME: usize = 63;

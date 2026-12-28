@@ -66,13 +66,33 @@ impl fmt::Debug for SetStmt {
     }
 }
 
-/// What a statement does to the session's parameters: read once, and kept with the text of a stored one.
+/// What running a statement does to what the messages after it find, if it succeeds.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Act {
+    #[default]
+    Other,
+    /// `DISCARD ALL` or `DEALLOCATE ALL`: no prepared statement is left.
+    ClearsStatements,
+}
+
+impl Act {
+    pub(crate) fn of(sql: &[u8]) -> Self {
+        if statements::clears_all(sql) {
+            Self::ClearsStatements
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// What a statement does to the session: read once, and kept with the text of a stored one.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Effect {
     /// If it is a `SET` or `RESET`.
     pub(super) set: Option<Arc<SetStmt>>,
     /// Preparing or binding it may run a function.
     pub(super) mixes: bool,
+    pub(crate) act: Act,
 }
 
 impl Effect {
@@ -81,6 +101,7 @@ impl Effect {
         Self {
             mixes: !tracks(set.as_ref()) && !is_begin(sql),
             set: set.map(SetStmt::record),
+            act: Act::of(sql),
         }
     }
 

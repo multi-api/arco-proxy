@@ -342,7 +342,7 @@ fn what_a_transaction_keeps_of_its_sets_is_bounded() {
 }
 
 /// Batches of messages that take far more than their bytes.
-const BATCHES: [&str; 20] = [
+const BATCHES: [&str; 22] = [
     "Executes",
     "statements",
     "SET statements",
@@ -363,6 +363,8 @@ const BATCHES: [&str; 20] = [
     "short statements of the same batch",
     "rows of one statement",
     "rows of one statement, in 24,000 pairs",
+    "statements cleared and used again",
+    "statements cleared by an unnamed one",
 ];
 
 fn parse_named(name: &str, sql: &str) -> Message {
@@ -451,6 +453,19 @@ fn one_batch_of(kind: &str) -> Vec<Message> {
         "statements closed and parsed again" => round(&long_text, true),
         "short statements of the same batch" => round(&|i| format!("select {i}"), false),
         "rows of one statement" => rows(MANY),
+        "statements cleared and used again" => {
+            let one = |i| {
+                let clear = parse_named("d", "deallocate all");
+                let new = parse_named("s", &format!("select {i}"));
+                [new, clear, bind_named("d"), execute()]
+            };
+            (0..MANY).flat_map(one).collect()
+        }
+        "statements cleared by an unnamed one" => {
+            let clear = [parse_named("", "deallocate all"), bind_named("")];
+            let one = |i: usize| [parse_named("s", &i.to_string()), execute()];
+            clear.into_iter().chain((0..MANY).flat_map(one)).collect()
+        }
         _ => rows(24_000),
     }
 }

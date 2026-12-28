@@ -20,7 +20,9 @@
 //!
 //! After an error the server skips every message up to `Sync`; [`Replies`] does the same with the slots, so no
 //! synthesised reply follows a failure. Changes to the statement maps are made while planning (later messages of
-//! the batch depend on them) and carry undo records: a slot that fails or is skipped is undone, in reverse order.
+//! the batch depend on them) and carry undo records: a slot that fails or is skipped is undone, in reverse order. That
+//! holds for an `Execute` too: after a `DISCARD ALL` or `DEALLOCATE ALL` the rest of the batch is planned for a client and
+//! a connection without statements, as the server will find them ([`Act`](super::params::Act)).
 //!
 //! The server sends buffered replies only at `Sync`, `Flush` or the end of a simple `Query`, so replies are waited
 //! for only while one of those is outstanding ([`Replies::awaiting`]). After a COPY FROM STDIN fed by the client the
@@ -49,7 +51,7 @@ pub(crate) use plan::{
 };
 pub(crate) use replies::{Event, Replies, shown};
 pub(crate) use request::{
-    Request, answer_locally, decode, detached, memory_cost, parse_any, query_text,
+    PlanCost, Request, answer_locally, decode, detached, memory_cost, parse_any, query_text,
     repreparing_cost, unanswered_cost,
 };
 
@@ -59,6 +61,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::{Message, error_response, ready_for_query};
+    use crate::session::params::{ParamState, SessionParams};
     use crate::session::statements::{ClientStatements, ParseBody, ServerStatements, StatementKey};
 
     pub(super) fn m(tag: u8, payload: &[u8]) -> Message {
@@ -177,6 +180,7 @@ mod tests {
 
     pub(super) struct World {
         pub(super) failed_tx: bool,
+        pub(super) params: SessionParams,
         pub(super) client: ClientStatements,
         pub(super) server: ServerStatements,
         pub(super) replies: Replies,
@@ -189,6 +193,7 @@ mod tests {
         pub(super) fn new(capacity: usize) -> Self {
             Self {
                 failed_tx: false,
+                params: SessionParams::new(ParamState::default()),
                 client: ClientStatements::new(),
                 server: ServerStatements::new(capacity),
                 replies: Replies::default(),
@@ -200,11 +205,13 @@ mod tests {
         /// Plans `msgs`, returns what goes to the server.
         pub(super) fn send(&mut self, msgs: Vec<Message>) -> Vec<(char, String)> {
             let reqs: Vec<Request> = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
+            let tags = self.params.tag_batch(&reqs, &self.client);
             let plan = plan(
                 &reqs,
                 &mut self.client,
                 &mut self.server,
                 self.failed_tx,
+                &tags.acts,
                 self.arm,
             );
             if self.arm {

@@ -11,7 +11,7 @@ use crate::server::{Outgoing, ServerConn, ServerError, WritePos};
 
 use super::error::SessionError;
 use super::extended::{Event, Plan, Request, memory_cost};
-use super::params::SetStmt;
+use super::params::{Act, SetStmt, Tags};
 use super::simple::clears_statements;
 use super::statements::StatementId;
 use super::stream::Incoming;
@@ -26,6 +26,7 @@ pub(super) struct Retry {
     reqs: Vec<Request>,
     /// What each `Execute` does to session parameters.
     sets: Vec<Option<Arc<SetStmt>>>,
+    acts: Vec<Act>,
     /// Shared with [`Session::exchange`], which holds the messages as well until they are written: the bytes are given
     /// back when both are done.
     memory: Option<Arc<Reservation>>,
@@ -185,7 +186,8 @@ where
         let mut unanswered = extended::unanswered_cost(&reqs);
         if reqs.len() > LONG_BATCH {
             let cache = self.shared.smallest_cache.load(Ordering::Relaxed);
-            let more = extended::repreparing_cost(&reqs, &self.statements, cache);
+            let clears = self.params.may_clear_statements();
+            let more = extended::repreparing_cost(&reqs, &self.statements, cache, clears);
             unanswered += more.unanswered;
             let more = match self.shared.reserve(self.pool.counters(), more.all) {
                 Ok(more) => more,
@@ -225,13 +227,14 @@ where
         }
         let conn = self.checkout.as_mut().expect("checked out above");
         let failed_tx = conn.tx_status() == b'E';
-        let sets = self.params.tag_batch(&reqs, &self.statements);
+        let Tags { sets, acts } = self.params.tag_batch(&reqs, &self.statements);
         let may_repeat = fresh && extended::repeatable(&reqs);
         let mut plan = extended::plan(
             &reqs,
             &mut self.statements,
             conn.statements_mut(),
             failed_tx,
+            &acts,
             may_repeat,
         );
         if let Some(mut owed) = owed {
@@ -258,6 +261,7 @@ where
         self.retry = Some(Retry {
             reqs,
             sets,
+            acts,
             memory: memory.clone(),
             start: self.out.len(),
             stale: None,
@@ -282,6 +286,7 @@ where
         let Retry {
             reqs,
             sets,
+            acts,
             memory,
             start,
             stale,
@@ -315,6 +320,7 @@ where
             &mut self.statements,
             conn.statements_mut(),
             false,
+            &acts,
             false,
         );
         plan.tag_executes(sets);
@@ -481,7 +487,9 @@ where
                 return Ok(false);
             }
         }
-        if clears_statements(&msg) {
+        // Planned, they are gone already, and what the batch prepares after it is there. Not planned for: the text behind
+        // the portal is not known, or it is a simple Query, which ends its batch.
+        if clears_statements(&msg) && !self.replies.head_clears() {
             self.statements.clear();
             conn.statements_mut().clear();
         }

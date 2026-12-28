@@ -10,12 +10,12 @@ use crate::protocol::{Message, close_complete, ready_for_query};
 #[cfg(doc)]
 use crate::server::Outgoing;
 use crate::server::{BY_REFERENCE, SHARED_TEXT};
-use crate::session::params::{Effect, SetStmt};
+use crate::session::params::{Act, Effect, SetStmt};
 #[cfg(doc)]
 use crate::session::startup::MAX_SHOWN_NAME;
 use crate::session::statements::{
-    ClientStatements, ParseBody, STATEMENT_OVERHEAD, StatementId, StatementKey, kept_cost,
-    split_cstr,
+    ClientStatements, ParseBody, STATEMENT_OVERHEAD, ServerStatements, StatementId, StatementKey,
+    kept_cost, split_cstr,
 };
 
 /// A decoded frontend message of a batch.
@@ -98,6 +98,7 @@ pub(crate) fn memory_cost(msg: &Message) -> usize {
     const RECORDS: usize = 2 * (size_of::<Message>() + size_of::<Bytes>())
         + size_of::<Request>()
         + size_of::<Option<Arc<SetStmt>>>()
+        + 2 * size_of::<Act>()
         + ALLOCATION
         + REPLY_COST;
     let len = msg.payload.len();
@@ -132,6 +133,15 @@ const PREPARE_HELD: usize = 2 * (REPLY_COST + ALLOCATION + 2 * size_of::<Undo>()
 /// A message answered with an error of the proxy: what makes the server fail there, and the error.
 const FAILURE_COST: usize = 256 + ERROR_COST;
 
+/// A `DISCARD ALL` that had something to clear: how to undo it, with the tables of the statements that were there.
+const CLEAR_COST: usize = 2 * size_of::<Undo>()
+    + size_of::<ClientStatements>()
+    + size_of::<ServerStatements>()
+    + 3 * ALLOCATION
+    + SMALL_TABLES;
+/// The tables of a client and a connection with one statement each. What more of them take is counted with the statements.
+const SMALL_TABLES: usize = 768;
+
 /// The part of the [`memory_cost`] of a batch that is held until it is answered, however long that takes. The room for its
 /// named statements comes on top.
 pub(crate) fn unanswered_cost(reqs: &[Request]) -> usize {
@@ -155,12 +165,17 @@ pub(crate) struct PlanCost {
 /// The [`PlanCost`] of the `Parse`s, `Bind`s and `Describe`s of named statements. Those of a name that is in use, or of none,
 /// are answered with an error. If the connection lacks the statement, it is prepared first, and another closed for it. A
 /// connection keeps the `cache` statements it used last, so one batch prepares each of its statements at most once, unless
-/// there are more: then it can happen at every message.
+/// there are more, or something in the batch clears them all: then it can happen at every message. `clears`: a statement or
+/// portal of an earlier batch may do that.
 pub(crate) fn repreparing_cost(
     reqs: &[Request],
     client: &ClientStatements,
     cache: usize,
+    clears: bool,
 ) -> PlanCost {
+    if clears || reqs.iter().any(|r| clears_statements(r, client)) {
+        return clearing_cost(reqs);
+    }
     // The names this batch changes.
     let mut names: HashMap<&[u8], Option<StatementId>> = HashMap::new();
     let mut used: HashSet<StatementId> = HashSet::new();
@@ -206,6 +221,40 @@ pub(crate) fn repreparing_cost(
     PlanCost {
         all: prepared * PREPARE_COST + failures * FAILURE_COST,
         unanswered: prepared * PREPARE_HELD + failures * ERROR_COST,
+    }
+}
+
+/// Whether the message brings a statement that clears all statements, or binds one the client has.
+fn clears_statements(r: &Request, client: &ClientStatements) -> bool {
+    let act = match r {
+        Request::Parse { body, .. } => match body.effect() {
+            Some(effect) => effect.act,
+            None => Act::of(body.query()),
+        },
+        Request::Bind { stmt, .. } => client.effect(stmt).map_or(Act::Other, |e| e.act),
+        _ => Act::Other,
+    };
+    act == Act::ClearsStatements
+}
+
+/// [`repreparing_cost`] of a batch that clears the statements on its way, not looked at closely: every message that names
+/// one prepares it again or fails, and only an `Execute` with such a message before it finds something to clear, except for
+/// the first.
+fn clearing_cost(reqs: &[Request]) -> PlanCost {
+    let names = |r: &&Request| match r {
+        Request::Parse { name, .. }
+        | Request::Bind { stmt: name, .. }
+        | Request::Describe {
+            kind: b'S', name, ..
+        } => !name.is_empty(),
+        _ => false,
+    };
+    let uses = reqs.iter().filter(names).count();
+    let executes = reqs.iter().filter(|r| matches!(r, Request::Execute(_)));
+    let clears = executes.count().min(uses + 1) * CLEAR_COST;
+    PlanCost {
+        all: uses * PREPARE_COST.max(FAILURE_COST) + clears,
+        unanswered: uses * PREPARE_HELD.max(ERROR_COST) + clears,
     }
 }
 

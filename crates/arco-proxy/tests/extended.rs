@@ -1219,6 +1219,204 @@ async fn named_rollback_in_failed_transaction_works() {
     r.query("ROLLBACK").await;
 }
 
+/// Runs the statement `name` once from the unnamed portal, prepared first with the text `sql`.
+fn run(name: &str, sql: &str) -> Vec<Frame> {
+    let mut frames = vec![parse(name, sql, &[])];
+    frames.extend(run_again(name));
+    frames
+}
+
+fn run_again(name: &str) -> Vec<Frame> {
+    vec![bind("", name, &[]), execute("", 0)]
+}
+
+/// (tag, payload) of every message. Of an error only the code and the text: the proxy's own have no source line.
+fn seen(msgs: &[arco_proxy_core::protocol::Message]) -> Vec<(char, String)> {
+    let shown = |m: &arco_proxy_core::protocol::Message| match m.tag {
+        b'E' => format!("{:?}", error_fields(m)),
+        _ => String::from_utf8_lossy(&m.payload).into_owned(),
+    };
+    msgs.iter().map(|m| (m.tag as char, shown(m))).collect()
+}
+
+/// Sends `batches`, each with a Sync after it, to PostgreSQL and through the proxy, whose only server connection has the
+/// texts of [`KNOWN`] already. The replies must be the same. Returns their tags, batch by batch.
+async fn same_as_direct(env: &Env, what: &str, batches: &[Vec<Frame>]) -> Vec<String> {
+    let mut other = env.raw().await;
+    for (i, sql) in KNOWN.iter().enumerate() {
+        let r = other
+            .exchange(&[parse(&format!("k{i}"), sql, &[]), sync()])
+            .await;
+        assert_eq!(tags(&r), "1Z", "{what}: {sql}");
+    }
+    let (mut proxied, mut direct) = (env.raw().await, env.direct().await);
+    let mut all = Vec::new();
+    for (i, batch) in batches.iter().enumerate() {
+        let mut batch = batch.clone();
+        batch.push(sync());
+        let want = direct.exchange(&batch).await;
+        let got = proxied.exchange(&batch).await;
+        assert_eq!(seen(&got), seen(&want), "{what}: batch {i}");
+        all.push(tags(&want));
+    }
+    // What the connection has is what the proxy believes it has: the other client's statements still run.
+    for (i, sql) in KNOWN
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.contains("select"))
+    {
+        let r = other.exchange(&bind_exec(&format!("k{i}"), &[])).await;
+        assert_eq!(tags(&r), "2DCZ", "{what}: {sql} of another client");
+    }
+    all
+}
+
+const KNOWN: [&str; 9] = [
+    "select 1",
+    "select 2",
+    "discard all",
+    "deallocate all",
+    "rollback",
+    "rollback and chain",
+    "commit",
+    "rollback to savepoint a",
+    "begin",
+];
+
+/// What a batch prepares after its `DISCARD ALL` or `DEALLOCATE ALL` stays, and what it prepared before is gone.
+#[tokio::test]
+async fn a_statement_parsed_after_discard_all_stays() {
+    let Some(env) = setup_sized("afterdiscard", "", 1).await else {
+        return;
+    };
+    for all in [
+        "discard all",
+        "deallocate all",
+        "/* c */ DEALLOCATE prepare ALL;",
+    ] {
+        for text in ["select 22", "select 2"] {
+            let batch = [run("s1", all), run("s2", text)].concat();
+            let r = same_as_direct(&env, all, &[batch, run_again("s2"), run_again("s1")]).await;
+            assert_eq!(r, ["12C12DCZ", "2DCZ", "EZ"], "{all}");
+        }
+        // The statement comes from the unnamed one.
+        let batch = [run("", all), run("s2", "select 2")].concat();
+        same_as_direct(&env, all, &[batch, run_again("s2")]).await;
+        // A name of before is free again, also for another text.
+        let batches = [
+            vec![parse("s2", "select 1", &[]), parse("old", "select 1", &[])],
+            [run("s1", all), run("s2", "select 2")].concat(),
+            run_again("s2"),
+            run_again("old"),
+        ];
+        let r = same_as_direct(&env, all, &batches).await;
+        assert_eq!(r, ["11Z", "12C12DCZ", "2DCZ", "EZ"], "{all}");
+        // An error afterwards takes back what it skips, not what ran.
+        let batches = [
+            vec![parse("old", "select 1", &[])],
+            [
+                run("s1", all),
+                run("s2", "select 2"),
+                run("bad", "select 1/0"),
+                run("s3", "select 1"),
+            ]
+            .concat(),
+            run_again("s2"),
+            run_again("s3"),
+            run_again("old"),
+        ];
+        same_as_direct(&env, all, &batches).await;
+    }
+    // Within a transaction, from a portal that an earlier batch bound.
+    let batches = [
+        run("b", "begin"),
+        vec![
+            parse("d", "deallocate all", &[]),
+            parse("s1", "select 1", &[]),
+            bind("p", "d", &[]),
+        ],
+        [vec![execute("p", 0)], run("s2", "select 2")].concat(),
+        run_again("s2"),
+        run_again("s1"),
+        run("r", "rollback"),
+        run_again("s2"),
+        run_again("s1"),
+    ];
+    let r = same_as_direct(&env, "a portal", &batches).await;
+    assert_eq!(r[2], "C12DCZ");
+}
+
+/// The texts the server connection had before a `DISCARD ALL` are prepared again after it, in the same batch.
+#[tokio::test]
+async fn discard_all_twice_in_a_batch_prepares_again() {
+    let Some(env) = setup_sized("discardtwice", "", 1).await else {
+        return;
+    };
+    for all in ["discard all", "deallocate all"] {
+        let batch = [
+            run("s1", all),
+            run("s2", all),
+            run("s3", "select 1"),
+            run("s4", all),
+            run("s5", "select 1"),
+        ]
+        .concat();
+        let batches = [batch, run_again("s5"), run_again("s3"), run_again("s1")];
+        let r = same_as_direct(&env, all, &batches).await;
+        // After a query a `DISCARD ALL` is refused, within the batch as in a block.
+        let want = match all {
+            "discard all" => ["12C12C12DC12EZ", "EZ", "2DCZ", "EZ"],
+            _ => ["12C12C12DC12C12DCZ", "2DCZ", "EZ", "EZ"],
+        };
+        assert_eq!(r, want, "{all}");
+    }
+}
+
+/// PostgreSQL refuses `DISCARD ALL` in a transaction block and discards nothing. One that an error skips, or that is the
+/// victim of a failed block, discards nothing either.
+#[tokio::test]
+async fn a_discard_all_that_fails_forgets_nothing() {
+    let Some(env) = setup_sized("discardfails", "", 1).await else {
+        return;
+    };
+    let prepare = || vec![parse("s1", "select 1", &[]), parse("s2", "select 22", &[])];
+    let after = || [run("d", "discard all"), run("s3", "select 2")].concat();
+    let left = || [run_again("s1"), run_again("s2")].concat();
+    let cases: [(&str, Vec<Vec<Frame>>); 4] = [
+        (
+            "in a block",
+            vec![prepare(), run("b", "begin"), after(), run("r", "rollback")],
+        ),
+        (
+            "in the block of the batch",
+            vec![
+                prepare(),
+                [run("b", "begin"), after()].concat(),
+                run("r", "rollback"),
+            ],
+        ),
+        (
+            "skipped",
+            vec![prepare(), [run("bad", "select 1/0"), after()].concat()],
+        ),
+        (
+            "in a failed block",
+            vec![
+                prepare(),
+                run("b", "begin"),
+                run("bad", "select 1/0"),
+                run("d", "deallocate all"),
+                run("r", "rollback"),
+            ],
+        ),
+    ];
+    for (what, mut batches) in cases {
+        batches.extend([left(), run_again("s3")]);
+        let r = same_as_direct(&env, what, &batches).await;
+        assert_eq!(r[r.len() - 2..], ["2DC2DCZ", "EZ"], "{what}");
+    }
+}
+
 /// Every DataRow of `msgs`, all columns as text (`NULL` for null).
 fn rows(msgs: &[arco_proxy_core::protocol::Message]) -> Vec<Vec<String>> {
     msgs.iter()

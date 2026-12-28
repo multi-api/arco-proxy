@@ -119,6 +119,22 @@ pub fn parse_deallocate(sql: &[u8]) -> Option<Deallocate> {
         .then_some(what)
 }
 
+/// Whether statement text is a `DISCARD ALL` or `DEALLOCATE [PREPARE] ALL`, after which the server has no prepared
+/// statement left. Comments are skipped.
+pub(crate) fn clears_all(sql: &[u8]) -> bool {
+    let mut toks = Lexer::new(sql, false).filter(|t| !matches!(t, Ok(t) if t.kind == Tok::Comment));
+    let mut next = || toks.next()?.ok();
+    let all = match next() {
+        Some(t) if t.is("discard") => next(),
+        Some(t) if t.is("deallocate") => next().and_then(|t| match t.is("prepare") {
+            true => next(),
+            false => Some(t),
+        }),
+        _ => return false,
+    };
+    all.is_some_and(|t| t.is("all")) && toks.all(|t| t.is_ok_and(|t| t.kind == Tok::Semi))
+}
+
 /// The length of [`StatementId::server_name`].
 const SERVER_NAME_LEN: usize = 21;
 
@@ -269,6 +285,32 @@ mod tests {
             "DISCARD ALL",
         ] {
             assert_eq!(p(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn statements_that_clear_all_are_recognised() {
+        for sql in [
+            "discard all",
+            "/* c */ DISCARD -- c\n ALL ; ; -- c",
+            "DEALLOCATE ALL",
+            "deallocate /* c */ prepare all;",
+        ] {
+            assert!(clears_all(sql.as_bytes()), "{sql}");
+        }
+        for sql in [
+            "",
+            "discard",
+            "discard plans",
+            "discard temp",
+            "deallocate prepare",
+            "deallocate alls",
+            "deallocate \"all\"",
+            "discard all; select 1",
+            "discard all /* open",
+            "select 'discard all'",
+        ] {
+            assert!(!clears_all(sql.as_bytes()), "{sql}");
         }
     }
 

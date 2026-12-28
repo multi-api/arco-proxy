@@ -19,10 +19,10 @@ pub use maps::{
     ServerStatements, StatementId, StatementKey, Stored,
 };
 pub(crate) use maps::{STATEMENT_OVERHEAD, kept_cost};
-pub(crate) use names::MAX_NAME_BYTES;
 pub use names::{
     Deallocate, is_server_name, is_transaction_exit, parse_deallocate, touches_server_names,
 };
+pub(crate) use names::{MAX_NAME_BYTES, clears_all};
 pub(crate) use rewrite::split_cstr;
 pub use rewrite::{rewrite_bind, rewrite_bind_parts, rewrite_describe, rewrite_parse};
 
