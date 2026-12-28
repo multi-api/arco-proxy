@@ -1,6 +1,7 @@
 //! Core library of arco-proxy, a PostgreSQL connection pooler.
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod auth;
 pub mod cancel;
 pub mod config;

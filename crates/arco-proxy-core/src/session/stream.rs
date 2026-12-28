@@ -184,6 +184,18 @@ impl FrontendReader {
         }
     }
 
+    /// Reads ahead until the peer closes the connection or it fails. Past `max` bytes it stops reading, and then never
+    /// returns. Cancel-safe: what was read is there for [`Self::read`].
+    pub(crate) async fn until_closed<R: AsyncRead + Unpin>(&mut self, r: &mut R, max: usize) {
+        while self.buf.len() <= max {
+            self.buf.reserve(HEADER_READ);
+            if !matches!(r.read_buf(&mut self.buf).await, Ok(n) if n > 0) {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+
     /// Reads some bytes into the buffer. `false`: a clean end of stream.
     async fn fill<R: AsyncRead + Unpin>(&mut self, r: &mut R) -> Result<bool, CodecError> {
         let want = match self.announced_len() {
@@ -312,6 +324,29 @@ mod tests {
         tx.write_all(&bytes[7..]).await.unwrap();
         let m = r.read(&mut rx, 1024).await.unwrap().unwrap();
         assert_eq!(&m.payload[..], b"select 42\0");
+    }
+
+    #[tokio::test]
+    async fn reading_ahead_notices_the_end_and_loses_nothing() {
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        let mut r = FrontendReader::new();
+        let mut bytes = frame(b'Q', b"select 1\0");
+        bytes.extend(frame(b'S', b""));
+        tx.write_all(&bytes).await.unwrap();
+        let open = Duration::from_millis(20);
+        let ahead = tokio::time::timeout(open, r.until_closed(&mut rx, 1024)).await;
+        assert!(ahead.is_err(), "still open");
+        assert_eq!(r.read(&mut rx, 1024).await.unwrap().unwrap().tag, b'Q');
+        tx.write_all(&bytes).await.unwrap();
+        // It reads no more than it is allowed to, by one read at most.
+        let ahead = tokio::time::timeout(open, r.until_closed(&mut rx, 4)).await;
+        assert!(ahead.is_err());
+        drop(tx);
+        r.until_closed(&mut rx, 1024).await;
+        for tag in *b"SQS" {
+            assert_eq!(r.read(&mut rx, 1024).await.unwrap().unwrap().tag, tag);
+        }
+        assert!(r.read(&mut rx, 1024).await.unwrap().is_none());
     }
 
     #[tokio::test(start_paused = true)]

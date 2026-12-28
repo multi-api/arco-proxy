@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use super::limiter::Verdict;
+use super::limiter::{LoginAttempt, Verdict};
 use super::stream::{ClientStream, FrontendReader};
 use super::{Place, SessionError, Shared, Unauthenticated};
 use crate::auth::{AuthError, ScramServer, ScramVerifier};
@@ -38,8 +38,8 @@ pub(super) struct Login<S, C: Connector> {
     pub place: Place,
 }
 
-pub(super) async fn write_flush<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut ClientStream<S>,
+pub(crate) async fn write_flush<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     bytes: &[u8],
 ) -> Result<(), SessionError> {
     stream.write_all(bytes).await?;
@@ -48,8 +48,8 @@ pub(super) async fn write_flush<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Sends a FATAL error (best effort) and returns `err`.
-async fn refuse<S: AsyncRead + AsyncWrite + Unpin, T>(
-    stream: &mut ClientStream<S>,
+async fn refuse<S: AsyncWrite + Unpin, T>(
+    stream: &mut S,
     sqlstate: &str,
     message: &str,
     err: SessionError,
@@ -58,7 +58,7 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin, T>(
     Err(err)
 }
 
-fn auth_request(out: &mut BytesMut, code: i32, data: &[u8]) {
+pub(crate) fn auth_request(out: &mut BytesMut, code: i32, data: &[u8]) {
     let mut p = Vec::with_capacity(4 + data.len());
     p.extend_from_slice(&code.to_be_bytes());
     p.extend_from_slice(data);
@@ -78,9 +78,7 @@ pub(super) fn truncate(s: &str, max: usize) -> &str {
 }
 
 /// At `max_clients`: the same answer before any SCRAM work and after a valid proof.
-async fn too_many_clients<S: AsyncRead + AsyncWrite + Unpin, T>(
-    stream: &mut ClientStream<S>,
-) -> Result<T, SessionError> {
+async fn too_many_clients<S: AsyncWrite + Unpin, T>(stream: &mut S) -> Result<T, SessionError> {
     const MESSAGE: &str = "too many clients";
     refuse(stream, "53300", MESSAGE, SessionError::Refused(MESSAGE)).await
 }
@@ -158,22 +156,8 @@ where
     drop(config);
 
     let minor = version & 0xFFFF;
-    let unknown_options: Vec<&str> = params
-        .iter()
-        .map(|(k, _)| k.as_str())
-        .filter(|k| k.starts_with("_pq_."))
-        .collect();
     let mut out = BytesMut::new();
-    if minor > NEWEST_MINOR || !unknown_options.is_empty() {
-        let mut p = Vec::new();
-        p.put_u32(minor.min(NEWEST_MINOR));
-        p.put_u32(unknown_options.len() as u32);
-        for o in &unknown_options {
-            p.extend_from_slice(o.as_bytes());
-            p.push(0);
-        }
-        write_message(&mut out, b'v', &p);
-    }
+    negotiate(&mut out, version, &params);
     let key_len = if minor >= NEWEST_MINOR {
         KEY_LEN_3_2
     } else {
@@ -233,40 +217,7 @@ where
         }
     };
     let mut reader = FrontendReader::new();
-    let mut scram = ScramServer::new(&verifier);
-
-    let mut mechanisms = SCRAM_MECHANISM.as_bytes().to_vec();
-    mechanisms.extend_from_slice(b"\0\0");
-    auth_request(&mut out, 10, &mechanisms);
-    write_flush(&mut stream, &out).await?;
-    out.clear();
-
-    // An attempt that ends before server-first records nothing.
-    let msg = read_password_message(&mut stream, &mut reader).await?;
-    let Some((mechanism, client_first)) = parse_sasl_initial(&msg) else {
-        return sasl_violation(&mut stream).await;
-    };
-    if mechanism != SCRAM_MECHANISM {
-        return sasl_violation(&mut stream).await;
-    }
-    let server_first = match scram.handle_client_first(client_first) {
-        Ok(m) => m,
-        Err(_) => return sasl_violation(&mut stream).await,
-    };
-    // The salt is about to be disclosed: from here, anything but success is a failure (also when abandoned).
-    attempt.disclosed();
-    auth_request(&mut out, 11, &server_first);
-    write_flush(&mut stream, &out).await?;
-    out.clear();
-
-    let msg = read_password_message(&mut stream, &mut reader).await?;
-    let server_final = match scram.handle_client_final(&msg) {
-        Ok(m) => Some(m),
-        Err(AuthError::BadProof) => None,
-        // A malformed client-final after the salt was sent: the attempt is dropped without a verdict, which records a
-        // failure.
-        Err(_) => return sasl_violation(&mut stream).await,
-    };
+    let server_final = prove(&mut stream, &mut reader, &mut out, &verifier, &mut attempt).await?;
     // The pool may have been removed or its password changed since the salt was sent. Neither has a grace period, so a
     // proof of the old password is as wrong as any, and a removed pool is unknown.
     let pool = pool.filter(|p| !p.is_retired());
@@ -320,9 +271,72 @@ where
     }
 }
 
-async fn sasl_violation<S: AsyncRead + AsyncWrite + Unpin, T>(
-    stream: &mut ClientStream<S>,
-) -> Result<T, SessionError> {
+/// `NegotiateProtocolVersion`, if the client asked for a newer protocol or an option the proxy does not know.
+pub(crate) fn negotiate(out: &mut BytesMut, version: u32, params: &[(String, String)]) {
+    let minor = version & 0xFFFF;
+    let unknown_options: Vec<&str> = params
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| k.starts_with("_pq_."))
+        .collect();
+    if minor > NEWEST_MINOR || !unknown_options.is_empty() {
+        let mut p = Vec::new();
+        p.put_u32(minor.min(NEWEST_MINOR));
+        p.put_u32(unknown_options.len() as u32);
+        for o in &unknown_options {
+            p.extend_from_slice(o.as_bytes());
+            p.push(0);
+        }
+        write_message(out, b'v', &p);
+    }
+}
+
+/// The SCRAM-SHA-256 exchange, up to the client's proof. Returns server-final, to be sent if the login is accepted, or
+/// `None` if the proof is wrong. The verdict is the caller's to give, with `attempt`. What `out` holds is sent first.
+pub(crate) async fn prove<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    reader: &mut FrontendReader,
+    out: &mut BytesMut,
+    verifier: &ScramVerifier,
+    attempt: &mut LoginAttempt<'_>,
+) -> Result<Option<Vec<u8>>, SessionError> {
+    let mut scram = ScramServer::new(verifier);
+
+    let mut mechanisms = SCRAM_MECHANISM.as_bytes().to_vec();
+    mechanisms.extend_from_slice(b"\0\0");
+    auth_request(out, 10, &mechanisms);
+    write_flush(stream, out).await?;
+    out.clear();
+
+    // An attempt that ends before server-first records nothing.
+    let msg = read_password_message(stream, reader).await?;
+    let Some((mechanism, client_first)) = parse_sasl_initial(&msg) else {
+        return sasl_violation(stream).await;
+    };
+    if mechanism != SCRAM_MECHANISM {
+        return sasl_violation(stream).await;
+    }
+    let server_first = match scram.handle_client_first(client_first) {
+        Ok(m) => m,
+        Err(_) => return sasl_violation(stream).await,
+    };
+    // The salt is about to be disclosed: from here, anything but success is a failure (also when abandoned).
+    attempt.disclosed();
+    auth_request(out, 11, &server_first);
+    write_flush(stream, out).await?;
+    out.clear();
+
+    let msg = read_password_message(stream, reader).await?;
+    match scram.handle_client_final(&msg) {
+        Ok(m) => Ok(Some(m)),
+        Err(AuthError::BadProof) => Ok(None),
+        // A malformed client-final after the salt was sent: the attempt is dropped without a verdict, which records a
+        // failure.
+        Err(_) => sasl_violation(stream).await,
+    }
+}
+
+async fn sasl_violation<S: AsyncWrite + Unpin, T>(stream: &mut S) -> Result<T, SessionError> {
     refuse(
         stream,
         "08P01",
@@ -334,7 +348,7 @@ async fn sasl_violation<S: AsyncRead + AsyncWrite + Unpin, T>(
 
 /// Reads one PasswordMessage (`p`), the only message type allowed during authentication.
 async fn read_password_message<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut ClientStream<S>,
+    stream: &mut S,
     reader: &mut FrontendReader,
 ) -> Result<bytes::Bytes, SessionError> {
     match reader.read(stream, MAX_AUTH_MESSAGE).await? {

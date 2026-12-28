@@ -326,11 +326,13 @@ fn bad_duration(name: &str) -> ConfigError {
     )
 }
 
-/// `unix:<path>` or a socket address.
+/// `unix:<absolute path>` or a socket address.
 fn parse_admin_listen(s: &str) -> Option<AdminListen> {
     match s.strip_prefix("unix:") {
-        Some("") => None,
-        Some(path) => Some(AdminListen::Unix(path.into())),
+        // Where a relative one is depends on where the proxy was started.
+        Some(path) => Path::new(path)
+            .is_absolute()
+            .then(|| AdminListen::Unix(path.into())),
         None => s.parse().ok().map(AdminListen::Tcp),
     }
 }
@@ -734,7 +736,7 @@ pool_size = 20
         assert!(!http.status_page);
 
         let t = format!(
-            "{SPEC}\n[admin]\nlisten = \"[::1]:6432\"\n[http]\nlisten = \"127.0.0.1:9187\"\n"
+            "{SPEC}\n[admin]\nlisten = \"[::1]:6432\"\npassword = {{ value = \"x\" }}\n[http]\nlisten = \"127.0.0.1:9187\"\n"
         );
         let c = parse(&t, &no_env).unwrap();
         let admin = c.admin.unwrap();
@@ -742,10 +744,37 @@ pool_size = 20
             admin.listen,
             AdminListen::Tcp("[::1]:6432".parse().unwrap())
         );
-        assert!(admin.password.is_none());
         let http = c.http.unwrap();
         assert!(http.password.is_none());
         assert!(http.status_page);
+    }
+
+    #[test]
+    fn the_console_must_be_local_and_closed() {
+        let load = |admin: &str| parse(&format!("{SPEC}\n[admin]\n{admin}\n"), &no_env);
+        let refused = |admin: &str| {
+            let e = load(admin).unwrap_err();
+            (e.reason(), e.field().map(str::to_string))
+        };
+        let at = |field: &str| Some(field.to_string());
+        for relative in ["unix:admin.sock", "unix:./admin.sock", "unix:"] {
+            let listen = format!("listen = \"{relative}\"");
+            assert_eq!(refused(&listen), ("invalid_setting", at("admin.listen")));
+        }
+        for empty in ["unix:/run/admin.sock", "127.0.0.1:6432"] {
+            let admin = format!("listen = \"{empty}\"\npassword = {{ value = \"\" }}");
+            assert_eq!(refused(&admin), ("password", at("admin.password")));
+        }
+        for tcp in ["127.0.0.1:6432", "[::1]:6432"] {
+            let listen = format!("listen = \"{tcp}\"");
+            let needs = ("admin_needs_password", at("admin.password"));
+            assert_eq!(refused(&listen), needs);
+        }
+        let public = "listen = \"0.0.0.0:6432\"\npassword = { value = \"x\" }";
+        assert_eq!(refused(public).0, "admin_not_local");
+        // The permissions of the file are the door.
+        let c = load("listen = \"unix:/run/admin.sock\"").unwrap();
+        assert!(c.admin.unwrap().password.is_none());
     }
 
     #[test]

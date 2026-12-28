@@ -52,6 +52,8 @@ mod stream;
 
 pub use events::config_rejected as log_config_rejected;
 pub use limiter::{AuthLimiter, LoginAttempt, Verdict};
+pub(crate) use startup::{auth_request, negotiate, prove, write_flush};
+pub(crate) use stream::FrontendReader;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -72,6 +74,7 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use zeroize::Zeroizing;
 
+use crate::admin;
 use crate::cancel::{CancelKey, CancelRegistry};
 use crate::config::{ClientTls, Config, ConfigDiff, ConfigError};
 use crate::memory::{Budget, OUT_OF_MEMORY, Reservation};
@@ -88,7 +91,7 @@ use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams, SetStmt};
 use statements::{
     ClientStatements, Deallocate, StatementId, StatementKey, parse_deallocate, touches_server_names,
 };
-use stream::{Counted, FrontendReader};
+use stream::Counted;
 
 /// Bound on the ROLLBACK sent for a client that left inside a transaction; past it the connection is closed.
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -101,9 +104,9 @@ const RESET_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest time a socket is read, and what comes thrown away, after a client was sent away in good order.
 const LINGER: Duration = Duration::from_secs(1);
 /// Bound on telling a client that is cut at the end of the shutdown.
-const CUT_TIMEOUT: Duration = Duration::from_millis(100);
+pub(crate) const CUT_TIMEOUT: Duration = Duration::from_millis(100);
 /// Relay output is flushed to the client at this size (and at ReadyForQuery, COPY starts, notices).
-const FLUSH_AT: usize = 64 * 1024;
+pub(crate) const FLUSH_AT: usize = 64 * 1024;
 /// Bound on the extended-protocol messages buffered until `Sync` or `Flush`: one message of the largest size the
 /// codec accepts plus room for the small messages around it.
 const MAX_BATCH_BYTES: usize = MAX_MESSAGE_LEN + 64 * 1024;
@@ -114,7 +117,7 @@ const MESSAGE_OVERHEAD: usize = 64;
 const UPSTREAM_UNAVAILABLE: &str = "could not open a server connection";
 const SERVER_LOST: &str = "the server connection was lost";
 const NO_CONNECTION: &str = "no server connection available";
-const SHUTTING_DOWN: &str = "terminating connection because the proxy is shutting down";
+pub(crate) const SHUTTING_DOWN: &str = "terminating connection because the proxy is shutting down";
 const POOL_REMOVED: &str =
     "terminating connection because the proxy no longer serves this database";
 const IDLE_IN_TRANSACTION: &str = "terminating connection due to idle-in-transaction timeout";
@@ -245,6 +248,7 @@ pub struct Shared<C: Connector> {
     /// Held by the one [`Self::reload`] at work.
     reloading: tokio::sync::Mutex<()>,
     config_state: Mutex<ConfigState>,
+    pub(crate) admin: admin::State,
 }
 
 impl<C: Connector> Shared<C> {
@@ -289,6 +293,7 @@ impl<C: Connector> Shared<C> {
                 generation: 1,
                 error: None,
             }),
+            admin: admin::State::default(),
         })
     }
 
@@ -360,6 +365,12 @@ impl<C: Connector> Shared<C> {
         self.shutdown.send_replace(Phase::Ending);
     }
 
+    /// Waits until a shutdown begins.
+    pub(crate) fn shutdown_begun(&self) -> impl Future<Output = ()> + Send + use<C> {
+        let mut shutdown = self.shutdown.subscribe();
+        async move { reached(&mut shutdown, Phase::Draining).await }
+    }
+
     /// Clients cut by [`Self::end_shutdown`].
     pub fn clients_cut(&self) -> usize {
         self.cut.load(Ordering::SeqCst)
@@ -398,6 +409,7 @@ impl<C: Connector> Shared<C> {
     /// `all` of them. To be called about once a second, and with `all` before the process ends.
     pub fn report_held_events(&self, all: bool) {
         self.events.report_held(all);
+        self.admin.report_held(all);
     }
 
     /// Logs that accepting a connection failed.
@@ -445,11 +457,11 @@ fn tls_acceptor(t: &ClientTls) -> Result<TlsAcceptor, ConfigError> {
 }
 
 /// One place in a capped count, given back on drop.
-struct Place(Arc<AtomicUsize>);
+pub(crate) struct Place(Arc<AtomicUsize>);
 
 impl Place {
     /// Checks the cap and takes the place in one step, so that a burst cannot exceed it.
-    fn take(count: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+    pub(crate) fn take(count: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
         count
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < max).then_some(n + 1)
@@ -583,7 +595,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
 /// Reads and drops what a client that was sent away still sends, until it closes the connection or for [`LINGER`]. A
 /// socket closed with unread bytes is reset, and then the client may never get the end of what it was sent: the reply to
 /// its last transaction.
-async fn linger<S: AsyncRead + AsyncWrite + Unpin>(mut stream: Counted<S>) {
+pub(crate) async fn linger<S: AsyncRead + Unpin>(mut stream: S) {
     let mut sink = [0; 4096];
     let gone = async { while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {} };
     let _ = tokio::time::timeout(LINGER, gone).await;

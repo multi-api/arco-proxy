@@ -195,6 +195,7 @@ pub enum ConfigError {
         min: &'static str,
     },
     AdminNotLocal,
+    AdminNeedsPassword,
     HttpNeedsPassword,
     PoolLargerThanUpstream {
         pool: PoolKey,
@@ -246,6 +247,7 @@ impl ConfigError {
             Self::ZeroLimit(_) => "zero_limit",
             Self::TooSmall { .. } => "too_small",
             Self::AdminNotLocal => "admin_not_local",
+            Self::AdminNeedsPassword => "admin_needs_password",
             Self::HttpNeedsPassword => "http_needs_password",
             Self::PoolLargerThanUpstream { .. } => "pool_larger_than_upstream",
             Self::Syntax { .. } => "syntax",
@@ -263,6 +265,7 @@ impl ConfigError {
             Self::UnknownUpstream { .. } => Some("pools.upstream"),
             Self::ZeroLimit(name) | Self::TooSmall { name, .. } => Some(name),
             Self::AdminNotLocal => Some(ADMIN_LISTEN),
+            Self::AdminNeedsPassword => Some("admin.password"),
             Self::HttpNeedsPassword => Some("http.password"),
             Self::PoolLargerThanUpstream { .. } => Some("pool_size"),
             Self::Setting { field, .. } | Self::Password { field, .. } => Some(field),
@@ -306,6 +309,9 @@ impl fmt::Display for ConfigError {
             Self::TooSmall { name, min } => write!(f, "{name} must be at least {min}"),
             Self::AdminNotLocal => {
                 f.write_str("admin.listen must be a Unix socket or a loopback address")
+            }
+            Self::AdminNeedsPassword => {
+                f.write_str("admin.password is required when admin.listen is not a Unix socket")
             }
             Self::HttpNeedsPassword => {
                 f.write_str("http.password is required when http.listen is not a loopback address")
@@ -360,11 +366,16 @@ impl Config {
         self.node.check_bounds()?;
         if let Some(AdminConfig {
             listen: AdminListen::Tcp(addr),
-            ..
+            password,
         }) = &self.admin
-            && !addr.ip().is_loopback()
         {
-            return Err(ConfigError::AdminNotLocal);
+            if !addr.ip().is_loopback() {
+                return Err(ConfigError::AdminNotLocal);
+            }
+            // Every user of the machine can connect there; the permissions of a socket file are a door of their own.
+            if password.as_ref().is_none_or(|p| p.expose().is_empty()) {
+                return Err(ConfigError::AdminNeedsPassword);
+            }
         }
         if let Some(http) = &self.http
             && !http.listen.ip().is_loopback()
@@ -864,11 +875,11 @@ mod tests {
 
     #[test]
     fn admin_must_be_unix_or_loopback() {
-        let with = |listen: AdminListen| {
+        let with = |listen: AdminListen, password: Option<&str>| {
             let mut c = config(vec![]);
             c.admin = Some(AdminConfig {
                 listen,
-                password: None,
+                password: password.map(|p| Secret::new(p.into())),
             });
             c.validate()
         };
@@ -880,14 +891,21 @@ mod tests {
             "10.0.0.1:6432",
         ] {
             assert!(
-                matches!(with(tcp(a)), Err(ConfigError::AdminNotLocal)),
+                matches!(with(tcp(a), Some("x")), Err(ConfigError::AdminNotLocal)),
                 "{a}"
             );
         }
         for a in ["127.0.0.1:6432", "[::1]:6432"] {
-            assert!(with(tcp(a)).is_ok(), "{a}");
+            assert!(with(tcp(a), Some("x")).is_ok(), "{a}");
+            for none in [None, Some("")] {
+                let refused = with(tcp(a), none);
+                assert!(
+                    matches!(refused, Err(ConfigError::AdminNeedsPassword)),
+                    "{a}"
+                );
+            }
         }
-        assert!(with(AdminListen::Unix("/run/arco-proxy/admin.sock".into())).is_ok());
+        assert!(with(AdminListen::Unix("/run/arco-proxy/admin.sock".into()), None).is_ok());
     }
 
     #[test]

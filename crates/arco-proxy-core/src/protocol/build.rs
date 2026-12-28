@@ -18,6 +18,15 @@ fn build(tag: u8, payload: &[u8]) -> Bytes {
 
 /// `ErrorResponse` with severity (`S` and `V`), SQLSTATE (`C`) and message (`M`) fields.
 pub fn error_response(severity: &str, sqlstate: &str, message: &str) -> Bytes {
+    report(b'E', severity, sqlstate, message)
+}
+
+/// `NoticeResponse` with the same fields, severity `NOTICE`.
+pub fn notice_response(message: &str) -> Bytes {
+    report(b'N', "NOTICE", "00000", message)
+}
+
+fn report(tag: u8, severity: &str, sqlstate: &str, message: &str) -> Bytes {
     let mut p = Vec::with_capacity(16 + severity.len() * 2 + sqlstate.len() + message.len());
     p.push(b'S');
     put_cstr(&mut p, severity);
@@ -28,7 +37,7 @@ pub fn error_response(severity: &str, sqlstate: &str, message: &str) -> Bytes {
     p.push(b'M');
     put_cstr(&mut p, message);
     p.push(0);
-    build(b'E', &p)
+    build(tag, &p)
 }
 
 /// `ReadyForQuery`; `status` is `b'I'`, `b'T'` or `b'E'`.
@@ -42,6 +51,57 @@ pub fn parse_complete() -> Bytes {
 
 pub fn close_complete() -> Bytes {
     build(b'3', &[])
+}
+
+pub fn empty_query_response() -> Bytes {
+    build(b'I', &[])
+}
+
+/// The type of a column, for [`row_description`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnType {
+    Text,
+    Int8,
+    Bool,
+}
+
+/// `RowDescription` of columns that belong to no table, in text format.
+pub fn row_description(columns: &[(&str, ColumnType)]) -> Bytes {
+    let mut p = Vec::with_capacity(2 + columns.len() * 40);
+    p.put_i16(columns.len() as i16);
+    for (name, column) in columns {
+        // The type's OID and its size, -1 for one that varies.
+        let (oid, size) = match column {
+            ColumnType::Text => (25, -1),
+            ColumnType::Int8 => (20, 8),
+            ColumnType::Bool => (16, 1),
+        };
+        put_cstr(&mut p, name);
+        p.put_i32(0);
+        p.put_i16(0);
+        p.put_i32(oid);
+        p.put_i16(size);
+        p.put_i32(-1);
+        p.put_i16(0);
+    }
+    build(b'T', &p)
+}
+
+/// `DataRow` of values in text format, `None` for null.
+pub fn data_row(values: &[Option<&str>]) -> Bytes {
+    let size: usize = values.iter().map(|v| 4 + v.map_or(0, str::len)).sum();
+    let mut p = Vec::with_capacity(2 + size);
+    p.put_i16(values.len() as i16);
+    for value in values {
+        match value {
+            Some(text) => {
+                p.put_i32(text.len() as i32);
+                p.put_slice(text.as_bytes());
+            }
+            None => p.put_i32(-1),
+        }
+    }
+    build(b'D', &p)
 }
 
 pub fn command_complete(tag: &str) -> Bytes {
@@ -84,6 +144,20 @@ mod tests {
     fn error_response_layout() {
         let b = error_response("FATAL", "28000", "no");
         assert_eq!(&b[..], b"E\0\0\0\x1eSFATAL\0VFATAL\0C28000\0Mno\0\0");
+    }
+
+    #[test]
+    fn rows_layout() {
+        let b = row_description(&[("a", ColumnType::Int8)]);
+        assert_eq!(
+            &b[..],
+            b"T\0\0\0\x1a\0\x01a\0\0\0\0\0\0\0\0\0\0\x14\0\x08\xff\xff\xff\xff\0\0"
+        );
+        let b = data_row(&[Some("x"), None, Some("")]);
+        assert_eq!(
+            &b[..],
+            b"D\0\0\0\x13\0\x03\0\0\0\x01x\xff\xff\xff\xff\0\0\0\0"
+        );
     }
 
     #[test]

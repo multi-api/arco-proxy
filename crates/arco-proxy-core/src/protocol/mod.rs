@@ -4,8 +4,9 @@ mod build;
 mod codec;
 
 pub use build::{
-    backend_key_data, close_complete, command_complete, error_response, parameter_status,
-    parse_complete, ready_for_query,
+    ColumnType, backend_key_data, close_complete, command_complete, data_row, empty_query_response,
+    error_response, notice_response, parameter_status, parse_complete, ready_for_query,
+    row_description,
 };
 pub use codec::{
     CodecError, MAX_MESSAGE_LEN, MAX_STARTUP_LEN, Message, Startup, read_message,

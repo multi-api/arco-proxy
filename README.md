@@ -5,8 +5,8 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
 
 ## Status
 
-**Pre-release.** Milestone 1 is done: the core proxy with configuration from a file. Milestone 2 is under way; reload
-and graceful shutdown are there. Not there yet: the admin console, metrics, AWS SSM Parameter Store as a configuration
+**Pre-release.** Milestone 1 is done: the core proxy with configuration from a file. Milestone 2 is under way; reload,
+graceful shutdown and the admin console are there. Not there yet: metrics, AWS SSM Parameter Store as a configuration
 source, and Arco Cloud mode. Do not run it in production yet.
 
 ## What it is
@@ -116,8 +116,7 @@ and 18.
   waiting for an Aurora cluster to resume from 0 ACU needs a `query_wait_timeout` long enough for that
   (`connect_timeout`, default 120 s, bounds the opening itself). The wait the proxy measures is this same one, and an
   opening given up when it ends counts as a failed connect too.
-- **Pausing a pool** (the pool can do it; the admin console, which will offer it as `PAUSE`, is not there yet) makes its
-  queries wait, for at most `query_wait_timeout`, and is complete when no server connection of that (database, user) is
+- **Pausing a pool** (`PAUSE` in the [admin console](#admin-console)) makes its queries wait, for at most `query_wait_timeout`, and is complete when no server connection of that (database, user) is
   open, including those of a pool that was removed and added again. Clients can still log in, also after a change of the
   password, with two exceptions: a client that sends startup parameters (Laravel does), and any client while the pool
   knows nothing of the server it points at, because it has not connected since the proxy started, since the pool was
@@ -195,7 +194,7 @@ new value holds for connections opened from then on, and an open one keeps the o
 
 ## Changing the configuration while it runs
 
-On `SIGHUP` the proxy reads its configuration file again, with the password, certificate and CA files it names, and
+On `SIGHUP`, or `RELOAD` in the [admin console](#admin-console), the proxy reads its configuration file again, with the password, certificate and CA files it names, and
 applies what changed. No transaction is cut, and pools that did not change are not touched.
 
 - A file that cannot be read or has any error in it changes nothing. The log says why (`config_rejected`), and the proxy
@@ -219,6 +218,63 @@ applies what changed. No transaction is cut, and pools that did not change are n
   the restart. Environment variables are those the process was started with.
 - Signals that arrive during a reload lead to one more after it, so the last content of the file wins. A `SIGHUP` before
   the log says `listening` is ignored.
+
+## Admin console
+
+A second listener for `psql`, to look at the proxy and to pause, resume and reload it. It is off unless configured:
+
+```toml
+[admin]
+listen = "unix:/run/arco-proxy/.s.PGSQL.6432"   # or a loopback address: "127.0.0.1:6433"
+password = { env = "ARCO_ADMIN_PASSWORD" }      # optional on a Unix socket, required on an address
+```
+
+```sh
+psql -h /run/arco-proxy -p 6432 -U arco arco -c 'SHOW POOLS'
+```
+
+- It is reachable from the machine only: any address that is not loopback is refused, and so is a relative socket path.
+  The directory of the socket must exist. `psql` finds a socket by the name `.s.PGSQL.<port>` in the directory given with
+  `-h`, so name it like that. The file has mode 0600 (only the user the proxy runs as, and root, can connect) and is
+  removed at exit. One left behind by a killed process is replaced; one that something listens on is not, and the proxy
+  does not start.
+- The user is always `arco`; the database can be anything. The password, if there is one, is asked with SCRAM-SHA-256 and
+  has the limit of 10 failures per minute that clients have, counted apart from theirs. A reload can change it; who is
+  logged in stays so. There is no TLS.
+- At most 8 connections at once (`53300` beyond that), 4 KiB per message (`54000`, and the connection is closed), and
+  `client_write_timeout` for a client that does not read its rows. When the proxy stops, they get `57P01` at once.
+- Nothing typed there is sent to a database. One command per query, in upper or lower case, with or without a `;` at its
+  end. Anything else is `42601`; the extended query protocol is `0A000`.
+
+| Command | What it does |
+|---|---|
+| `SHOW POOLS` | One row per pool: `database`, `user`, `upstream`, `pool_size`, `paused`; clients that hold a server connection, wait for one, or neither (`cl_active`, `cl_waiting`, `cl_idle`); server connections in use or being opened, and free (`sv_active`, `sv_idle`); `maxwait_us`, how long the client that waits longest has waited, in microseconds |
+| `SHOW CLIENTS` | One row per logged-in client: `pid` (the one it was given for cancel requests; no process has it), `database`, `user`, `source`, `state` (`idle`, `active`, `waiting`, `in_transaction`), `connected_seconds`, `state_seconds`, `tls` |
+| `SHOW SERVERS` | One row per open server connection: `database`, `user`, `backend_pid`, `state` (`idle`, `active`), `age_seconds`, `idle_seconds`, `statements` (prepared ones the proxy keeps on it) |
+| `SHOW STATS` | Counters since the start, one row per pool and a last one for the node, whose `database` and `user` are empty. See below |
+| `SHOW CONFIG` | `key` and `value` of every setting in force, except that passwords, certificates and keys are left out; `node.tls` and `ca_file` say `true` if there is one. A timeout of `0s` is off. Then `config_generation` (1 at the start, one more for each reload) and `config_error`, why the last reload was refused (empty if it was not) |
+| `SHOW VERSION`, `SHOW HELP` | The version, and the list of commands |
+| `PAUSE [database]` | Stops serving the pools of the database (all its users), or all pools, and answers when no server connection of theirs is open, which takes as long as their running transactions. After `query_wait_timeout` it gives up waiting with `57014`, and **the pools stay paused**: `PAUSE` again to go on waiting, or `RESUME`. They also stay paused if the client disconnects meanwhile, which is the way to stop waiting (Ctrl-C does nothing). If someone resumes one of them meanwhile, it ends with `57014` too |
+| `RESUME [database]` | Ends a pause |
+| `RELOAD` | Reads the configuration file again, as `SIGHUP` does and in turn with it, and answers when that is done. A file that is refused is the error `F0000` with the reason. A `NOTICE` names each setting that keeps its old value until a restart or that only new server connections have |
+
+A database name is written as in the configuration, with the same upper and lower case; put it in double quotes if it has
+anything but letters, digits, `_` and `$`. One that no pool has is `3D000`.
+
+The columns of `SHOW STATS`:
+
+- both kinds of row: `login_failures_total` (wrong passwords) and `login_limited_total` (refused after too many of them);
+  for the node, those for a database and user that have no pool.
+- pools only: `transactions_total`, `queries_total`, `bytes_received_total`, `bytes_sent_total` (from and to clients),
+  `waits_total` and `wait_us_total` (how often a server connection was asked for, and the time that took in all),
+  `wait_timeouts_total`, `server_connects_total`, `server_connect_errors_total`, `server_lost_total`,
+  `client_timeouts_write_total`, `client_timeouts_idle_in_transaction_total`, `client_timeouts_idle_session_total`,
+  `stale_statements_total`, `reprepared_total`, `cancels_total`.
+- the node only: connections refused by reason (`refused_max_clients_total`, `refused_max_unauthenticated_total`,
+  `refused_tls_required_total`, `refused_protocol_total`), `startup_timeouts_total`, `memory_refusals_total`,
+  `accept_errors_total`, `log_dropped_total`.
+
+The columns of the other kind are null. The console's own connections are in none of these numbers.
 
 ## Stopping
 
@@ -263,10 +319,13 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | Event | Level | Fields |
 |---|---|---|
 | `config_loaded` | info | `generation` (1 at the start, one more for each reload), `pools`, `upstreams`; for a reload, the numbers of pools `added`, `removed` and `changed`, and if there are any, the names of the settings in `restart_required` (they keep their old value until a restart) and `new_connections` (only server connections opened from now on have them) |
-| `config_rejected` | error | `reason` (`unreadable`, `no_pools`, `syntax`, `invalid_setting`, `password`, `duplicate_pool`, `unknown_upstream`, `pool_larger_than_upstream`, `zero_limit`, `too_small`, `admin_not_local`, `http_needs_password`, `internal`: a fault of the proxy, which goes on serving); when there is one, `field` (the setting), `database` and `user` (the pool), `line`, `kind` and `errno`. Never a value |
+| `config_rejected` | error | `reason` (`unreadable`, `no_pools`, `syntax`, `invalid_setting`, `password`, `duplicate_pool`, `unknown_upstream`, `pool_larger_than_upstream`, `zero_limit`, `too_small`, `admin_not_local`, `admin_needs_password`, `http_needs_password`, `internal`: a fault of the proxy, which goes on serving); when there is one, `field` (the setting), `database` and `user` (the pool), `line`, `kind` and `errno`. Never a value |
 | `listening` | info | `listen` |
-| `startup_failed` | error | `reason` (`runtime`, `listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen` |
+| `startup_failed` | error | `reason` (`runtime`, `listen`, `admin_listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen`, and for `admin_listen` if it is not a Unix socket |
 | `accept_failed` | error | `kind`, `errno`, `count` |
+| `admin_connected` | info | `peer`, if not on a Unix socket |
+| `admin_command` | info; debug for `SHOW` | `command` (`SHOW POOLS`, `PAUSE` and so on), `database` if one was named that a pool has. Never what was typed otherwise |
+| `admin_refused` | warn | The console refused or closed a connection: `reason` (`too_many_connections`, `unknown_user`, `wrong_password`, `no_password`, `too_many_failures`, `startup_timeout`, `write_timeout`, `message_too_large`, `protocol`), `count`, `peer` |
 | `client_connected` | debug | `peer`, `database`, `user` |
 | `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`, `pool_removed`, `shutdown`), `database` and `user` once logged in |
 | `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer` |

@@ -20,6 +20,9 @@ use tokio::time::Instant;
 /// Every event name there is.
 pub const EVENTS: &[&str] = &[
     "accept_failed",
+    "admin_command",
+    "admin_connected",
+    "admin_refused",
     "client_connected",
     "client_disconnected",
     "client_refused",

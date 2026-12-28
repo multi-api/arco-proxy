@@ -99,6 +99,12 @@ impl ScramVerifier {
         Self::derive(password, salt, iterations)
     }
 
+    /// Whether this is a verifier of `password`. Costs as much as making one.
+    pub(crate) fn matches(&self, password: &Secret) -> bool {
+        let other = Self::derive(password, self.salt.clone(), self.iterations);
+        other.stored_key[..].ct_eq(&self.stored_key[..]).into()
+    }
+
     fn derive(password: &Secret, salt: Vec<u8>, iterations: u32) -> Self {
         let salted = salted_password(password, &salt, iterations);
         let client_key = Zeroizing::new(hmac(&*salted, &[b"Client Key"]));
