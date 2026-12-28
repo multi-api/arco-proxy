@@ -7,6 +7,9 @@ No third-party code has been copied into this repository yet. If code from
 PgCat or PgBouncer (or any other project) is ever copied, its original
 copyright and license notice must be added here at the same time.
 
+The released binary contains third-party crates, the Rust standard library and the musl C library. Their licenses are in
+THIRD-PARTY-LICENSES, beside this file in the container image and in dist/ after scripts/release-build, which makes it.
+
 Embedded data
 -------------
 crates/arco-proxy-core/certs/rds-global-bundle.pem is the Amazon RDS global certificate authority bundle (public CA

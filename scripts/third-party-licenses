@@ -1,0 +1,66 @@
+#!/bin/sh
+# Prints the licences of what is in the release binary besides the code of this repository: every crate it is built
+# from, with its version, its licence and the files in which its authors state it, each text once; then the same for the
+# Rust standard library and the C library. Fails if there is no such file for one of them.
+# The Dockerfile runs it after the build, with the same toolchain: it is for the architecture and C library it runs on.
+# `cargo tree` and not `cargo metadata`: there is nothing in that image to read JSON with, and the latter also lists
+# what only the tests turn on.
+set -eu
+cd "$(dirname "$0")/.."
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+fail() { echo "third-party-licenses: $*" >&2; exit 1; }
+line=--------------------------------------------------------------------------------
+count=0
+
+# text <whose> <file>: adds the text unless it is there already, and its number to the list.
+text() {
+  sum="$(sha256sum <"$2" | cut -c1-64)"
+  if [ ! -e "$work/$sum" ]; then
+    count=$((count + 1))
+    echo "$count" >"$work/$sum"
+    { printf '\n%s\n[%s] %s\n%s\n\n' "$line" "$count" "$1" "$line"; cat "$2"; echo; } >>"$work/texts"
+  fi
+  printf ' [%s]' "$(cat "$work/$sum")" >>"$work/list"
+}
+
+host="$(rustc -vV | sed -n 's/^host: //p')"
+cargo tree --locked -p arco-proxy -e normal --target "$host" --prefix none --no-dedupe --format '{p}|{l}' >"$work/tree"
+# Those with a path are the crates of this repository.
+grep -v ' (/' "$work/tree" | sed 's/ (proc-macro)//; s/|/ /; s/ v/ /' | sort -u >"$work/crates"
+[ -s "$work/crates" ] || fail "cargo tree lists no crate"
+while read -r name version licence; do
+  [ -n "$licence" ] || fail "$name $version does not say its licence"
+  dir="$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -mindepth 2 -maxdepth 2 -name "$name-$version")"
+  [ -d "$dir" ] || fail "no source of $name $version"
+  # Also those of the C code that some of them bring.
+  find "$dir" -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' \) \
+    ! -name '*.rs' | sort >"$work/files"
+  [ -s "$work/files" ] || fail "no licence file in $name $version"
+  printf '%s %s, %s:' "$name" "$version" "$licence" >>"$work/list"
+  while read -r file; do text "$name $version, ${file#"$dir"/}" "$file"; done <"$work/files"
+  echo >>"$work/list"
+done <"$work/crates"
+
+rust="$(rustc --print sysroot)/share/doc/rust"
+printf '%s, standard library, Apache-2.0 OR MIT:' "$(rustc -V)" >>"$work/list"
+for file in Apache-2.0 MIT LLVM-exception Unicode-3.0; do
+  [ -s "$rust/licenses/$file.txt" ] || fail "no $file.txt in $rust/licenses"
+  text "Rust, $file.txt" "$rust/licenses/$file.txt"
+done
+echo >>"$work/list"
+case "$host" in *-musl)
+  # musl comes with the toolchain, without its COPYRIGHT file. The toolchain's notices have the licence and the copyright
+  # of musl in those of `libm`, a translation of a part of it.
+  awk '/<h3>.* libm-[0-9]/ {found = 1} found && /<pre>/ {on = 1; next} on && /<\/pre>/ {exit} on' "$rust/COPYRIGHT.html" |
+    sed 's/&#34;/"/g; s/&#39;/'"'"'/g; s/&#60;/</g; s/&#62;/>/g; s/&#38;/\&/g' >"$work/musl"
+  grep -q 'Rich Felker' "$work/musl" && grep -q 'Permission is hereby granted' "$work/musl" || fail "no licence of musl"
+  printf 'musl, the C library, MIT:' >>"$work/list"
+  text "musl, from the notices of libm" "$work/musl"
+  echo >>"$work/list" ;;
+esac
+
+echo "The arco-proxy binary contains the following besides its own code, which is under the licence in LICENSE."
+echo "The numbers are those of the texts below."
+echo
+cat "$work/list" "$work/texts"

@@ -8,14 +8,16 @@ COPY crates crates
 # A member of the workspace names it, so cargo wants it there.
 COPY bench/burst.rs bench/
 RUN cargo build --locked --release -p arco-proxy
+COPY scripts/third-party-licenses scripts/
+RUN scripts/third-party-licenses >THIRD-PARTY-LICENSES
 
-# Only the file, to be exported.
+# Only what is exported.
 FROM scratch AS binary
-COPY --from=build /src/target/release/arco-proxy /arco-proxy
+COPY --from=build /src/target/release/arco-proxy /src/THIRD-PARTY-LICENSES /
 
 # The certificates for Amazon RDS are in the binary. Any other CA is mounted, as the configuration is.
 FROM scratch AS runtime
-COPY --from=binary /arco-proxy /arco-proxy
+COPY --from=binary /arco-proxy /THIRD-PARTY-LICENSES /
 COPY LICENSE NOTICE /
 USER 65532:65532
 ENTRYPOINT ["/arco-proxy"]
