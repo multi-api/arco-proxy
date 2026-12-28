@@ -13,10 +13,13 @@ use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
-use test_support::raw::{RawClient, error_fields};
+use test_support::raw::{
+    Frame, RawClient, bind, describe, error_fields, execute, parse, query, sync, tags,
+};
+use test_support::relay::Relay;
 use test_support::{
     TempDir, TestPg, TestProxy, admin_client, assert_upstream_encryption, create_tenant, skipped,
-    spawn_proxy, test_pg,
+    spawn_proxy, spawn_proxy_with_env, test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -505,6 +508,168 @@ async fn large_results_and_copies_arrive_unchanged() {
     assert!(stored == data, "the table has other data than was sent");
 }
 
+/// The reply to `frames` up to ReadyForQuery: of each message its kind, its length and a hash of its body.
+async fn digests(c: &mut RawClient, frames: &[Frame]) -> Vec<(char, usize, u64)> {
+    use std::hash::{DefaultHasher, Hasher};
+    c.send_all(frames).await;
+    let mut all = Vec::new();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(60), c.recv()).await;
+        let m = m.expect("a reply");
+        let mut hash = DefaultHasher::new();
+        hash.write(&m.payload);
+        all.push((m.tag as char, m.payload.len(), hash.finish()));
+        if m.tag == b'Z' {
+            return all;
+        }
+    }
+}
+
+/// A client of `env`, over TLS if there is a CA to trust.
+async fn raw(env: &Env, ca: Option<&[u8]>) -> RawClient {
+    let (a, pw) = (env.name(0), env.pw(0));
+    let Some(ca) = ca else {
+        return RawClient::connect(env.proxy.port, a, a, pw).await.unwrap();
+    };
+    let stream = Box::new(tls_stream(env.proxy.port, ca).await);
+    let params = [("user", a), ("database", a)];
+    let c = RawClient::connect_over(stream, 196_608, &params, pw).await;
+    c.expect("login over TLS")
+}
+
+#[tokio::test]
+async fn a_large_row_arrives_unchanged() {
+    const MIB: usize = 1 << 20;
+    let Some((env, ca)) = setup_tls("largerow", false).await else {
+        return skipped("ARCO_TEST_PG is not set");
+    };
+    let (a, pw) = (env.name(0), env.pw(0));
+    let direct = RawClient::connect_host(&env.pg.host, env.pg.port, a, a, pw).await;
+    let mut direct = direct.unwrap();
+    // 100 rows of 1 MiB and one of 60 MiB, in which no part is like another.
+    let sql = "select (select string_agg(md5((g * i)::text), '') \
+                       from generate_series(1, case i when 101 then 60 else 1 end * 32768) g) \
+               from generate_series(1, 101) i";
+    let simple = vec![query(sql)];
+    let extended = vec![
+        parse("", sql, &[]),
+        bind("", "", &[]),
+        describe(b'P', ""),
+        execute("", 0),
+        sync(),
+    ];
+    let small = [query("select 1")];
+    for frames in [&simple, &extended] {
+        let want = digests(&mut direct, frames).await;
+        let rows: Vec<usize> = want.iter().filter(|m| m.0 == 'D').map(|m| m.1).collect();
+        assert_eq!(rows.len(), 101);
+        assert!(rows.iter().filter(|&&len| len == MIB + 6).count() == 100);
+        assert_eq!(rows.iter().max(), Some(&(60 * MIB + 6)));
+        for ca in [None, Some(&ca[..])] {
+            let mut c = raw(&env, ca).await;
+            let got = digests(&mut c, frames).await;
+            assert!(got == want, "TLS: {}, {got:?}", ca.is_some());
+            let after = digests(&mut c, &small).await;
+            assert_eq!(after, digests(&mut direct, &small).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn large_copy_out_and_descriptions() {
+    let Some((env, ca)) = setup_tls("largecopy", false).await else {
+        return skipped("ARCO_TEST_PG is not set");
+    };
+    let (a, pw) = (env.name(0), env.pw(0));
+    let direct = RawClient::connect_host(&env.pg.host, env.pg.port, a, a, pw).await;
+    let mut direct = direct.unwrap();
+    let lines = "select string_agg(md5((g * i)::text), '') \
+                 from generate_series(1, 20) i, generate_series(1, 32768) g group by i order by i";
+    let copy = format!("copy ({lines}) to stdout");
+    let columns: Vec<String> = (0..1600)
+        .map(|i| format!("{i} as c{i:04}_{}", "n".repeat(57)))
+        .collect();
+    let wide = format!("select {}", columns.join(", "));
+    let batch = |sql: &str| {
+        vec![
+            parse("wide", sql, &[]),
+            describe(b'S', "wide"),
+            bind("", "wide", &[]),
+            describe(b'P', ""),
+            execute("", 0),
+            parse("after", "select 1", &[]),
+            sync(),
+        ]
+    };
+    let copy_batch = vec![
+        parse("", &copy, &[]),
+        bind("", "", &[]),
+        execute("", 0),
+        sync(),
+    ];
+    for (frames, tag, large) in [
+        (vec![query(&copy)], 'd', 20),
+        (copy_batch, 'd', 20),
+        (vec![query(&wide)], 'T', 1),
+        (batch(&wide), 'T', 2),
+    ] {
+        let want = digests(&mut direct, &frames).await;
+        let long = want.iter().filter(|m| m.0 == tag && m.1 > 100_000);
+        assert_eq!(long.count(), large, "{want:?}");
+        for ca in [None, Some(&ca[..])] {
+            // The second time the proxy answers a `Parse` of the batch itself, in its place after the descriptions.
+            for _ in 0..2 {
+                let mut c = raw(&env, ca).await;
+                let got = digests(&mut c, &frames).await;
+                assert!(got == want, "TLS: {}, {got:?}", ca.is_some());
+                assert_eq!(tags(&c.query("select 1").await), "TDCZ");
+            }
+        }
+    }
+}
+
+/// A client that is cut in the middle of a row over TLS is told nothing, but the end of the stream is announced: it can
+/// tell it from an attack, and that the message is not whole it sees from its length.
+#[tokio::test]
+async fn a_silent_close_over_tls_is_in_good_order() {
+    let Some(pg) = test_pg() else {
+        return skipped("ARCO_TEST_PG is not set");
+    };
+    let permit = GATE.acquire().await.unwrap();
+    let relay = Relay::start(&pg).await;
+    let dir = TempDir::new("arco-proxy-tls");
+    let ca = make_certs(dir.path());
+    let name = "t6_silenttls_a".to_string();
+    let tenants = vec![(name.clone(), create_tenant(&pg, &name).await)];
+    let toml = config(&relay.pg(), &tls_node(dir.path(), true), &tenants, 1);
+    let proxy = spawn_proxy_with_env(Path::new(BIN), &toml, &[("ARCO_LOG", "debug")]).await;
+    let env = Env {
+        pg,
+        proxy,
+        tenants,
+        _permit: permit,
+        _dir: Some(dir),
+    };
+    let mut c = raw(&env, Some(&ca)).await;
+    assert_eq!(tags(&c.query("select 1").await), "TDCZ");
+    relay.cut_after(1_000_000);
+    c.send_query("select repeat('x', 16 * 1024 * 1024)").await;
+    assert_eq!(c.recv().await.tag, b'T');
+    let rest = tokio::time::timeout(Duration::from_secs(10), c.rest()).await;
+    let (got, end) = rest.expect("closed");
+    assert!(end.is_ok(), "{end:?}");
+    assert_eq!(&got[..5], b"D\x01\0\0\x0a");
+    assert!(got.len() < 1_000_000 && got[11..].iter().all(|&b| b == b'x'));
+    let line = ["\"client_disconnected\"", "\"cut_short\":true"];
+    env.proxy.expect_log(&line).await;
+    relay.mend();
+    let mut c = raw(&env, Some(&ca)).await;
+    assert_eq!(tags(&c.query("select 1").await), "TDCZ");
+    c.send(b'X', b"").await;
+    let line = ["\"client_disconnected\"", "\"cut_short\":false"];
+    env.proxy.expect_log(&line).await;
+}
+
 #[tokio::test]
 async fn startup_reports_server_parameters_and_a_proxy_key() {
     let Some(env) = setup("startup", 1, "").await else {
@@ -592,52 +757,59 @@ fn make_certs(dir: &Path) -> Vec<u8> {
     ca_cert.der().to_vec()
 }
 
-async fn setup_tls(test: &str) -> Option<(Env, Vec<u8>)> {
+/// The `[node.tls]` section for the certificate in `dir`.
+fn tls_node(dir: &Path, required: bool) -> String {
+    format!(
+        "[node.tls]\ncert_file = \"{}\"\nkey_file = \"{}\"\nrequired = {required}\n",
+        dir.join("cert.pem").display(),
+        dir.join("key.pem").display()
+    )
+}
+
+/// A proxy that takes TLS, and nothing else if `required`, and the CA of its certificate.
+async fn setup_tls(test: &str, required: bool) -> Option<(Env, Vec<u8>)> {
     test_pg()?;
     let dir = TempDir::new("arco-proxy-tls");
     let ca = make_certs(dir.path());
-    let node = format!(
-        "[node.tls]\ncert_file = \"{}\"\nkey_file = \"{}\"\nrequired = true\n",
-        dir.path().join("cert.pem").display(),
-        dir.path().join("key.pem").display()
-    );
-    let env = setup_with(test, 1, &node, Some(dir)).await?;
+    let env = setup_with(test, 1, &tls_node(dir.path(), required), Some(dir)).await?;
     Some((env, ca))
 }
 
-#[tokio::test]
-async fn tls_client_connects() {
+/// Asks the proxy for TLS and negotiates it, trusting `ca` only.
+async fn tls_stream(port: u16, ca: &[u8]) -> tokio_rustls::client::TlsStream<TcpStream> {
     use tokio_rustls::TlsConnector;
     use tokio_rustls::rustls::crypto::aws_lc_rs;
     use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
-    let Some((env, ca)) = setup_tls("tls").await else {
-        skipped("ARCO_TEST_PG is not set");
-        return;
-    };
     let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(ca)).unwrap();
+    roots.add(CertificateDer::from(ca.to_vec())).unwrap();
     let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
 
-    let mut tcp = TcpStream::connect(("127.0.0.1", env.proxy.port))
-        .await
-        .unwrap();
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     tcp.write_all(&[0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F])
         .await
         .unwrap();
     let mut answer = [0u8; 1];
     tcp.read_exact(&mut answer).await.unwrap();
     assert_eq!(answer[0], b'S');
-    let stream = TlsConnector::from(Arc::new(tls))
+    TlsConnector::from(Arc::new(tls))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
-        .expect("TLS handshake with the proxy");
+        .expect("TLS handshake with the proxy")
+}
 
+#[tokio::test]
+async fn tls_client_connects() {
+    let Some((env, ca)) = setup_tls("tls", true).await else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let stream = tls_stream(env.proxy.port, &ca).await;
     let a = env.name(0);
     let (c, conn) = pg_config(env.proxy.port, a, a, env.pw(0))
         .connect_raw(stream, NoTls)
@@ -649,7 +821,7 @@ async fn tls_client_connects() {
 
 #[tokio::test]
 async fn plaintext_refused_when_required() {
-    let Some((env, _)) = setup_tls("plain").await else {
+    let Some((env, _)) = setup_tls("plain", true).await else {
         skipped("ARCO_TEST_PG is not set");
         return;
     };

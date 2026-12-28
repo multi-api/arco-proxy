@@ -3395,3 +3395,58 @@ async fn search_path_separates_shared_statements() {
         }
     }
 }
+
+/// An error far longer than what the proxy holds of a reply, in the middle of a batch: the client gets it whole and in its
+/// place, nothing of what was to follow, and the connection stays in step.
+#[tokio::test]
+async fn a_large_error_keeps_the_batch_in_step() {
+    let Some(env) = setup_sized("largeerror", "", 1).await else {
+        return;
+    };
+    let raise = |level: &str| {
+        format!("do $$ begin raise {level} '%', repeat('m', 200 * 1024) || 'end'; end $$")
+    };
+    let batch = |level: &str| {
+        let mut frames = Vec::new();
+        for (name, sql) in [
+            ("before", "select 'before'"),
+            ("raise", &raise(level)),
+            ("after", "select 'after'"),
+        ] {
+            frames.extend([
+                parse(name, sql, &[]),
+                bind("", name, &[]),
+                describe(b'P', ""),
+                execute("", 0),
+            ]);
+        }
+        frames.push(sync());
+        frames
+    };
+    for (level, seen) in [("exception", "12TDC12nEZ"), ("notice", "12TDC12nNC12TDCZ")] {
+        // The second client finds the statements prepared: the proxy answers for them.
+        for _ in 0..2 {
+            let (mut direct, mut c) = (env.direct().await, env.raw().await);
+            for (sent, seen) in [
+                (batch(level), seen),
+                (vec![query("select 1")], "TDCZ"),
+                (vec![query(&raise(level))], &seen[seen.len() - 2..]),
+                (
+                    vec![bind("", "before", &[]), execute("", 0), sync()],
+                    "2DCZ",
+                ),
+            ] {
+                let want = direct.exchange(&sent).await;
+                let got = c.exchange(&sent).await;
+                assert_eq!(tags(&got), tags(&want));
+                assert!(tags(&want).ends_with(seen), "{}", tags(&want));
+                assert!(wire(&got) == wire(&want), "{level}: another reply");
+            }
+        }
+    }
+    let mut c = env.raw().await;
+    let backend = values(&c.query("select pg_backend_pid()").await);
+    c.exchange(&batch("exception")).await;
+    let after = values(&c.query("select pg_backend_pid()").await);
+    assert_eq!(after, backend, "the connection is kept");
+}

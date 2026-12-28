@@ -194,7 +194,7 @@ async fn an_answer_in_the_middle_ends_the_session_in_silence() {
     let (mut c, mut session) = direct(&shared, &pool, 4096);
     half_sent(&mut session).await;
     let ended = session.refuse("42939", "no").await;
-    assert!(matches!(ended, Err(SessionError::Server(_))), "{ended:?}");
-    drop(session);
+    assert!(matches!(ended, Err(SessionError::CutShort)), "{ended:?}");
+    // At once, not when the session is dropped.
     expect_half_then_end(&mut c).await;
 }

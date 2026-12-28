@@ -30,8 +30,10 @@
 //! never held.
 //!
 //! Not reserved: messages up to that length outside a batch, the output buffer (at most [`FLUSH_AT`] bytes whenever no server
-//! connection is held) and the session parameters, all bounded for each client; and one message of a server for each server
-//! connection, of up to `max_server_message`, with its copy in the output buffer. A longer one is refused by its header: the
+//! connection is held) and the session parameters, all bounded for each client; and what is read of a server's reply. A
+//! message of a server longer than 64 KiB is passed on in parts of at most that ([`large`]), and no part is read before the
+//! client has taken the one before. Only the kinds that are read whole (a parameter report, the tag of a command) are held
+//! up to 1 MiB. One that is longer, or any that is longer than `max_server_message`, is refused by its header: the
 //! connection is closed, as one that was lost, and the client told why.
 //!
 //! # Statements that went stale
@@ -40,7 +42,8 @@
 //! prepared again, if nothing of it can have run and the client learns of the change: it started outside a transaction,
 //! ends with `Sync`, no `Execute` was answered before the error, and it asks for the statement's description before its
 //! first `Execute` (see [`Retry`]). No reply is held back for this: replies are written to the client in
-//! chunks or at ReadyForQuery anyway, and the first write ends the chance of a second send. In every other case the
+//! chunks or at ReadyForQuery anyway, and the first write ends the chance of a second send. So does a message longer than
+//! 64 KiB, the error itself included, since it is not held. In every other case the
 //! client gets the error and the connection is closed when its transaction ends.
 //!
 //! # Bounds on the client
@@ -51,7 +54,7 @@
 //!
 //! # Reading both sides
 //!
-//! Neither the codec's `read_message` nor `ServerConn::recv` is cancel-safe, so the session never races them. It
+//! The codec's `read_message` is not cancel-safe, and the session never races a read from the server either. It
 //! relays in the direction the protocol dictates, one side at a time: after a `Query` it reads the server until
 //! ReadyForQuery, except during COPY FROM STDIN (after CopyInResponse), when it reads the client until CopyDone or
 //! CopyFail. During copy-out the client has nothing to send. The client side is read with [`FrontendReader`], whose
@@ -68,6 +71,7 @@ mod error;
 mod events;
 mod extended;
 pub(crate) mod fuzzing;
+mod large;
 mod limiter;
 pub mod params;
 mod shared;
@@ -135,8 +139,8 @@ const MESSAGE_OVERHEAD: usize = 64;
 
 const UPSTREAM_UNAVAILABLE: &str = "could not open a server connection";
 const SERVER_LOST: &str = "the server connection was lost";
-const REPLY_TOO_LARGE: &str =
-    "the server connection was closed: a message of the reply exceeds max_server_message";
+const REPLY_TOO_LARGE: &str = "the server connection was closed: a message of the reply exceeds max_server_message, or 1 MiB \
+     if it is the report of a parameter or the end of a statement";
 const NO_CONNECTION: &str = "no server connection available";
 pub(crate) const SHUTTING_DOWN: &str = "terminating connection because the proxy is shutting down";
 const POOL_REMOVED: &str =
@@ -170,19 +174,22 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
 ) -> Result<(), SessionError> {
     // Counted before anything gives back the socket's place, and until the last line is queued.
     let _serving = Place::take(&shared.serving, usize::MAX);
-    let mut pool = None;
-    let result = session(stream, peer, &shared, admitted, &mut pool).await;
-    shared.events.client_ended(peer, pool.as_deref(), &result);
+    let (mut pool, mut cut_short) = (None, false);
+    let result = session(stream, peer, &shared, admitted, &mut pool, &mut cut_short).await;
+    let events = &shared.events;
+    events.client_ended(peer, pool.as_deref(), cut_short, &result);
     result
 }
 
-/// [`serve_client`] without its last line in the log. Sets `pool` once the client has logged in.
+/// [`serve_client`] without its last line in the log. Sets `pool` once the client has logged in, and `cut_short` at the end:
+/// something the client was being sent is not written to its end.
 async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
     stream: S,
     peer: SocketAddr,
     shared: &Arc<Shared<impl Connector<Conn = ServerConn>>>,
     admitted: Unauthenticated,
     pool: &mut Option<Arc<stats::Pool>>,
+    cut_short: &mut bool,
 ) -> Result<(), SessionError> {
     let accepted = admitted.since;
     let deadline = accepted + shared.config().node.startup_timeout;
@@ -241,9 +248,11 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         () = reached(&mut shutdown, Phase::Ending) => {
             shared.cut.fetch_add(1, Ordering::SeqCst);
             session.cut().await;
+            *cut_short = session.is_cut_short();
             return Err(SessionError::ShuttingDown);
         }
     };
+    *cut_short = session.is_cut_short();
     let result = match served {
         Ok(result) => {
             // The client is gone or was told to go: nobody is cut if this takes too long, but the connection is closed.
@@ -297,7 +306,7 @@ struct Session<S, C: Connector> {
     /// it when its transaction ends.
     poisoned: bool,
     /// A message is partly sent: its first byte was handed to the client's write path and its last was not. From then
-    /// the proxy writes nothing of its own to the client ([`Session::may_speak`]).
+    /// the proxy writes nothing of its own to the client ([`Session::farewell`], [`Session::say`]).
     mid_message: bool,
     /// The client's session parameters, replayed on each connection it checks out.
     params: SessionParams,
@@ -345,8 +354,13 @@ where
         }
         self.out
             .extend_from_slice(&backend_key_data(cancel.pid(), cancel.key()));
-        self.say(&ready_for_query(b'I'))?;
+        self.say(&ready_for_query(b'I')).await?;
         self.flush().await
+    }
+
+    /// The client has the start of a message and will not get the rest of it.
+    fn is_cut_short(&self) -> bool {
+        self.mid_message || !self.out.is_empty()
     }
 
     /// Drops everything but the client's stream.
@@ -432,9 +446,9 @@ where
                 }
                 b'F' => {
                     let refusal = error_response("ERROR", "0A000", FUNCTION_CALL_UNSUPPORTED);
-                    self.say(&refusal)?;
+                    self.say(&refusal).await?;
                     let status = self.tx_status();
-                    self.say(&ready_for_query(status))?;
+                    self.say(&ready_for_query(status)).await?;
                     self.flush().await?;
                 }
                 // CopyData, CopyDone and CopyFail outside COPY are ignored, as PostgreSQL does.

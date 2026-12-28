@@ -79,7 +79,8 @@ where
             }
             Err(CheckoutError::WaitTimeout) => {
                 self.shared.events.wait_timeout(self.pool.counters());
-                self.say(&error_response("ERROR", "53300", NO_CONNECTION))?;
+                self.say(&error_response("ERROR", "53300", NO_CONNECTION))
+                    .await?;
                 Ok(false)
             }
             Err(CheckoutError::Connect(e)) => {

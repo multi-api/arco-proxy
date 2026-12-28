@@ -174,7 +174,7 @@ async fn a_lost_connection_frees_its_place_at_once() {
     let (port, _events) = server(End::First).await;
     let [a, b] = two_pools(port);
     let mut held = a.checkout(W).await.unwrap();
-    assert!(held.recv().await.is_err(), "lost");
+    assert!(held.receive().await.is_err(), "lost");
     held.discard();
     assert_eq!(a.books(), (0, 0));
     assert_eq!(a.counters().server_close_timeouts.get(), 0);

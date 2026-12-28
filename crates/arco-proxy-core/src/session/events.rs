@@ -446,11 +446,13 @@ impl Events {
         log::event(Level::Debug, "client_connected", &[peer, database, user]);
     }
 
-    /// The end of a connection, `pool` being known once the client has logged in.
+    /// The end of a connection, `pool` being known once the client has logged in. `cut_short`: the client did not get to the
+    /// end of what it was being sent, and was not told why.
     pub(super) fn client_ended(
         &self,
         peer: SocketAddr,
         pool: Option<&stats::Pool>,
+        cut_short: bool,
         result: &Result<(), SessionError>,
     ) {
         let timeout = |level, kind: TimeoutKind| {
@@ -497,10 +499,15 @@ impl Events {
             Err(SessionError::AuthFailed) => "auth_failed",
             Err(SessionError::Refused(_)) => "refused",
             Err(SessionError::Server(_)) => "server",
+            Err(SessionError::CutShort) => "cut_short",
             Err(SessionError::PoolRemoved) => "pool_removed",
             Err(SessionError::ShuttingDown) => "shutdown",
         };
-        let mut fields = vec![("peer", Value::Addr(peer)), ("reason", Value::Str(reason))];
+        let mut fields = vec![
+            ("peer", Value::Addr(peer)),
+            ("reason", Value::Str(reason)),
+            ("cut_short", Value::Bool(cut_short)),
+        ];
         if let Some(pool) = pool {
             fields.extend(pool_fields(&pool.key));
         }

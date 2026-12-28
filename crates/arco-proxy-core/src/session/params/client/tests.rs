@@ -756,7 +756,7 @@ fn run_batch(
     let mut answer = |m: Message| {
         p.on_batch_reply(&m, server, &replies);
         let out = &mut BytesMut::new();
-        let event = replies.on_server(&m, out, &mut client, &mut prepared);
+        let event = replies.on_server(&m, false, out, &mut client, &mut prepared);
         assert!(event.is_ok());
     };
     for sql in sql {

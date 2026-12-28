@@ -208,7 +208,7 @@ impl Transaction {
             payload: error.slice(5..),
         };
         let (out, client) = (&mut BytesMut::new(), &mut self.client);
-        let event = replies.on_server(&error, out, client, &mut self.prepared);
+        let event = replies.on_server(&error, false, out, client, &mut self.prepared);
         assert!(event.is_ok() && !replies.awaiting());
     }
 

@@ -194,8 +194,14 @@ sets the level of the log.
   [Memory](#memory).
 - Each client may keep at most 10,000 named statements and 64 MiB of statement text.
 - A message of a client larger than 64 MiB is refused. One of a server, for example a row, is refused beyond
-  `max_server_message` (64 MiB unless it is set lower): it is not read, its server connection is closed, and the client gets
-  `FATAL 08006`, `the server connection was closed: a message of the reply exceeds max_server_message`.
+  `max_server_message` (64 MiB unless it is set lower), and the report of a parameter or the tag that ends a statement, which
+  the proxy reads whole, beyond 1 MiB as well: it is not read, its server connection is closed, and the client gets
+  `FATAL 08006`, `the server connection was closed: a message of the reply exceeds max_server_message, or 1 MiB if it is the
+  report of a parameter or the end of a statement`.
+- **A message of a server longer than 64 KiB is passed on as it arrives.** If the server connection is lost in the middle of
+  one, or the client has to be cut there (a shutdown, `client_write_timeout`), the client's connection is closed without an
+  error: whatever the proxy wrote would be read as more of the message. Over TLS the end of the
+  stream is still announced, unless it was closed because the client did not read.
 - **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user); an IPv6 source
   counts as its /64. A login with the right password never uses up that budget, but while a key is at its limit every
   login for it is refused with `53300`, the right password included. So one stale deployment with an old password behind
@@ -320,7 +326,7 @@ Errors the proxy itself sends (PostgreSQL's own errors are passed on unchanged, 
 
 | SQLSTATE | When |
 |---|---|
-| `08006` | a server connection could not be opened (the server is down, refuses the pool's password, or its certificate fails), or was lost while in use, or sent a message larger than `max_server_message`. The connection is closed. An opening that is merely slow ends in `53300` if `query_wait_timeout` comes first |
+| `08006` | a server connection could not be opened (the server is down, refuses the pool's password, or its certificate fails), or was lost while in use, or sent a message that is too large ([Pools and limits](#pools-and-limits)). The connection is closed, without this error if a message was partly sent. An opening that is merely slow ends in `53300` if `query_wait_timeout` comes first |
 | `08P01` | a message that is not valid, or larger than 64 MiB, from the client. The connection is closed |
 | `0A000` | the function call protocol; `COPY BOTH`; a `replication` startup parameter that asks for replication; an `options` parameter other than `-c name=value` and `--name=value`; a startup parameter that cannot be replayed, or that no `RESET` undoes (`role`, `seed`, `transaction_isolation`, ...) |
 | `25P02` | a command that the proxy answers itself, in a failed transaction |
@@ -678,13 +684,13 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `admin_command` | info; debug for `SHOW` | `command` (`SHOW POOLS`, `PAUSE` and so on), `database` if one was named that a pool has. Never what was typed otherwise |
 | `admin_refused` | warn | The console refused or closed a connection: `reason` (`too_many_connections`, `unknown_user`, `wrong_password`, `no_password`, `too_many_failures`, `startup_timeout`, `write_timeout`, `idle_timeout`, `message_too_large`, `protocol`), `count`, `peer` |
 | `client_connected` | debug | `peer`, `database`, `user` |
-| `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`, `pool_removed`, `shutdown`), `database` and `user` once logged in |
+| `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`, `cut_short`, `pool_removed`, `shutdown`), `cut_short` (true if the client did not get to the end of what it was being sent, and so was not told why), `database` and `user` once logged in |
 | `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer` |
 | `client_timeout` | warn; debug for `idle_session` | `kind` (`write`, `idle_in_transaction`, `idle_session`, `message`, `startup`); `source`, `database` and `user`; for `startup`, `peer` and `count` instead. A client that stops reading while it holds no server connection counts as `idle_session` |
 | `login_failed` | warn | `database`, `user`, `source`, `reason` (`wrong_password`, `unknown_pool`), `count` |
 | `login_limited` | warn | `database`, `user`, `source` (an IPv6 source is its /64), `reason` (`too_many_failures`), `count` |
 | `server_connect_failed` | error | `database`, `user`, `upstream`, `reason` (`resolve` when the host name cannot be resolved, `io`, `tls`, `tls_unknown_issuer`, `tls_name_mismatch`, `tls_expired`, `tls_not_supported`, `auth`, `auth_rejected`, `protocol`, `server_error`, `timeout`), `count`; `kind` (I/O), `errno` (I/O, and a failed lookup that has one), `sqlstate`, `message` or `detail` when there is one |
-| `server_lost` | warn | `database`, `user`, `reason` (`connection_failed`, `unexpected_reply`, `reply_too_large`: a message larger than `max_server_message`, `statements_changed`, `settings_unanswered`: no usable reply when the proxy asked what a transaction had left of the client's settings, `copy_both`), `count` |
+| `server_lost` | warn | `database`, `user`, `reason` (`connection_failed`, `unexpected_reply`, `reply_too_large`: a message larger than `max_server_message`, or than 1 MiB if it is of a kind that is read whole, `statements_changed`, `settings_unanswered`: no usable reply when the proxy asked what a transaction had left of the client's settings, `copy_both`), `count` |
 | `query_wait_timeout` | warn | `database`, `user`, `count` |
 | `memory_limit` | warn | `database`, `user`, `full` (`pool`: its half of the limit is taken; `node`: all of it is), `count` |
 | `pool_added` | info | `database`, `user` |

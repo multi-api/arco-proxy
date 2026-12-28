@@ -2,11 +2,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::pool::Connector;
 use crate::protocol::{Message, command_complete, error_response, ready_for_query, write_message};
-use crate::server::{Outgoing, ServerConn};
+use crate::server::{Outgoing, Received, ServerConn};
 
 use super::batch::is_fatal;
 use super::error::SessionError;
 use super::extended::{IN_FAILED_TRANSACTION, RESERVED_NAME};
+use super::large::{is_last, summary};
 use super::statements::{Deallocate, parse_deallocate, touches_server_names};
 use super::stream::Incoming;
 use super::{FLUSH_AT, Session, extended};
@@ -32,7 +33,7 @@ where
         }
         let in_transaction = self.checkout.is_some();
         if self.checkout.is_none() && !self.checkout().await? {
-            self.say(&ready_for_query(b'I'))?;
+            self.say(&ready_for_query(b'I')).await?;
             return self.flush().await;
         }
         self.params.start_query(sql);
@@ -83,8 +84,8 @@ where
                 return self.refuse("26000", &message).await;
             }
         };
-        self.say(&command_complete(tag))?;
-        self.say(&ready_for_query(status))?;
+        self.say(&command_complete(tag)).await?;
+        self.say(&ready_for_query(status)).await?;
         self.flush().await
     }
 
@@ -97,8 +98,9 @@ where
         message: &str,
     ) -> Result<(), SessionError> {
         if self.checkout.is_none() {
-            self.say(&error_response("ERROR", sqlstate, message))?;
-            self.say(&ready_for_query(b'I'))?;
+            self.say(&error_response("ERROR", sqlstate, message))
+                .await?;
+            self.say(&ready_for_query(b'I')).await?;
             return self.flush().await;
         }
         let plan = extended::refuse_query(sqlstate, message);
@@ -110,10 +112,21 @@ where
     async fn relay(&mut self, in_transaction: bool) -> Result<(), SessionError> {
         loop {
             let conn = self.checkout.as_mut().expect("relay needs a connection");
-            let msg = match conn.recv().await {
-                Ok(m) => m,
+            let (msg, sent) = match conn.receive().await {
+                Ok(Received::Whole(msg)) => (msg, false),
+                Ok(Received::Large(large)) if is_last(&large) => return self.server_lost().await,
+                Ok(Received::Large(large)) => {
+                    let msg = summary(&large);
+                    // Refused below, with nothing of it sent.
+                    if msg.tag != b'W' {
+                        self.stream(large).await?;
+                    }
+                    (msg, true)
+                }
                 Err(e) => return self.server_failed(&e).await,
             };
+            debug_assert!(!self.mid_message);
+            let conn = self.checkout.as_mut().expect("relay needs a connection");
             if clears_statements(&msg) {
                 self.statements.clear();
                 conn.statements_mut().clear();
@@ -138,7 +151,9 @@ where
             if idle {
                 self.settle_params().await?;
             }
-            write_message(&mut self.out, msg.tag, &msg.payload);
+            if !sent {
+                write_message(&mut self.out, msg.tag, &msg.payload);
+            }
             match msg.tag {
                 b'Z' => {
                     if idle {

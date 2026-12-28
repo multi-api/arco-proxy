@@ -22,6 +22,8 @@ pub enum SessionError {
     Refused(&'static str),
     /// A server connection could not be opened, or was lost while in use.
     Server(&'static str),
+    /// The client could not be answered because a message to it was partly sent.
+    CutShort,
     /// The client's pool was removed from the configuration.
     PoolRemoved,
     /// The proxy is shutting down.
@@ -41,6 +43,7 @@ impl fmt::Display for SessionError {
             Self::AuthFailed => f.write_str("client authentication failed"),
             Self::Refused(m) => write!(f, "client refused: {m}"),
             Self::Server(m) => write!(f, "server connection: {m}"),
+            Self::CutShort => f.write_str("a message to the client was cut short"),
             Self::PoolRemoved => f.write_str("the pool of the client was removed"),
             Self::ShuttingDown => f.write_str("the proxy is shutting down"),
         }

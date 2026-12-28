@@ -23,6 +23,7 @@ mod copy;
 mod counters;
 mod doubt;
 mod errors;
+mod large;
 mod login;
 mod memory;
 mod reload;
@@ -364,6 +365,10 @@ enum Quirk {
     NotIdle,
     /// The `Close` of the stale statement fails.
     CloseFails,
+    /// A notice of 1 MiB comes between the error and ReadyForQuery.
+    LongNoticeAfter,
+    /// One comes just before the error.
+    LongNoticeBefore,
     /// No statement is stale; each `Execute` is followed by a notice.
     Fresh,
 }
@@ -411,7 +416,13 @@ async fn stale_server(listener: TcpListener, server: Arc<StaleServer>) {
                             if server.quirk == Quirk::StatusBefore {
                                 r.extend_from_slice(&parameter_status("a", "1"));
                             }
+                            if server.quirk == Quirk::LongNoticeBefore {
+                                r.extend_from_slice(&large::long_error(b'N', "NOTICE", "00000"));
+                            }
                             r.extend_from_slice(&error_response("ERROR", "0A000", "stale"));
+                            if server.quirk == Quirk::LongNoticeAfter {
+                                r.extend_from_slice(&large::long_error(b'N', "NOTICE", "00000"));
+                            }
                             if server.quirk == Quirk::StatusAfter {
                                 r.extend_from_slice(&parameter_status("a", "1"));
                                 write_message(&mut r, b'N', b"SNOTICE\0\0");

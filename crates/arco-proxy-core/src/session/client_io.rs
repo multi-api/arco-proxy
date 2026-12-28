@@ -85,6 +85,13 @@ where
         Ok(())
     }
 
+    /// Writes a part of a message, at most [`FLUSH_AT`] bytes, for no longer than `client_write_timeout`.
+    pub(super) async fn write_part(&mut self, part: &[u8]) -> Result<(), SessionError> {
+        let limit = self.shared.config().node.client_write_timeout;
+        let write = self.stream.write_all(part);
+        within(Some(limit), CLIENT_WRITE_TIMEOUT, write).await
+    }
+
     /// The client sent nothing for as long as it may: FATAL, then the session ends.
     pub(super) async fn client_late(&mut self, late: Late) -> Result<(), SessionError> {
         let (sqlstate, message, setting) = if self.checkout.is_some() {
@@ -97,39 +104,40 @@ where
         Err(SessionError::ClientTimeout(setting))
     }
 
-    /// The one place that says whether the proxy may write a message of its own to the client. Not while one is partly
-    /// sent: the client would read it as part of that one. Then what waits in `out` is dropped too, and the client's
-    /// connection is to be closed without a word.
-    pub(super) fn may_speak(&mut self) -> bool {
+    /// The one place that decides whether the proxy writes a message of its own to the client: adds it to what waits in
+    /// `out`, unless one is partly sent, since the client would read it as part of that one. Then it returns false, all that
+    /// waits is dropped as well, and the client's connection is to be closed without a word.
+    fn add_or_silence(&mut self, message: &[u8]) -> bool {
         if self.mid_message {
             self.out = BytesMut::new();
-        }
-        !self.mid_message
-    }
-
-    /// Adds a message of the proxy's own to what waits for a client that goes on. While a message is partly sent there
-    /// is no going on: the session ends, and the client is closed without a word.
-    pub(super) fn say(&mut self, message: &[u8]) -> Result<(), SessionError> {
-        if !self.may_speak() {
-            return Err(SessionError::Server(
-                "a message to the client was cut short",
-            ));
+            return false;
         }
         self.out.extend_from_slice(message);
-        Ok(())
+        true
     }
 
-    /// Sends a FATAL error, unless the client [may not be spoken to](Self::may_speak), and closes the client side, best
-    /// effort and bounded by [`FAREWELL_TIMEOUT`], or by `client_write_timeout` if that is shorter and a server
-    /// connection waits for it.
+    /// Adds messages of the proxy's own to what waits for a client that goes on. While a message is partly sent there is no
+    /// going on: the client is closed without a word, and the session ends.
+    pub(super) async fn say(&mut self, messages: &[u8]) -> Result<(), SessionError> {
+        if self.add_or_silence(messages) {
+            return Ok(());
+        }
+        self.close_client().await;
+        Err(SessionError::CutShort)
+    }
+
+    /// Sends a FATAL error, unless a message is partly sent ([`Self::add_or_silence`]), and closes the client side.
     pub(super) async fn farewell(&mut self, sqlstate: &str, message: &str) {
+        self.add_or_silence(&error_response("FATAL", sqlstate, message));
+        self.close_client().await;
+    }
+
+    /// Writes what waits for the client and closes its side, best effort and bounded by [`FAREWELL_TIMEOUT`], or by
+    /// `client_write_timeout` if that is shorter and a server connection waits for it.
+    async fn close_client(&mut self) {
         let mut limit = FAREWELL_TIMEOUT;
         if self.checkout.is_some() {
             limit = limit.min(self.shared.config().node.client_write_timeout);
-        }
-        if self.may_speak() {
-            self.out
-                .extend_from_slice(&error_response("FATAL", sqlstate, message));
         }
         let _ = tokio::time::timeout(limit, async {
             let _ = self.write_out(None, "").await;

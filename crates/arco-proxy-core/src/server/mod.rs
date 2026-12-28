@@ -1,10 +1,10 @@
 //! One connection from the proxy to an upstream PostgreSQL server: connect, TLS, authenticate, send and receive.
 //!
-//! Neither [`ServerConn::send`] nor [`ServerConn::recv`] is cancel-safe (a partly read or written message would corrupt
-//! the stream): never race them in `tokio::select!` and drop the connection if one of them is cancelled. To write a
-//! long batch without deadlocking against a server that blocks on its own output, use [`ServerConn::send_or_recv`].
+//! [`ServerConn::send`] is not cancel-safe (a partly written message would corrupt the stream): never race it in
+//! `tokio::select!` and drop the connection if it is cancelled. To write a long batch without deadlocking against a server
+//! that blocks on its own output, use [`ServerConn::send_or_recv`].
 //!
-//! [`ServerConn::receive`] never holds a long message whole: it gives one in parts ([`LargeReply`]).
+//! A long message is never held whole: [`ServerConn::receive`] gives one in parts ([`LargeReply`]).
 
 mod auth;
 mod outgoing;
@@ -68,6 +68,13 @@ pub(crate) struct LargeReply {
     /// The body up to where the message has filled a chunk. Of an error it has the severity and the SQLSTATE, which
     /// PostgreSQL sends first.
     pub first: Bytes,
+}
+
+/// What the receive buffer has.
+enum Buffered {
+    Next(Received),
+    /// Not enough of the next message: that many bytes are needed, counted from its first.
+    Needs(usize),
 }
 
 /// Without the content, as for a [`Message`].
@@ -422,63 +429,18 @@ impl ServerConn {
         Ok(())
     }
 
-    /// Reads the next message. Keeps `params` current on ParameterStatus and `tx_status` on ReadyForQuery; the message
-    /// is returned unchanged either way.
-    pub async fn recv(&mut self) -> Result<Message, ServerError> {
-        loop {
-            if let Some(msg) = self.take_message()? {
-                return Ok(msg);
-            }
-            let want = self.read_size();
-            self.buf.reserve(want);
-            let n = self
-                .stream
-                .read_buf(&mut self.buf)
-                .await
-                .map_err(ServerError::Connect)?;
-            if n == 0 {
-                return Err(ServerError::Connect(io::ErrorKind::UnexpectedEof.into()));
-            }
-        }
-    }
-
     /// Reads the next message, one that announces more than 64 KiB only up to its first part: [`Self::next_part`] gives the
-    /// rest, all of which has to be read before the next message. Keeps `params` and `tx_status` current as
-    /// [`Self::recv`] does; the messages that takes are always whole.
+    /// rest, all of which has to be read before the next message. Keeps `params` current on ParameterStatus and
+    /// `tx_status` on ReadyForQuery; the messages that takes are always whole.
     ///
     /// A message that is too long is refused by its header, before anything of it is returned. Cancel-safe.
     pub(crate) async fn receive(&mut self) -> Result<Received, ServerError> {
-        let len = loop {
-            match self.next_len()? {
-                Some(len) => break len,
-                None => self.fill(5).await?,
+        loop {
+            match self.take_received()? {
+                Buffered::Next(received) => return Ok(received),
+                Buffered::Needs(bytes) => self.fill(bytes).await?,
             }
-        };
-        let tag = self.buf[0];
-        let read_whole = matches!(tag, b'S' | b'C' | b'Z' | b'K');
-        if read_whole && len > MAX_WHOLE {
-            return Err(ServerError::ReplyTooLarge);
         }
-        if len > READ_CHUNK && !read_whole {
-            self.fill(READ_CHUNK).await?;
-            let mut first = self.buf.split_to(READ_CHUNK);
-            first.advance(5);
-            self.large_left = len - 4 - first.len();
-            return Ok(Received::Large(LargeReply {
-                tag,
-                len,
-                first: first.freeze(),
-            }));
-        }
-        self.fill(1 + len).await?;
-        let msg = self
-            .take_message()?
-            .ok_or(ServerError::Protocol("incomplete message"))?;
-        if len > READ_CHUNK {
-            // Not a byte of the room this one took is kept.
-            self.buf = BytesMut::from(&self.buf[..]);
-        }
-        Ok(Received::Whole(msg))
     }
 
     /// The next part of the large message, at most 64 KiB; None after its last. Cancel-safe.
@@ -498,47 +460,57 @@ impl ServerConn {
         Ok(())
     }
 
-    /// Reads until `need` bytes are in the buffer: never more than that or a chunk in all, and the buffer has room for no
-    /// more than two chunks unless `need` is more. Cancel-safe: what was read stays in the buffer.
+    /// Reads until `need` bytes are in the buffer: never more than that or a chunk in all. Cancel-safe: what was read stays
+    /// in the buffer.
     async fn fill(&mut self, need: usize) -> Result<(), ServerError> {
-        let room = need.max(READ_CHUNK);
         while self.buf.len() < need {
-            if self.buf.capacity() < room {
-                self.buf.reserve(room - self.buf.len());
-            }
-            if self.buf.capacity() > room.max(2 * READ_CHUNK) {
-                // What a longer message left.
-                let mut smaller = BytesMut::with_capacity(room);
-                smaller.extend_from_slice(&self.buf);
-                self.buf = smaller;
-            }
-            let free = room - self.buf.len();
-            let mut free = (&mut self.buf).limit(free);
-            let read = self.stream.read_buf(&mut free).await;
-            if read.map_err(ServerError::Connect)? == 0 {
-                return Err(ServerError::Connect(io::ErrorKind::UnexpectedEof.into()));
-            }
+            poll_fn(|cx| self.poll_fill(cx, need)).await?;
         }
         Ok(())
     }
 
+    /// One read towards `need` bytes, which are more than the buffer has. The buffer has room for no more than two chunks
+    /// unless `need` is more.
+    fn poll_fill(&mut self, cx: &mut Context<'_>, need: usize) -> Poll<Result<(), ServerError>> {
+        let room = need.max(READ_CHUNK);
+        if self.buf.capacity() < room {
+            self.buf.reserve(room - self.buf.len());
+        }
+        if self.buf.capacity() > room.max(2 * READ_CHUNK) {
+            // What a longer message left.
+            let mut smaller = BytesMut::with_capacity(room);
+            smaller.extend_from_slice(&self.buf);
+            self.buf = smaller;
+        }
+        let free = room - self.buf.len();
+        let mut free = (&mut self.buf).limit(free);
+        let read = pin!(self.stream.read_buf(&mut free)).poll(cx);
+        Poll::Ready(match ready!(read) {
+            Ok(0) => Err(ServerError::Connect(io::ErrorKind::UnexpectedEof.into())),
+            Ok(_) => Ok(()),
+            Err(e) => Err(ServerError::Connect(e)),
+        })
+    }
+
     /// Writes what is left of `out` (from `pos`) and flushes, reading what the server sends meanwhile, so that a long
     /// batch cannot deadlock against a server that has stopped reading because its own output is not being read.
-    /// Returns a message as soon as one is complete (call again to go on writing; `pos` keeps the progress) and `None`
-    /// once everything is written and flushed. Not cancel-safe, like `send`.
-    pub async fn send_or_recv(
+    /// Returns a message as soon as [`Self::receive`] would (call again to go on writing, once all parts of a large one are
+    /// read; `pos` keeps the progress) and `None` once everything is written and flushed. Not cancel-safe, like `send`.
+    pub(crate) async fn send_or_recv(
         &mut self,
         out: &Outgoing,
         pos: &mut WritePos,
-    ) -> Result<Option<Message>, ServerError> {
+    ) -> Result<Option<Received>, ServerError> {
         self.writing = true;
         loop {
-            if let Some(msg) = self.take_message()? {
-                self.writing = !pos.is_at_end(out);
-                return Ok(Some(msg));
-            }
-            let want = self.read_size();
-            if poll_fn(|cx| self.poll_write_or_read(cx, out.parts(), pos, want)).await? {
+            let need = match self.take_received()? {
+                Buffered::Next(received) => {
+                    self.writing = !pos.is_at_end(out);
+                    return Ok(Some(received));
+                }
+                Buffered::Needs(bytes) => bytes,
+            };
+            if poll_fn(|cx| self.poll_write_or_read(cx, out.parts(), pos, need)).await? {
                 self.writing = false;
                 return Ok(None);
             }
@@ -582,21 +554,12 @@ impl ServerConn {
         cx: &mut Context<'_>,
         parts: &[Bytes],
         pos: &mut WritePos,
-        want: usize,
+        need: usize,
     ) -> Poll<Result<bool, ServerError>> {
         if let Poll::Ready(written) = self.poll_write(cx, parts, pos) {
             return Poll::Ready(written.map(|()| true));
         }
-        self.buf.reserve(want);
-        let read = pin!(self.stream.read_buf(&mut self.buf)).poll(cx);
-        match read {
-            Poll::Ready(Ok(0)) => Poll::Ready(Err(ServerError::Connect(
-                io::ErrorKind::UnexpectedEof.into(),
-            ))),
-            Poll::Ready(Ok(_)) => Poll::Ready(Ok(false)),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(ServerError::Connect(e))),
-            Poll::Pending => Poll::Pending,
-        }
+        self.poll_fill(cx, need).map_ok(|()| false)
     }
 
     /// The length word of the buffered message, once its header is complete.
@@ -619,37 +582,41 @@ impl ServerConn {
         }
     }
 
-    /// How much room to make before the next read: for the rest of the current message, which [`Self::take_message`] has
-    /// found to be no longer than allowed. All at once: a buffer that grew by steps would be copied to a larger one, and
-    /// both be held. What the server has not sent yet is address space, not memory.
-    fn read_size(&self) -> usize {
-        match self.announced_len() {
-            Some(len) => (1 + len).saturating_sub(self.buf.len()).max(1),
-            None => READ_CHUNK,
-        }
-    }
-
-    /// A complete message from the buffer, without reading. One that is too long is refused by its header, with no more
-    /// of it read than came along.
-    fn take_message(&mut self) -> Result<Option<Message>, ServerError> {
+    /// The next message, or the first part of a large one, if the buffer has it. Reads nothing. One that is too long is
+    /// refused by its header.
+    fn take_received(&mut self) -> Result<Buffered, ServerError> {
         let Some(len) = self.next_len()? else {
-            return Ok(None);
+            return Ok(Buffered::Needs(5));
         };
-        if self.buf.len() < 1 + len {
-            return Ok(None);
+        let tag = self.buf[0];
+        let read_whole = matches!(tag, b'S' | b'C' | b'Z' | b'K');
+        if read_whole && len > MAX_WHOLE {
+            return Err(ServerError::ReplyTooLarge);
         }
-        let mut frame = self.buf.split_to(1 + len);
-        let tag = frame[0];
+        let large = len > READ_CHUNK && !read_whole;
+        let size = if large { READ_CHUNK } else { 1 + len };
+        if self.buf.len() < size {
+            return Ok(Buffered::Needs(size));
+        }
+        let mut frame = self.buf.split_to(size);
         frame.advance(5);
-        if self.buf.is_empty() && self.buf.capacity() > 4 * READ_CHUNK {
-            self.buf = BytesMut::new();
+        let payload = frame.freeze();
+        if large {
+            self.large_left = len - 4 - payload.len();
+            let first = payload;
+            return Ok(Buffered::Next(Received::Large(LargeReply {
+                tag,
+                len,
+                first,
+            })));
         }
-        let msg = Message {
-            tag,
-            payload: frame.freeze(),
-        };
+        if len > READ_CHUNK {
+            // Not a byte of the room this one took is kept.
+            self.buf = BytesMut::from(&self.buf[..]);
+        }
+        let msg = Message { tag, payload };
         self.track(&msg);
-        Ok(Some(msg))
+        Ok(Buffered::Next(Received::Whole(msg)))
     }
 
     fn track(&mut self, msg: &Message) {
@@ -980,12 +947,15 @@ mod tests {
             conn.set_max_message(MAX);
             let longest = framed(tag, &vec![0; MAX - 4]);
             server.write_all(&longest).await.unwrap();
-            let msg = conn.recv().await.expect("just fits");
-            assert_eq!((msg.tag, msg.payload.len()), (tag, MAX - 4));
+            let len = match conn.receive().await.expect("just fits") {
+                Received::Whole(msg) => msg.payload.len(),
+                Received::Large(large) => body(&mut conn, large).await.len(),
+            };
+            assert_eq!(len, MAX - 4, "{}", tag as char);
             // Nothing of the body comes.
             let header = [&[tag][..], &(MAX as u32 + 1).to_be_bytes()].concat();
             server.write_all(&header).await.unwrap();
-            let refused = tokio::time::timeout(Duration::from_secs(5), conn.recv()).await;
+            let refused = tokio::time::timeout(Duration::from_secs(5), conn.receive()).await;
             assert!(matches!(refused, Ok(Err(ServerError::ReplyTooLarge))));
             assert!(conn.buf.capacity() <= 4 * READ_CHUNK);
         }
@@ -1015,12 +985,9 @@ mod tests {
         assert!(!conn.buf.try_reclaim(more), "a longer one is kept");
     }
 
-    /// Leaves in the buffer of `conn` what a long message that the relay has read leaves.
-    async fn grown(conn: &mut ServerConn, server: &mut DuplexStream) {
-        let row = framed(b'D', &pattern(1 << 20));
-        let (msg, sent) = tokio::join!(conn.recv(), server.write_all(&row));
-        sent.unwrap();
-        assert_eq!(msg.unwrap().payload.len(), 1 << 20);
+    /// Gives `conn` a receive buffer far larger than it is to keep.
+    fn grown(conn: &mut ServerConn) {
+        conn.buf = BytesMut::with_capacity(1 << 20);
         assert!(conn.buf.try_reclaim(MOST + 1), "nothing to give back");
     }
 
@@ -1073,7 +1040,7 @@ mod tests {
         // The server's bytes come in little pieces, in chunks, or more at a time than is read at once.
         for size in [1000, READ_CHUNK, 1 << 20] {
             let (mut conn, mut server) = piped(size).await;
-            grown(&mut conn, &mut server).await;
+            grown(&mut conn);
             let sent = [framed(b'D', &row), framed(b'D', &row), framed(b'Z', b"T")].concat();
             let writer = tokio::spawn(async move {
                 server.write_all(&sent).await.unwrap();
@@ -1218,10 +1185,48 @@ mod tests {
             conn.receive().await,
             Err(ServerError::Protocol(_))
         ));
-        assert!(matches!(conn.recv().await, Err(ServerError::Protocol(_))));
+        let (nothing, mut pos) = (Outgoing::new().finish(), WritePos::default());
+        assert!(matches!(
+            conn.send_or_recv(&nothing, &mut pos).await,
+            Err(ServerError::Protocol(_))
+        ));
         assert!(!conn.is_usable());
         assert!(body(&mut conn, first).await == pattern(200_000));
         assert!(conn.is_usable());
+    }
+
+    /// While a batch is written a large message comes in parts as well, whether the server reads meanwhile or not, and the
+    /// buffer stays small.
+    #[tokio::test]
+    async fn a_large_message_comes_in_parts_while_a_batch_is_written() {
+        let (mut conn, mut server) = piped(READ_CHUNK).await;
+        grown(&mut conn);
+        let (row, batch) = (pattern(1 << 20), Bytes::from(pattern(3 << 20)));
+        let mut out = Outgoing::new();
+        out.bytes(batch.clone());
+        let (out, mut pos) = (out.finish(), WritePos::default());
+        let sent = framed(b'D', &row);
+        let scripted = tokio::spawn(async move {
+            let mut got = vec![0; 3 << 20];
+            for part in got.chunks_mut(1 << 20) {
+                server.write_all(&sent).await.unwrap();
+                server.read_exact(part).await.unwrap();
+            }
+            (server, got)
+        });
+        let mut rows = 0;
+        while let Some(received) = conn.send_or_recv(&out, &mut pos).await.unwrap() {
+            let Received::Large(first) = received else {
+                panic!("whole");
+            };
+            assert!(conn.writing);
+            assert!(body(&mut conn, first).await == row);
+            holds_little(&mut conn);
+            rows += 1;
+        }
+        assert_eq!(rows, 3);
+        assert!(!conn.writing);
+        assert!(scripted.await.unwrap().1 == batch);
     }
 
     /// Answers the next query with `reply`.
@@ -1241,7 +1246,7 @@ mod tests {
         let null = (-1i32).to_be_bytes();
         let row = framed(b'D', &[&columns[..], &value, &null].concat());
 
-        grown(&mut conn, &mut server).await;
+        grown(&mut conn);
         let reply = [row.clone(), end.clone()].concat();
         let answered = tokio::spawn(answers(server, reply));
         conn.simple("select").await.unwrap();
@@ -1254,7 +1259,7 @@ mod tests {
             b'D',
             &[&1u16.to_be_bytes()[..], &1i32.to_be_bytes(), b"1"].concat(),
         );
-        grown(&mut conn, &mut server).await;
+        grown(&mut conn);
         let reply = [small.clone(), row, small.clone(), end.clone()].concat();
         let answered = tokio::spawn(answers(server, reply));
         let refused = conn.rows("select", usize::MAX).await;

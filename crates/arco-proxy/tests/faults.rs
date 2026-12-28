@@ -21,7 +21,9 @@ use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
 use arco_proxy_core::protocol::{Message, read_message, write_message};
 use test_support::http::get;
-use test_support::raw::{RawClient, bind, error_fields, execute, parse, query, sync, tags, values};
+use test_support::raw::{
+    RawClient, bind, describe, error_fields, execute, parse, query, sync, tags, values,
+};
 use test_support::relay::Relay;
 use test_support::{
     TestPg, TestProxy, UpstreamTls, admin_client, assert_upstream_encryption, create_tenant,
@@ -436,12 +438,61 @@ async fn connection_cut_mid_result_is_a_lost_server() {
     }
 }
 
+/// A row of 16 MiB is passed on as it comes, so half of it is with the client when the server is lost. Anything the proxy
+/// said now would be read as more of the row: the connection just ends.
+#[tokio::test]
+async fn backend_killed_mid_row() {
+    const VALUE: usize = 16 * 1024 * 1024;
+    for pg in [plain_pg(), test_pg_tls()] {
+        let Some(pg) = pg else {
+            skipped("ARCO_TEST_PG or ARCO_TEST_PG_TLS is not set");
+            continue;
+        };
+        let relay = Relay::start(&pg).await;
+        let env = setup("mid_row", "", 1, &pg, &relay.pg()).await;
+        let mut other = env.login().await;
+        let sql = format!("select repeat('x', {VALUE})");
+        let described = [
+            parse("", &sql, &[]),
+            bind("", "", &[]),
+            describe(b'P', ""),
+            execute("", 0),
+            sync(),
+        ];
+        for (n, frames, before) in [(1, &[query(&sql)][..], "T"), (2, &described, "12T")] {
+            let mut c = env.login().await;
+            backend_pid(&mut c).await;
+            relay.cut_after(1_000_000);
+            c.send_all(frames).await;
+            for tag in before.bytes() {
+                assert_eq!(c.recv().await.tag, tag);
+            }
+            let rest = tokio::time::timeout(SOON, c.rest()).await;
+            let (got, end) = rest.expect("closed");
+            assert!(end.is_ok(), "{end:?}");
+            let mut start = vec![b'D'];
+            start.extend_from_slice(&(VALUE as u32 + 10).to_be_bytes());
+            start.extend_from_slice(&1u16.to_be_bytes());
+            start.extend_from_slice(&(VALUE as u32).to_be_bytes());
+            assert!(got.starts_with(&start), "the header of the row");
+            assert!(got.len() > 500_000 && got.len() < 1_000_000);
+            assert!(got[start.len()..].iter().all(|&b| b == b'x'));
+            env.expect_lost().await;
+            relay.mend();
+            backend_pid(&mut other).await;
+            let after = env.at_rest().await;
+            assert_eq!(after["server_lost_total"], n);
+            assert_eq!(after["servers_idle"], 1);
+        }
+    }
+}
+
 /// A message of a reply that announces more than `max_server_message` is never held: its server connection is closed and
 /// the client told why, whatever kind of message it is and wherever it comes. One of just that length passes.
 #[tokio::test]
 async fn a_reply_over_max_server_message_is_a_lost_server() {
-    const TOLD: &str =
-        "the server connection was closed: a message of the reply exceeds max_server_message";
+    const TOLD: &str = "the server connection was closed: a message of the reply exceeds max_server_message, or 1 MiB \
+         if it is the report of a parameter or the end of a statement";
     let Some(pg) = test_pg() else {
         return skipped("ARCO_TEST_PG is not set");
     };

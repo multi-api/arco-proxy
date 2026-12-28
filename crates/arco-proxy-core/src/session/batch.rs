@@ -11,6 +11,7 @@ use crate::server::{LargeReply, Outgoing, Received, ServerConn, ServerError, Wri
 
 use super::error::SessionError;
 use super::extended::{Event, Plan, Request, Start, memory_cost};
+use super::large::{is_last, summary};
 use super::params::Tags;
 use super::simple::clears_statements;
 use super::statements::StatementId;
@@ -129,7 +130,8 @@ where
             let plan = extended::refuse_batch("53200", OUT_OF_MEMORY);
             return self.send_plan(plan, None).await;
         }
-        self.say(&error_response("ERROR", "53200", OUT_OF_MEMORY))?;
+        self.say(&error_response("ERROR", "53200", OUT_OF_MEMORY))
+            .await?;
         self.replies.start_discarding();
         self.flush().await
     }
@@ -206,19 +208,19 @@ where
                 // An earlier batch failed before reaching a server: skip to the Sync, as PostgreSQL would.
                 if reqs.iter().any(Request::is_sync) {
                     self.replies.synced();
-                    self.say(&ready_for_query(b'I'))?;
+                    self.say(&ready_for_query(b'I')).await?;
                 }
                 return self.flush().await;
             }
-            if extended::answer_locally(&reqs, &mut self.statements, &mut self.out) {
-                // Nothing to add: this drops what was just answered if the client may not be spoken to.
-                self.say(&[])?;
+            let mut answers = BytesMut::new();
+            if extended::answer_locally(&reqs, &mut self.statements, &mut answers) {
+                self.say(&answers).await?;
                 return self.flush().await;
             }
             if !self.checkout().await? {
                 // The error stands at the first message; the rest is skipped up to Sync.
                 if reqs.iter().any(Request::is_sync) {
-                    self.say(&ready_for_query(b'I'))?;
+                    self.say(&ready_for_query(b'I')).await?;
                 } else {
                     self.replies.start_discarding();
                 }
@@ -406,6 +408,12 @@ where
         at: usize,
         ready: Message,
     ) -> Result<(), SessionError> {
+        self.report_stale(error, at);
+        self.on_server(ready).await.map(drop)
+    }
+
+    /// Puts the withheld `error` in its place among what waits for the client.
+    fn report_stale(&mut self, error: Message, at: usize) {
         self.replies.disarm();
         self.poisoned = true;
         let later = self.out.split_off(at);
@@ -414,7 +422,6 @@ where
         let conn = self.checkout.as_mut().expect("a retry needs a connection");
         self.params
             .on_batch_reply(&error, conn.session_mut(), &self.replies);
-        self.on_server(ready).await.map(drop)
     }
 
     /// Sends a planned batch on the held connection and relays the replies. `memory`: the budget held by the client
@@ -444,7 +451,7 @@ where
         // A ReadyForQuery that releases the connection can only follow the last byte, but stop if it did.
         while let Some(conn) = self.checkout.as_mut() {
             match conn.send_or_recv(&batch, &mut pos).await {
-                Ok(Some(msg)) => client_copy |= self.on_server(msg).await?,
+                Ok(Some(received)) => client_copy |= self.on_received(received).await?,
                 Ok(None) => break,
                 Err(e) => return self.server_failed(&e).await,
             }
@@ -474,17 +481,61 @@ where
             let Some(conn) = self.checkout.as_mut() else {
                 return self.desync().await;
             };
-            let msg = match conn.recv().await {
-                Ok(m) => m,
+            let received = match conn.receive().await {
+                Ok(received) => received,
                 Err(e) => return self.server_failed(&e).await,
             };
-            client_copy |= self.on_server(msg).await?;
+            client_copy |= self.on_received(received).await?;
         }
+    }
+
+    /// Takes one server message, a large one to its last part. Returns what [`Self::on_server`] does.
+    async fn on_received(&mut self, received: Received) -> Result<bool, SessionError> {
+        match received {
+            Received::Whole(msg) => self.on_server(msg).await,
+            Received::Large(large) => self.on_large(large).await,
+        }
+    }
+
+    /// [`Self::on_server`] for a large message, which goes straight to the client if it is owed to it. Only then is it taken
+    /// by the reply slots: what they add of the proxy's own comes after it.
+    ///
+    /// An error is not withheld for a second send, whatever it says, as it would have to be held.
+    async fn on_large(&mut self, large: LargeReply) -> Result<bool, SessionError> {
+        if is_last(&large) {
+            return self.server_lost().await.map(|()| false);
+        }
+        if let Some(Retry {
+            stale: Some(stale), ..
+        }) = self.retry.take_if(|r| r.stale.is_some())
+        {
+            // Of a batch that failed only notices still come. One that is not to be held gives the second send up.
+            if !matches!(large.tag, b'N' | b'A') {
+                return self.desync().await.map(|()| false);
+            }
+            self.report_stale(stale.error, stale.at);
+            self.stream(large).await?;
+            return match stale.ready {
+                Some(ready) => self.on_server(ready).await,
+                None => Ok(false),
+            };
+        }
+        let msg = summary(&large);
+        match self.replies.forwards(msg.tag) {
+            Ok(true) => self.stream(large).await?,
+            Ok(false) => {
+                drop(large);
+                self.skip().await?;
+            }
+            Err(_) => return self.desync().await.map(|()| false),
+        }
+        self.on_reply(msg, true).await
     }
 
     /// Passes one server message through the reply slots, unless it belongs to a batch that is to be sent again. Returns
     /// whether COPY data must now come from the client.
     async fn on_server(&mut self, msg: Message) -> Result<bool, SessionError> {
+        debug_assert!(!self.mid_message);
         if msg.tag == b'E' && is_fatal(&msg.payload) {
             return self.server_lost().await.map(|()| false);
         }
@@ -524,6 +575,13 @@ where
                 return Ok(false);
             }
         }
+        self.on_reply(msg, false).await
+    }
+
+    /// Passes a message through the reply slots. `large`: only its [`summary`] is left, and the client has it already if it
+    /// is to have it.
+    async fn on_reply(&mut self, msg: Message, large: bool) -> Result<bool, SessionError> {
+        let conn = self.checkout.as_mut().expect("a reply needs a connection");
         if matches!(msg.tag, b'C' | b'I' | b's') {
             let (cleared, server) = (clears_statements(&msg), conn.statements_mut());
             self.replies
@@ -533,6 +591,7 @@ where
             .on_batch_reply(&msg, conn.session_mut(), &self.replies);
         let event = self.replies.on_server(
             &msg,
+            large,
             &mut self.out,
             &mut self.statements,
             conn.statements_mut(),

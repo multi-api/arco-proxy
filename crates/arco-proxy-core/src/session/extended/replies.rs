@@ -57,7 +57,7 @@ pub(super) fn result_formats(msg: &Message) -> Option<u16> {
 }
 
 /// The SQLSTATE of an ErrorResponse payload.
-pub(super) fn sqlstate(payload: &[u8]) -> Option<&[u8]> {
+pub(in crate::session) fn sqlstate(payload: &[u8]) -> Option<&[u8]> {
     payload
         .split(|b| *b == 0)
         .find_map(|f| f.strip_prefix(b"C"))
@@ -380,17 +380,47 @@ impl Replies {
         }
     }
 
-    /// Takes one server message: writes what the client should see to `out` and moves along the slots.
+    /// Whether a message of this kind goes to the client, before any of it is sent. For a large one, which is then given to
+    /// [`Self::on_server`] once the client has all of it.
+    pub(crate) fn forwards(&self, tag: u8) -> Result<bool, Violation> {
+        if matches!(tag, b'N' | b'A' | b'S') {
+            return Ok(true);
+        }
+        let kind = self.slots.front().map(|s| &s.kind);
+        match kind.ok_or(Violation)? {
+            Kind::Server(expect) => match classify(*expect, tag) {
+                Step::Bad => Err(Violation),
+                Step::CopyBoth => Ok(false),
+                _ => Ok(true),
+            },
+            Kind::Swallow(expect) => match classify(*expect, tag) {
+                Step::End => Ok(false),
+                Step::Error => Ok(true),
+                _ => Err(Violation),
+            },
+            Kind::Replace(_) if tag == b'E' => Ok(false),
+            _ => Err(Violation),
+        }
+    }
+
+    /// Takes one server message: writes what the client should see to `out` and moves along the slots. Of a `large` one,
+    /// which is passed on apart from this, only the kind and the SQLSTATE are looked at, and it is not written.
     pub(crate) fn on_server(
         &mut self,
         msg: &Message,
+        large: bool,
         out: &mut BytesMut,
         client: &mut ClientStatements,
         server: &mut ServerStatements,
     ) -> Result<Event, Violation> {
+        let relay = |out: &mut BytesMut| {
+            if !large {
+                write_message(out, msg.tag, &msg.payload);
+            }
+        };
         // NoticeResponse, NotificationResponse and ParameterStatus can come at any time.
         if matches!(msg.tag, b'N' | b'A' | b'S') {
-            write_message(out, msg.tag, &msg.payload);
+            relay(out);
             return Ok(Event::Relayed);
         }
         enum Head {
@@ -427,16 +457,16 @@ impl Replies {
         let event = match head {
             Head::Server(expect) => match classify(expect, msg.tag) {
                 Step::Pass => {
-                    write_message(out, msg.tag, &msg.payload);
+                    relay(out);
                     Event::Relayed
                 }
                 Step::CopyIn => {
-                    write_message(out, msg.tag, &msg.payload);
+                    relay(out);
                     Event::CopyIn
                 }
                 Step::CopyBoth => Event::CopyBoth,
                 Step::End => {
-                    write_message(out, msg.tag, &msg.payload);
+                    relay(out);
                     self.pass_head();
                     self.executed |= expect == Expect::Execute && msg.tag == b'C';
                     if msg.tag == b'Z' {
@@ -448,7 +478,7 @@ impl Replies {
                     }
                 }
                 Step::Error => {
-                    write_message(out, msg.tag, &msg.payload);
+                    relay(out);
                     self.check_error(expect, shared, &msg.payload);
                     self.fail_head(client, server);
                     Event::Relayed
@@ -461,7 +491,7 @@ impl Replies {
                     Event::Relayed
                 }
                 Step::Error => {
-                    write_message(out, msg.tag, &msg.payload);
+                    relay(out);
                     self.check_error(expect, shared, &msg.payload);
                     self.fail_head(client, server);
                     Event::Relayed
@@ -998,16 +1028,94 @@ mod tests {
         w.send(vec![parse("", "select 1"), ok(b'S')]);
         assert!(
             w.replies
-                .on_server(&rfq(), &mut w.out, &mut w.client, &mut w.server)
+                .on_server(&rfq(), false, &mut w.out, &mut w.client, &mut w.server)
                 .is_err()
         );
         let mut w = World::new(10);
         assert!(
             w.replies
-                .on_server(&ok(b'1'), &mut w.out, &mut w.client, &mut w.server)
+                .on_server(&ok(b'1'), false, &mut w.out, &mut w.client, &mut w.server)
                 .is_err(),
             "nothing was asked"
         );
+    }
+
+    /// Whether a large message is for the client is known before any of it is sent, and is what becomes of a short one.
+    #[test]
+    fn what_is_forwarded_is_what_would_be_written() {
+        let batches: [fn(&mut World) -> Vec<Message>; 6] = [
+            // Swallowed: the `Parse` of a statement the connection lacks.
+            |w| {
+                w.client.insert(b"s1", body("select 1"));
+                vec![bind("s1"), execute(), ok(b'S')]
+            },
+            // Replaced: a statement that is not there.
+            |_| vec![bind("none"), ok(b'S')],
+            |_| vec![execute(), ok(b'S')],
+            |_| vec![parse("", "select 1"), ok(b'S')],
+            |w| {
+                w.server.insert(body("select 1").id());
+                vec![parse("s", "select 1"), target(b'D', b'S', "s"), ok(b'S')]
+            },
+            |_| vec![],
+        ];
+        let mut seen = [0; 3];
+        for batch in batches {
+            for &tag in b"123CDEGHINSTWZcdnst" {
+                let mut w = World::new(10);
+                let msgs = batch(&mut w);
+                if !msgs.is_empty() {
+                    w.send(msgs);
+                }
+                w.seen();
+                let forwards = w.replies.forwards(tag);
+                let msg = match tag {
+                    b'E' => err(),
+                    b'Z' => rfq(),
+                    _ => ok(tag),
+                };
+                let (out, client) = (&mut w.out, &mut w.client);
+                let taken = w.replies.on_server(&msg, false, out, client, &mut w.server);
+                assert_eq!(forwards.is_err(), taken.is_err(), "{}", tag as char);
+                let Ok(forwards) = forwards else {
+                    seen[2] += 1;
+                    continue;
+                };
+                // The error the proxy puts in the place of another has a SQLSTATE of its own.
+                let first = w.seen().into_iter().next();
+                let first = first.is_some_and(|m| m.0 == tag as char && m.1 != "26000");
+                assert_eq!(forwards, first, "{}", tag as char);
+                seen[usize::from(forwards)] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n >= 3), "{seen:?}");
+    }
+
+    /// A large message moves the slots as a short one does, and only what the proxy adds behind it is written.
+    #[test]
+    fn a_large_message_is_not_written_again() {
+        let mut w = World::new(10);
+        w.server.insert(body("select 1").id());
+        w.send(vec![
+            target(b'D', b'P', ""),
+            parse("s1", "select 1"),
+            execute(),
+            ok(b'S'),
+        ]);
+        let take = |w: &mut World, msg: Message| {
+            assert!(w.replies.forwards(msg.tag).unwrap());
+            let (out, client) = (&mut w.out, &mut w.client);
+            let taken = w.replies.on_server(&msg, true, out, client, &mut w.server);
+            assert_eq!(taken.unwrap(), Event::Relayed);
+        };
+        take(&mut w, ok(b'T'));
+        assert_eq!(tags(&w.seen()), "1", "the synthesised reply alone");
+        take(&mut w, ok(b'D'));
+        take(&mut w, m(b'E', b"C22012\0\0"));
+        assert_eq!(tags(&w.seen()), "");
+        assert!(w.replies.discarding());
+        w.reply(vec![rfq()]);
+        assert_eq!(tags(&w.seen()), "Z");
     }
 
     fn stale_error() -> Message {

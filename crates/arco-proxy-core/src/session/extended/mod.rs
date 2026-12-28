@@ -50,6 +50,7 @@ use plan::Slot;
 pub(crate) use plan::{
     IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Start, plan, refuse_batch, refuse_query, repeatable,
 };
+pub(super) use replies::sqlstate;
 pub(crate) use replies::{Event, Replies, shown};
 pub(crate) use request::{
     PlanCost, Request, WAITING_CLOSE_COST, answer_locally, decode, detached, memory_cost,
@@ -240,7 +241,7 @@ mod tests {
                         self.replies.check_clear(cleared, client, server);
                     }
                     self.replies
-                        .on_server(r, &mut self.out, &mut self.client, &mut self.server)
+                        .on_server(r, false, &mut self.out, &mut self.client, &mut self.server)
                         .expect("expected reply")
                 })
                 .collect()

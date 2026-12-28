@@ -5,12 +5,17 @@ use arco_proxy_core::Secret;
 use arco_proxy_core::protocol::{Message, read_message, write_message};
 use arco_proxy_core::{ScramClient, protocol::MAX_STARTUP_LEN};
 use bytes::BytesMut;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Duration;
 
+/// What a [`RawClient`] talks over: TCP, or TLS that the test negotiated.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> Stream for S {}
+
 pub struct RawClient {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     buf: BytesMut,
     /// ParameterStatus values received at startup.
     pub params: Vec<(String, String)>,
@@ -90,6 +95,16 @@ impl RawClient {
         password: &str,
     ) -> Result<Self, (String, String)> {
         let stream = TcpStream::connect((host, port)).await.expect("tcp connect");
+        Self::connect_over(Box::new(stream), version, params, password).await
+    }
+
+    /// Asks for protocol `version` with the startup parameters `params` on a connection that is open already.
+    pub async fn connect_over(
+        stream: Box<dyn Stream>,
+        version: u32,
+        params: &[(&str, &str)],
+        password: &str,
+    ) -> Result<Self, (String, String)> {
         let mut c = Self {
             stream,
             buf: BytesMut::new(),
@@ -181,7 +196,7 @@ impl RawClient {
             .await
             .expect("tcp connect");
         let mut c = Self {
-            stream,
+            stream: Box::new(stream),
             buf: BytesMut::new(),
             params: Vec::new(),
             backend_key: (0, Vec::new()),
@@ -259,6 +274,19 @@ impl RawClient {
     /// The next message, or `None` once the peer has closed the connection.
     pub async fn try_recv(&mut self) -> Option<Message> {
         read_message(&mut self.stream, &mut self.buf).await.ok()
+    }
+
+    /// Every byte up to the end of the stream, and how that came: an error if it was not in good order, which over TLS
+    /// is an end that the peer did not announce.
+    pub async fn rest(&mut self) -> (BytesMut, std::io::Result<()>) {
+        let mut bytes = std::mem::take(&mut self.buf);
+        loop {
+            match self.stream.read_buf(&mut bytes).await {
+                Ok(0) => return (bytes, Ok(())),
+                Ok(_) => {}
+                Err(e) => return (bytes, Err(e)),
+            }
+        }
     }
 
     /// Sends a simple Query.
