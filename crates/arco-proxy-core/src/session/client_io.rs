@@ -69,7 +69,8 @@ where
     /// is not cut short for a client that keeps reading it.
     ///
     /// A whole chunk or more is a part of a result that goes on: one chunk of the buffer stays for what follows. Less is
-    /// the end of what there is to say, and a buffer of a chunk or more is given back, so that an idle client keeps little.
+    /// the end of what there is to say, and a buffer of a chunk or more is given back. So an idle client keeps less than a
+    /// chunk, or exactly one if the end of its last result, ReadyForQuery included, filled it: until the next flush.
     pub(super) async fn write_out(
         &mut self,
         limit: Option<Duration>,
@@ -89,8 +90,8 @@ where
         within(limit, setting, self.stream.flush()).await?;
         let room = self.out.capacity();
         if room > FLUSH_AT || (room == FLUSH_AT && !goes_on) {
-            // The new one is made before the old one is freed: the other way round the allocator tends to give the memory
-            // back to the system and ask for it again, for every chunk.
+            // The new one is made before the old one is freed: the other way round was clearly slower on
+            // long rows with glibc, whose allocator seems to give the memory back to the system and ask for it again.
             self.out = BytesMut::with_capacity(if goes_on { FLUSH_AT } else { 0 });
         }
         Ok(())

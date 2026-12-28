@@ -1,6 +1,7 @@
 //! Limits on connections, through the real binary: sockets that have not logged in have their own cap
 //! (`max_unauthenticated`) and time bound (`startup_timeout`), apart from the authenticated clients (`max_clients`).
-//! They need the throwaway PostgreSQL (`scripts/test-pg.sh up`) and skip when `ARCO_TEST_PG` is unset.
+//! They need the throwaway PostgreSQL (`scripts/test-pg.sh up`) and skip when `ARCO_TEST_PG` is unset, except
+//! `twenty_large_rows_at_once_stay_small`, whose server is a scripted one.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -589,23 +590,15 @@ async fn a_crowd_of_large_statements_stays_within_the_limit() {
 /// The most of a reply that is held for each server connection.
 const REPLY: usize = 256 * 1024;
 
-/// How much more than [`REPLY`] for each server connection the process may grow by:
-/// - 128 KiB for each connection, for the buffers of the TLS library: 64 KiB of what goes to the client, and of what
-///   comes from the server a record and the text of one or two, of 16 KiB each;
-/// - 128 KiB for each thread, which is what glibc's allocator keeps free at the end of a thread's memory before it gives
-///   any back.
-///
-/// Twenty rows of 100 bytes at once make the process grow by less than 1 MiB.
-const fn allowance(connections: usize) -> usize {
-    (connections + THREADS) * 128 * 1024
-}
-
 /// Rows of 1 MiB, one after another, and one over `max_server_message`: they are passed on in parts, so the process does
 /// not grow with their length, and the refusal of the last costs nothing either.
 #[tokio::test]
 async fn a_crowd_of_large_replies_stays_within_the_limit() {
     const CONNECTIONS: usize = 8;
-    const LIMIT: usize = CONNECTIONS * REPLY + allowance(CONNECTIONS);
+    /// For what is not reply data: the buffers of the TLS library toward the server, if it has TLS, and mostly what glibc's
+    /// allocator keeps free for each thread. Measured in all, with [`THREADS`] threads and a debug build: grown by 1.7 to
+    /// 2.4 MiB without TLS and by 2.6 to 3.5 MiB with it, of which 1.0 to 1.6 MiB are left if the allocator has one arena.
+    const MARGIN: usize = 2 * MIB;
     if !Path::new("/proc/self/status").exists() {
         return skipped("no /proc");
     }
@@ -647,7 +640,10 @@ async fn a_crowd_of_large_replies_stays_within_the_limit() {
     let grown = proxy_memory(&env.proxy, "VmHWM") - before;
     println!("grown by {} KiB", grown / 1024);
     assert_eq!(got, [29; CONNECTIONS]);
-    assert!(grown <= LIMIT, "grown by {grown} bytes");
+    assert!(
+        grown <= CONNECTIONS * REPLY + MARGIN,
+        "grown by {grown} bytes"
+    );
     assert_eq!(tags(&env.client().await.query("select 1").await), "TDCZ");
 }
 
@@ -778,7 +774,12 @@ async fn rows_at_once(clients: &mut Vec<RawClient>, len: usize) {
 #[tokio::test]
 async fn twenty_large_rows_at_once_stay_small() {
     const CONNECTIONS: usize = 20;
-    const ALLOWANCE: usize = allowance(CONNECTIONS);
+    /// What 20 rows of 100 bytes at once made the process grow by, at most, in ten measurements of this test (188 to 412 KiB,
+    /// a debug build with glibc). A constant, since it varies so much from run to run.
+    const ALLOWANCE: usize = 412 * 1024;
+    /// With TLS on both sides, for each connection: the limits of rustls for what it holds. That is 64 KiB of records toward the
+    /// client, and from the server one record as it arrives (18 KiB) and the text of one or two (16 KiB each); rounded up.
+    const TLS: usize = 128 * 1024;
     if !Path::new("/proc/self/status").exists() {
         return skipped("no /proc");
     }
@@ -822,12 +823,13 @@ async fn twenty_large_rows_at_once_stay_small() {
             grown / 1024,
             start.elapsed()
         );
-        results.push(grown);
+        let each = if encrypted { REPLY + TLS } else { REPLY };
+        results.push((encrypted, grown, CONNECTIONS * each + ALLOWANCE));
     }
-    for grown in results {
+    for (encrypted, grown, limit) in results {
         assert!(
-            grown <= CONNECTIONS * REPLY + ALLOWANCE,
-            "grown by {grown} bytes"
+            grown <= limit,
+            "TLS {encrypted}: grown by {grown} bytes, more than {limit}"
         );
     }
 }
