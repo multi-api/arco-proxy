@@ -805,6 +805,40 @@ const TO_UTC: &str = "select set_config('TimeZone', 'UTC', false)";
 const TO_TOKYO: &str = "set timezone = 'Asia/Tokyo'";
 const BACK_TO_TOKYO: &str = "select set_config('TimeZone', 'Asia/Tokyo', false)";
 
+/// One batch with more `SET`s than are remembered, and what undoes them at its end: the client goes on as before.
+#[tokio::test]
+async fn a_batch_with_too_many_sets_leaves_the_client_as_it_was() {
+    let Some(env) = setup("setmany").await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    c.query("set statement_timeout = 1234").await;
+    for name in ["search_path", "statement_timeout"] {
+        let before = show(&mut c, name).await;
+        let sets: Vec<_> = (0..1100).map(|i| format!("set {name} = {i}")).collect();
+        let sets: Vec<_> = sets
+            .iter()
+            .map(|s| s.replace("path = ", "path = tenant_"))
+            .collect();
+        let mut sql: Vec<&str> = sets.iter().map(String::as_str).collect();
+        let reset = format!("reset {name}");
+        sql.push(&reset);
+        let reply = c.exchange(&one_batch(&sql)).await;
+        assert!(tags(&reply).ends_with('Z') && !tags(&reply).contains('E'));
+        let r = c.query(&format!("show {name}")).await;
+        assert_eq!(values(&r), [before], "{name}");
+    }
+    // Many that end with their transaction take no room from one that does not.
+    let locals: Vec<_> = (0..1100)
+        .map(|i| format!("set local x.tenant = {i}"))
+        .collect();
+    let mut sql = vec!["begin"];
+    sql.extend(locals.iter().map(String::as_str));
+    sql.extend(["set x.kept = 'v'", "commit"]);
+    c.exchange(&one_batch(&sql)).await;
+    assert_eq!(show(&mut c, "x.kept").await, "v");
+}
+
 /// A tracked statement for a parameter does not vouch for what a function makes of the same parameter in the same
 /// transaction. `plain` never sets one; `tokyo` has set the very text that the proxy may believe is in force.
 #[tokio::test]

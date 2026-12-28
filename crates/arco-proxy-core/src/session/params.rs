@@ -78,7 +78,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bytes::BytesMut;
 
@@ -92,7 +92,7 @@ pub const MAX_PARAMS: usize = 256;
 /// Bytes of names and values one client session may hold. A `SET` beyond it is treated as `Unreadable`.
 pub const MAX_PARAM_BYTES: usize = 64 * 1024;
 /// Changes held in one transaction, and at most [`MAX_PARAM_BYTES`] of names and values, those they were seen to give
-/// included. Beyond either, what the transaction changes is not known.
+/// included; as many are kept of one batch. Beyond either, what the transaction changes is not known.
 const MAX_HELD: usize = 1024;
 /// Portals of `SET`s remembered per session until the transaction ends, with at most [`MAX_PARAM_BYTES`] of their names and
 /// statements. A `SET` run through another one counts as `Unreadable`.
@@ -139,6 +139,8 @@ pub enum SetStmt {
     Local,
     /// A `SET`/`RESET` the proxy cannot replay safely.
     Unreadable,
+    /// One of a batch that has more than the proxy keeps: nothing its transaction set is known.
+    TooMany,
 }
 
 impl SetStmt {
@@ -147,8 +149,23 @@ impl SetStmt {
         match self {
             Self::Set { name, value } => name.len() + value.len(),
             Self::Reset { name } => name.len(),
-            Self::ResetAll | Self::Local | Self::Unreadable => 0,
+            Self::ResetAll | Self::Local | Self::Unreadable | Self::TooMany => 0,
         }
+    }
+
+    /// Its record. There is one for all of a kind that has neither name nor value.
+    fn record(self) -> Arc<Self> {
+        static PLAIN: LazyLock<[Arc<SetStmt>; 4]> = LazyLock::new(|| {
+            [
+                SetStmt::ResetAll,
+                SetStmt::Local,
+                SetStmt::Unreadable,
+                SetStmt::TooMany,
+            ]
+            .map(Arc::new)
+        });
+        let plain = PLAIN.iter().find(|s| ***s == self).cloned();
+        plain.unwrap_or_else(|| Arc::new(self))
     }
 }
 
@@ -163,6 +180,7 @@ impl fmt::Debug for SetStmt {
             Self::ResetAll => f.write_str("ResetAll"),
             Self::Local => f.write_str("Local"),
             Self::Unreadable => f.write_str("Unreadable"),
+            Self::TooMany => f.write_str("TooMany"),
         }
     }
 }
@@ -181,7 +199,7 @@ impl Effect {
         let set = classify_bytes(sql);
         Self {
             mixes: !tracks(set.as_ref()) && !is_begin(sql),
-            set: set.map(Arc::new),
+            set: set.map(SetStmt::record),
         }
     }
 
@@ -548,7 +566,7 @@ impl ParamState {
                 }
             },
             SetStmt::ResetAll => *self = base.clone(),
-            SetStmt::Local | SetStmt::Unreadable => {}
+            SetStmt::Local | SetStmt::Unreadable | SetStmt::TooMany => {}
         }
     }
 
@@ -870,7 +888,8 @@ impl SessionParams {
     ///
     /// The reply slots hold the `SET`s until the batch is answered, also those of a `Parse` that is refused or of a
     /// statement that is forgotten meanwhile, for which nothing is reserved. So the `Execute`s of a batch get no more of them
-    /// than a transaction holds, [`MAX_HELD`] and [`MAX_PARAM_BYTES`]; beyond either they are `Unreadable`.
+    /// than a transaction holds, [`MAX_HELD`] and [`MAX_PARAM_BYTES`]; beyond either they are `TooMany`. Those that share one
+    /// record ([`SetStmt::record`]) take no room.
     pub(crate) fn tag_batch(
         &mut self,
         reqs: &[Request],
@@ -879,7 +898,6 @@ impl SessionParams {
         let mut parsed: HashMap<&[u8], &Effect> = HashMap::new();
         let mut executes = Vec::new();
         let (mut sets, mut bytes) = (0, 0);
-        let mut unreadable = None;
         // The unnamed statement is a BEGIN of this batch.
         let mut begins = false;
         for r in reqs {
@@ -915,16 +933,16 @@ impl SessionParams {
                 Request::Execute(msg) => {
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
                     let set = self.portals.get(portal).map(|set| {
-                        sets += 1;
+                        sets += usize::from(set.len() > 0);
                         bytes += set.len();
-                        if sets > MAX_HELD || bytes > MAX_PARAM_BYTES {
-                            // One for all.
-                            unreadable.get_or_insert_with(|| Arc::new(SetStmt::Unreadable))
+                        let too_many = sets > MAX_HELD || bytes > MAX_PARAM_BYTES;
+                        if too_many && set.len() > 0 {
+                            SetStmt::TooMany.record()
                         } else {
-                            set
+                            set.clone()
                         }
                     });
-                    executes.push(set.cloned());
+                    executes.push(set);
                 }
                 _ => {}
             }
@@ -1005,7 +1023,7 @@ impl SessionParams {
         let named = |k: &str| match stmt {
             SetStmt::Set { name, .. } | SetStmt::Reset { name } => name.eq_ignore_ascii_case(k),
             SetStmt::ResetAll => !NOT_RESET.contains(&k),
-            SetStmt::Local | SetStmt::Unreadable => false,
+            SetStmt::Local | SetStmt::Unreadable | SetStmt::TooMany => false,
         };
         let of = self.told.iter().filter(|(k, _)| named(k));
         of.map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -1045,6 +1063,10 @@ impl SessionParams {
                 match command_tag(msg) {
                     b"SET" | b"RESET" => match stmt {
                         Some(stmt) if *stmt == SetStmt::Local => {}
+                        Some(stmt) if *stmt == SetStmt::TooMany => {
+                            self.too_many = true;
+                            server.mark_dirty();
+                        }
                         Some(stmt) if *stmt != SetStmt::Unreadable => {
                             if self.hold(stmt) {
                                 return;
@@ -2345,11 +2367,140 @@ mod tests {
                 let mut p = SessionParams::new(ParamState::default());
                 let sets = p.tag_batch(&reqs, &stored);
                 assert_eq!(sets.len(), many);
-                let unknown = Some(Arc::new(SetStmt::Unreadable));
+                let unknown = Some(Arc::new(SetStmt::TooMany));
                 let first = sets.iter().take_while(|s| **s != unknown).count();
                 assert_eq!(first, known, "{kind}");
                 assert!(sets[first..].iter().all(|s| *s == unknown), "{kind}");
             }
+        }
+    }
+
+    /// Runs `sql` in one extended-protocol batch that ends with Sync, each from the unnamed statement or, if `named`, one of
+    /// its own. The server answers all of them, reports `status` before ReadyForQuery, and is idle.
+    fn run_batch(
+        p: &mut SessionParams,
+        server: &mut ServerSession,
+        named: bool,
+        sql: &[String],
+        status: &[Message],
+    ) {
+        use crate::session::extended::{decode, plan};
+        use crate::session::statements::{ServerStatements, StatementKey};
+        let key = StatementKey::from_bytes([1; 32]);
+        let message = |tag, parts: &[&[u8]]| Message {
+            tag,
+            payload: parts.concat().into(),
+        };
+        let mut reqs = Vec::new();
+        for (i, sql) in sql.iter().enumerate() {
+            let name = if named {
+                format!("s{i}")
+            } else {
+                String::new()
+            };
+            let name = name.as_bytes();
+            reqs.extend([
+                message(b'P', &[name, b"\0", sql.as_bytes(), &[0; 3]]),
+                message(b'B', &[b"\0", name, &[0; 7]]),
+                message(b'E', &[&[0; 5]]),
+            ]);
+        }
+        reqs.push(message(b'S', &[]));
+        let reqs: Vec<Request> = reqs
+            .into_iter()
+            .map(|m| decode(m, &key, None).unwrap())
+            .collect();
+        let mut client = ClientStatements::new();
+        let mut prepared = ServerStatements::new(sql.len());
+        let sets = p.tag_batch(&reqs, &client);
+        let mut plan = plan(&reqs, &mut client, &mut prepared, false, false);
+        plan.tag_executes(sets);
+        let mut replies = Replies::default();
+        replies.push(plan.slots);
+        let mut answer = |m: Message| {
+            p.on_batch_reply(&m, server, &replies);
+            let out = &mut BytesMut::new();
+            let event = replies.on_server(&m, out, &mut client, &mut prepared);
+            assert!(event.is_ok());
+        };
+        for sql in sql {
+            answer(message(b'1', &[]));
+            answer(message(b'2', &[]));
+            let first = sql.split(' ').next().unwrap();
+            answer(cc(&first.to_uppercase()));
+        }
+        status.iter().cloned().for_each(&mut answer);
+        answer(rfq(b'I'));
+        assert!(replies.is_empty());
+    }
+
+    /// As with simple queries: not with the first of them, whose last word may have been a `RESET` that is not known.
+    #[test]
+    fn too_many_changes_in_a_batch_are_unknown() {
+        let status = |value: &str| Message {
+            tag: b'S',
+            payload: format!("TimeZone\0{value}\0").into_bytes().into(),
+        };
+        let big = "v".repeat(MAX_PARAM_BYTES / 4);
+        let many = (0..=MAX_HELD).map(|i| format!("set x.a = {i}"));
+        let long = (0..5).map(|i| format!("set x.a = '{big}{i}'"));
+        for named in [false, true] {
+            for changes in [many.clone().collect::<Vec<_>>(), long.clone().collect()] {
+                let mut p = SessionParams::new(state(&[("timezone", "E'UTC'")]));
+                p.told_at_login(&pairs(&[("TimeZone", "UTC")]));
+                let mut srv = ServerSession::default();
+                run_batch(&mut p, &mut srv, named, &["set x.a = 0".into()], &[]);
+                assert!(!srv.is_dirty());
+                let mut batch = vec!["set timezone = 'Asia/Tokyo'".to_string()];
+                batch.extend(changes);
+                batch.push("reset x.a".into());
+                p.relay_status(&status("Asia/Tokyo"), &mut BytesMut::new());
+                run_batch(&mut p, &mut srv, named, &batch, &[]);
+                assert!(srv.is_dirty());
+                assert_eq!(p.client.get("x.a"), Some("0"), "named: {named}");
+                assert_eq!(p.client.get("timezone"), Some("E'UTC'"));
+                let mut told = BytesMut::new();
+                p.tell_restored(&mut told);
+                assert_eq!(told, parameter_status("TimeZone", "UTC"));
+                // The next transaction starts afresh.
+                srv.clear();
+                run_batch(&mut p, &mut srv, named, &["set x.a = 5".into()], &[]);
+                assert!(!srv.is_dirty());
+                assert_eq!(p.client.get("x.a"), Some("5"));
+            }
+        }
+    }
+
+    /// Of a transaction before the one that has too many, everything counts.
+    #[test]
+    fn too_many_changes_in_a_batch_leave_what_was_committed_before() {
+        let mut p = SessionParams::new(ParamState::default());
+        let mut srv = ServerSession::default();
+        let mut batch = ["begin", "set x.a = 1", "commit", "begin"]
+            .map(String::from)
+            .to_vec();
+        batch.extend((0..=MAX_HELD).map(|_| "set x.a = 2".to_string()));
+        batch.push("commit".into());
+        run_batch(&mut p, &mut srv, false, &batch, &[]);
+        assert!(srv.is_dirty());
+        assert_eq!(p.client.get("x.a"), Some("1"));
+    }
+
+    /// `SET LOCAL` leaves nothing to hold, so it takes no room from what does.
+    #[test]
+    fn many_local_changes_in_a_batch_cost_nothing() {
+        for named in [false, true] {
+            let mut p = SessionParams::new(ParamState::default());
+            let mut srv = ServerSession::default();
+            let mut batch = vec!["begin".to_string()];
+            for i in 0..1100 {
+                batch.push(format!("set local x.tenant = {i}"));
+                batch.push(format!("insert into t values ({i})"));
+            }
+            batch.extend(["set x.a = 'v'", "commit"].map(String::from));
+            run_batch(&mut p, &mut srv, named, &batch, &[]);
+            assert!(!srv.is_dirty(), "named: {named}");
+            assert_eq!(p.client.get("x.a"), Some("'v'"));
         }
     }
 
