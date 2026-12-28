@@ -1,0 +1,201 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[cfg(doc)]
+use super::RESET_SESSION;
+use super::{MAX_PARAM_BYTES, MAX_PARAMS, SetStmt};
+use crate::server::IN_HOT_STANDBY;
+
+/// Session parameters: lower-cased name -> SQL text of the value. `Debug` shows only the count.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ParamState(pub(super) BTreeMap<String, String>);
+
+impl fmt::Debug for ParamState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParamState")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
+impl ParamState {
+    pub fn apply(&mut self, s: &SetStmt) {
+        self.apply_over(s, &Self::default());
+    }
+
+    /// [`ParamState::apply`] where `RESET` returns to `base` (a client's startup parameters), as in PostgreSQL.
+    pub(crate) fn apply_over(&mut self, s: &SetStmt, base: &ParamState) {
+        match s {
+            SetStmt::Set { name, value } => {
+                self.0.insert(name.clone(), value.clone());
+            }
+            SetStmt::Reset { name } => match base.0.get(name) {
+                Some(v) => {
+                    self.0.insert(name.clone(), v.clone());
+                }
+                None => {
+                    self.0.remove(name);
+                }
+            },
+            SetStmt::ResetAll => *self = base.clone(),
+            SetStmt::Local | SetStmt::Unreadable | SetStmt::TooMany => {}
+        }
+    }
+
+    /// The SQL that brings a server connection in state `server` to this state: `SET a = ..; RESET b; ..`, or
+    /// `None` when they are equal. `search_path` comes first, since other settings (`default_text_search_config`)
+    /// are checked against it. Values are compared as text: the same value spelled differently (`'UTC'` and `UTC`)
+    /// costs a replay.
+    pub fn diff_sql(&self, server: &ParamState) -> Option<String> {
+        let mut stmts: Vec<(&str, String)> = Vec::new();
+        for (name, value) in &self.0 {
+            match server.0.get(name) {
+                Some(there) if there == value => {}
+                // A value given at login may be one half of it: the other is the default, not what is there.
+                Some(_) if name == "datestyle" => {
+                    stmts.push((name, format!("RESET {name}; SET {name} = {value}")));
+                }
+                _ => stmts.push((name, format!("SET {name} = {value}"))),
+            }
+        }
+        for name in server.0.keys() {
+            if !self.0.contains_key(name) {
+                stmts.push((name, format!("RESET {name}")));
+            }
+        }
+        stmts.sort_by_key(|(name, _)| *name != "search_path");
+        let sql: Vec<String> = stmts.into_iter().map(|(_, s)| s).collect();
+        (!sql.is_empty()).then(|| sql.join("; "))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn within_limits(&self) -> bool {
+        let bytes: usize = self.0.iter().map(|(k, v)| k.len() + v.len()).sum();
+        self.0.len() <= MAX_PARAMS && bytes <= MAX_PARAM_BYTES
+    }
+}
+
+/// What the proxy knows of one server connection's session parameters.
+#[derive(Debug, Default)]
+pub struct ServerSession {
+    pub(super) state: ParamState,
+    /// Something the proxy could not track changed the parameters: [`RESET_SESSION`] before reuse.
+    pub(super) dirty: bool,
+    /// The parameters reported since the connection was last known to match its record, each with the value that goes
+    /// with the record (`None`: it was not reported before): the one before, or the one a committed statement was seen
+    /// to give.
+    pub(super) due: BTreeMap<String, Option<String>>,
+    /// A parameter was reported since then that is not readable as text.
+    unreadable: bool,
+}
+
+impl ServerSession {
+    pub fn state(&self) -> &ParamState {
+        &self.state
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// After [`RESET_SESSION`]: the connection has its defaults, and reports them.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The server reported the parameter `name`; before, it had reported `before`.
+    pub(crate) fn reported(&mut self, name: String, before: Option<String>) {
+        // The role of the server is nothing a client changes.
+        if name != IN_HOT_STANDBY {
+            self.due.entry(name).or_insert(before);
+        }
+    }
+
+    /// The server reported a parameter whose name or value is not text.
+    pub(crate) fn reported_unreadable(&mut self) {
+        self.unreadable = true;
+    }
+
+    /// To be called when the connection is in no transaction, with what it last reported: marks it unless that is what
+    /// goes with the record. Every connection passes here on its way back to its pool, however its transaction ended.
+    pub(crate) fn compare(&mut self, reported: &BTreeMap<String, String>) {
+        let due = std::mem::take(&mut self.due);
+        // The client may know of a parameter that only another server reports.
+        let differs = |(name, value): (&String, &Option<String>)| {
+            reported
+                .get(name)
+                .is_some_and(|now| Some(now) != value.as_ref())
+        };
+        self.dirty |= std::mem::take(&mut self.unreadable) || due.iter().any(differs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::state;
+    use super::*;
+
+    #[test]
+    fn diff_is_none_when_equal() {
+        assert_eq!(ParamState::default().diff_sql(&ParamState::default()), None);
+        let a = state(&[("search_path", "\"public\""), ("timezone", "'UTC'")]);
+        let b = state(&[("timezone", "'UTC'"), ("search_path", "\"public\"")]);
+        assert_eq!(a.diff_sql(&b), None);
+    }
+
+    #[test]
+    fn diff_sets_and_resets() {
+        let client = state(&[("a", "1"), ("b", "'x'"), ("c", "3")]);
+        let server = state(&[("b", "'y'"), ("c", "3"), ("d", "4")]);
+        assert_eq!(
+            client.diff_sql(&server).as_deref(),
+            Some("SET a = 1; SET b = 'x'; RESET d")
+        );
+        assert_eq!(
+            ParamState::default().diff_sql(&server).as_deref(),
+            Some("RESET b; RESET c; RESET d")
+        );
+        let mut s = client.clone();
+        s.apply(&SetStmt::Reset { name: "a".into() });
+        s.apply(&SetStmt::Local);
+        s.apply(&SetStmt::Unreadable);
+        assert_eq!(s, state(&[("b", "'x'"), ("c", "3")]));
+        s.apply(&SetStmt::ResetAll);
+        assert_eq!(s, ParamState::default());
+    }
+
+    #[test]
+    fn search_path_comes_first_in_a_diff() {
+        let client = state(&[
+            ("default_text_search_config", "'english'"),
+            ("search_path", "app"),
+            ("application_name", "'a'"),
+        ]);
+        assert_eq!(
+            client.diff_sql(&ParamState::default()).as_deref(),
+            Some(
+                "SET search_path = app; SET application_name = 'a'; SET default_text_search_config = 'english'"
+            )
+        );
+        let server = state(&[("search_path", "x"), ("a", "1")]);
+        assert_eq!(
+            ParamState::default().diff_sql(&server).as_deref(),
+            Some("RESET search_path; RESET a")
+        );
+    }
+}

@@ -1,0 +1,132 @@
+//! Session parameters in transaction pooling.
+//!
+//! Clients of a pool take turns on its server connections, so a `SET` by one would leak to the next. Each client
+//! session keeps its own [`ParamState`] (lower-cased name -> SQL text of the value), seeded from its startup
+//! parameters; each server connection keeps a [`ServerSession`]: the state it was last brought to, and whether
+//! something the proxy could not read changed it (`dirty`). At checkout the proxy sends [`ParamState::diff_sql`] of
+//! the two as one simple query whose replies the client never sees. A dirty connection runs [`RESET_SESSION`] before
+//! it goes back to its pool.
+//!
+//! # What is tracked
+//!
+//! [`classify`] reads a statement with the proxy's tokenizer and tracks it only when that proves it is one `SET` or
+//! `RESET` whose name is made of `[a-z0-9_.]` and whose value is a comma-separated list of complete tokens: plain
+//! string literals, identifiers, key words, numbers. The statement must be ASCII with no backslash, comment, dollar
+//! quote or parameter, so it reads the same under every client encoding and every `standard_conforming_strings`, and
+//! its value replayed after `SET name = ` cannot become a second statement or another setting. Anything else that
+//! starts with `SET`/`RESET` is `Unreadable`: it runs, and the connection becomes dirty. Startup parameters are not
+//! SQL: their values are turned into `E'...'` literals here, all ASCII.
+//!
+//! # When a change counts
+//!
+//! A `SET` or `RESET` is held from its CommandComplete until its transaction ends: applied to the client and the
+//! connection when it commits (a `COMMIT` tag, or ReadyForQuery `I` ending an implicit transaction without error),
+//! dropped when it rolls back. After a `ROLLBACK` in a block that had a savepoint the proxy cannot tell which changes
+//! survived: the held changes are dropped and the connection is marked dirty.
+//!
+//! What a function changed (`set_config()`, a `SET` in its body) has no `SET` tag. If PostgreSQL reports the parameter
+//! it is noticed all the same. The record of a connection goes with the values it reported when it was last known to
+//! match ([`ServerSession`] keeps those that were reported anew since). A tracked statement moves that value to what is
+//! reported by its ReadyForQuery, provided nothing but tracked statements and `BEGIN` ran since the one before; if
+//! anything else did, or a statement was only prepared or bound, which can run a function too, what the statement gave is
+//! not known, even if nothing was reported (a value that changes and changes back is not). A connection is marked dirty
+//! if a value that is not known has been committed, or if, on its way back to its pool, a value last reported is not the
+//! one that goes with the record. That comparison ([`ServerSession::compare`]) is made of every connection that goes
+//! back, whoever ended its transaction: the client, or the proxy after the client had gone. So for each parameter
+//! PostgreSQL reports, a connection that is not marked has the value that belongs to its record. In doubt it costs a
+//! reset, and then the replay of what the next client has set; the client keeps what its tracked statements set. A
+//! transaction without a report or a tracked statement costs nothing but noting that something ran.
+//!
+//! `DateStyle` is the one reported parameter whose new value can depend on the one before: a `SET` may name one half of
+//! it. What a client's `SET` left is recorded whole, as reported; what it gave at login is set after a `RESET`, so that
+//! the other half is the server's default, as in a session of its own.
+//!
+//! Not noticed: a parameter PostgreSQL does not report (`statement_timeout`, `role`, `search_path` before 18, ...). A value
+//! that a function gives it stays on the connection for the next clients of the pool. And no reset undoes `seed`: the
+//! generator of `random()` stays as a `SET seed` or `setseed()` left it.
+//!
+//! A procedure or `DO` block outside a transaction block can commit, or roll back, the statements before it in its batch
+//! (up to PostgreSQL 17, in a pipeline). If changes are held then, or the batch fails with anything but tracked statements in
+//! it, whether they count is not known, and the connection is marked.
+//!
+//! # What the client is told
+//!
+//! Client libraries base their quoting and decoding on the reported parameters (`standard_conforming_strings`,
+//! `client_encoding`, ...). The session keeps the last value it told the client for each one: at login the set it
+//! sends is taken from a connection already brought to the client's startup parameters, and while the client holds a
+//! connection every reported value that differs from what it was told is sent to it, whether it changed through the
+//! client's own statement, the replay, or an earlier client. So when the replies to the client's statements reach it,
+//! what it was told is what is in force on the connection, with one exception, at the end of a transaction:
+//!
+//! A `RESET` (or `RESET ALL`, `DISCARD ALL`) of a parameter that the client gave at login puts the server's default in
+//! force, up to the end of the transaction; from the next one on the login value is replayed. The client is told both, the
+//! second ahead of the ReadyForQuery that ends the transaction: then what it was told is what will be in force on the
+//! connection of its next transaction, not on the one it has just used.
+//!
+//! It is not known to it in time in one place: the first statement on a connection is written before the connection is
+//! chosen, and the differences are sent ahead of its reply, not before it runs. So that statement may have been composed
+//! for values no longer in force:
+//! - after a `SET` that is `Unreadable`, or a change by a function: the connection was reset when that transaction ended,
+//!   and the client learns with the reply to its next statement that the value is gone. If it was `client_encoding`, that
+//!   statement was encoded for the lost one, and the server reads its text in the other; if it was
+//!   `standard_conforming_strings`, the same goes for its literals;
+//! - after the pool was pointed at another server, whose own values differ. A parameter that only the old server reported
+//!   is not retracted. A client that logs in later is told values of the new server from the start.
+//!
+//! Nothing here logs or formats statement text or values: `Debug` shows names at most.
+
+mod classify;
+mod client;
+mod startup;
+mod state;
+
+pub(crate) use classify::{Effect, classify_bytes};
+pub use classify::{SetStmt, classify};
+pub(crate) use client::SessionParams;
+pub(crate) use startup::startup_state;
+pub use state::{ParamState, ServerSession};
+
+use crate::server::IN_HOT_STANDBY;
+
+/// Parameters one client session may hold. A `SET` beyond it is treated as `Unreadable`.
+pub const MAX_PARAMS: usize = 256;
+/// Bytes of names and values one client session may hold. A `SET` beyond it is treated as `Unreadable`.
+pub const MAX_PARAM_BYTES: usize = 64 * 1024;
+/// Changes held in one transaction, and at most [`MAX_PARAM_BYTES`] of names and values, those they were seen to give
+/// included; as many are kept of one batch. Beyond either, what the transaction changes is not known.
+const MAX_HELD: usize = 1024;
+/// Portals of `SET`s remembered per session until the transaction ends, with at most [`MAX_PARAM_BYTES`] of their names and
+/// statements. A `SET` run through another one counts as `Unreadable`.
+const MAX_PORTALS: usize = 1024;
+/// PostgreSQL cuts the name of a portal to this length. A longer one is not remembered.
+const MAX_PORTAL_NAME: usize = 63;
+/// Reported parameters that `RESET ALL` leaves alone.
+const NOT_RESET: [&str; 3] = [IN_HOT_STANDBY, "is_superuser", "session_authorization"];
+
+/// Run on a dirty connection before it goes back to its pool. `RESET ALL` leaves the session authorization and the
+/// role alone, so they are reset too; the session authorization first, so that `RESET ALL` runs as the pool's own
+/// user. Prepared statements are not touched.
+pub(crate) const RESET_SESSION: &str = "RESET SESSION AUTHORIZATION; RESET ALL; RESET ROLE";
+pub(crate) const PARAMS_REJECTED: &str = "could not apply session parameters";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn state(pairs: &[(&str, &str)]) -> ParamState {
+        let mut s = ParamState::default();
+        for (n, v) in pairs {
+            s.apply(&SetStmt::Set {
+                name: n.to_string(),
+                value: v.to_string(),
+            });
+        }
+        s
+    }
+
+    pub(super) fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+}

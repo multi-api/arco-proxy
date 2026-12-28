@@ -1,0 +1,884 @@
+use super::super::tests::{pairs, state};
+use super::super::{MAX_PARAMS, startup_state};
+use super::*;
+
+fn cc(tag: &str) -> Message {
+    let mut p = tag.as_bytes().to_vec();
+    p.push(0);
+    Message {
+        tag: b'C',
+        payload: p.into(),
+    }
+}
+
+fn err() -> Message {
+    Message {
+        tag: b'E',
+        payload: bytes::Bytes::from_static(b"SERROR\0C22012\0Mx\0\0"),
+    }
+}
+
+fn rfq(status: u8) -> Message {
+    Message {
+        tag: b'Z',
+        payload: vec![status].into(),
+    }
+}
+
+fn timeout(v: &str) -> SetStmt {
+    SetStmt::Set {
+        name: "statement_timeout".into(),
+        value: v.into(),
+    }
+}
+
+/// What a connection does with a message of its server, of whose values `reported` is what it last said.
+fn arrives(m: &Message, srv: &mut ServerSession, reported: &mut BTreeMap<String, String>) {
+    if m.tag != b'S' {
+        return;
+    }
+    let mut parts = m.payload.split(|b| *b == 0).map(std::str::from_utf8);
+    match (parts.next().unwrap(), parts.next().unwrap()) {
+        (Ok(name), Ok(value)) => {
+            let before = reported.insert(name.into(), value.into());
+            srv.reported(name.into(), before);
+        }
+        _ => srv.reported_unreadable(),
+    }
+}
+
+/// Feeds a simple Query `sql` and its replies.
+fn run(p: &mut SessionParams, server: &mut ServerSession, sql: &str, replies: &[Message]) {
+    p.start_query(sql.as_bytes());
+    for m in replies {
+        p.on_query_reply(m, server);
+    }
+}
+
+/// Only what stays changed after a transaction and was not tracked costs a reset.
+#[test]
+fn a_reported_change_nobody_tracked_marks_the_connection() {
+    let status = |value: &str| Message {
+        tag: b'S',
+        payload: format!("TimeZone\0{value}\0").into_bytes().into(),
+    };
+    let mut p = SessionParams::new(ParamState::default());
+    p.told_at_login(&pairs(&[("TimeZone", "UTC")]));
+    let mut srv = ServerSession::default();
+    let mut reported = BTreeMap::from([("TimeZone".to_string(), "UTC".to_string())]);
+    let mut step = |sql: &str, replies: &[Message]| {
+        p.start_query(sql.as_bytes());
+        for m in replies {
+            arrives(m, &mut srv, &mut reported);
+            p.on_query_reply(m, &mut srv);
+            if m.tag == b'S' {
+                p.relay_status(m, &mut BytesMut::new());
+            }
+        }
+        if replies.last().unwrap().payload[..] == b"I"[..] {
+            srv.compare(&reported);
+        }
+        let dirty = srv.is_dirty();
+        srv.dirty = false;
+        dirty
+    };
+    let (idle, open) = (rfq(b'I'), rfq(b'T'));
+    // Tracked, whichever name the statement gives it.
+    for (sql, tag, value) in [
+        ("set timezone = 'Asia/Tokyo'", "SET", "Asia/Tokyo"),
+        ("set time zone 'Europe/Rome'", "SET", "Europe/Rome"),
+        ("reset timezone", "RESET", "UTC"),
+        ("set TimeZone to 'Asia/Tokyo'", "SET", "Asia/Tokyo"),
+        ("reset all", "RESET", "UTC"),
+        ("set TimeZone to 'Asia/Tokyo'", "SET", "Asia/Tokyo"),
+        ("discard all", "DISCARD ALL", "UTC"),
+    ] {
+        assert!(!step(sql, &[cc(tag), status(value), idle.clone()]), "{sql}");
+    }
+    // Undone by the end of the transaction.
+    assert!(!step("begin", &[cc("BEGIN"), open.clone()]));
+    let local = [cc("SET"), status("Asia/Tokyo"), open.clone()];
+    assert!(!step("set local timezone = 'Asia/Tokyo'", &local));
+    assert!(!step(
+        "commit",
+        &[cc("COMMIT"), status("UTC"), idle.clone()]
+    ));
+    // By a function, at once and in a block.
+    let call = "select set_config('timezone', 'Asia/Tokyo', false)";
+    assert!(step(
+        call,
+        &[cc("SELECT 1"), status("Asia/Tokyo"), idle.clone()]
+    ));
+    assert!(!step("begin", &[cc("BEGIN"), open.clone()]));
+    assert!(!step(call, &[cc("SELECT 1"), status("UTC"), open]));
+    assert!(step("commit", &[cc("COMMIT"), idle.clone()]));
+    assert!(!step("select 1", &[cc("SELECT 1"), idle]));
+}
+
+/// The value a tracked statement gives is known only from a ReadyForQuery before which nothing else ran.
+#[test]
+fn a_tracked_statement_vouches_only_for_what_it_was_seen_to_give() {
+    let status = |name: &str, value: &str| Message {
+        tag: b'S',
+        payload: format!("{name}\0{value}\0").into_bytes().into(),
+    };
+    let tz = |value: &str| status("TimeZone", value);
+    // Each inner list ends with a ReadyForQuery; whether the connection is to be reset at the end.
+    let dirty = |cycles: &[(&str, &[Message])]| {
+        let mut p = SessionParams::new(ParamState::default());
+        let login = pairs(&[("TimeZone", "UTC"), ("is_superuser", "off")]);
+        p.told_at_login(&login);
+        let mut reported = login.into_iter().collect();
+        let mut srv = ServerSession::default();
+        for (sql, replies) in cycles {
+            p.start_query(sql.as_bytes());
+            for m in *replies {
+                arrives(m, &mut srv, &mut reported);
+                p.on_query_reply(m, &mut srv);
+                if m.tag == b'S' {
+                    p.relay_status(m, &mut BytesMut::new());
+                }
+            }
+        }
+        srv.compare(&reported);
+        assert!(p.held.is_empty() && srv.due.is_empty() && !p.mixed);
+        srv.is_dirty()
+    };
+    let (idle, open) = (rfq(b'I'), rfq(b'T'));
+    let begin: (&str, &[Message]) = ("begin", &[cc("BEGIN"), open.clone()]);
+    let set: (&str, &[Message]) = (
+        "set timezone = 'Asia/Tokyo'",
+        &[cc("SET"), tz("Asia/Tokyo"), open.clone()],
+    );
+    let commit: (&str, &[Message]) = ("commit", &[cc("COMMIT"), idle.clone()]);
+    let chain: (&str, &[Message]) = ("commit and chain", &[cc("COMMIT"), open.clone()]);
+
+    assert!(!dirty(&[begin, set, commit]));
+    assert!(!dirty(&[begin, set, chain, commit]));
+    assert!(!dirty(&[
+        begin,
+        set,
+        ("select 1", &[cc("SELECT 1"), open.clone()]),
+        commit
+    ]));
+    // Undone, and reported so.
+    let rollback: (&str, &[Message]) = ("rollback", &[cc("ROLLBACK"), tz("UTC"), idle.clone()]);
+    assert!(!dirty(&[begin, set, rollback]));
+
+    let call: (&str, &[Message]) = (
+        "select f()",
+        &[cc("SELECT 1"), tz("Europe/Rome"), open.clone()],
+    );
+    assert!(dirty(&[begin, set, call, commit]));
+    assert!(dirty(&[begin, set, chain, call, commit]));
+    // Set back by the client itself.
+    assert!(!dirty(&[begin, call, set, commit]));
+    // Along with something else, whether or not that changed it: a report, or none, does not tell.
+    assert!(dirty(&[(
+        set.0,
+        &[cc("SET"), cc("SELECT 1"), idle.clone()]
+    )]));
+    // But one that is never reported leaves nothing to compare.
+    let other = "set statement_timeout = 1";
+    assert!(!dirty(&[(
+        other,
+        &[cc("SET"), cc("SELECT 1"), idle.clone()]
+    )]));
+    // `RESET ALL` does not reset who the user is.
+    let user: (&str, &[Message]) = (
+        "select f()",
+        &[cc("SELECT 1"), status("is_superuser", "on"), open.clone()],
+    );
+    assert!(dirty(&[
+        begin,
+        user,
+        ("reset all", &[cc("RESET"), open.clone()]),
+        commit
+    ]));
+    assert!(dirty(&[(
+        "discard all",
+        &[
+            cc("DISCARD ALL"),
+            cc("SELECT 1"),
+            tz("Europe/Rome"),
+            idle.clone()
+        ]
+    )]));
+    // A value that is not text.
+    let bytes = Message {
+        tag: b'S',
+        payload: b"TimeZone\0\xff\0".to_vec().into(),
+    };
+    assert!(dirty(&[("select f()", &[cc("SELECT 1"), bytes, idle])]));
+}
+
+#[test]
+fn changes_count_when_their_transaction_commits() {
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    run(
+        &mut p,
+        &mut srv,
+        "set statement_timeout = 1",
+        &[cc("SET"), rfq(b'I')],
+    );
+    assert_eq!(p.client.get("statement_timeout"), Some("1"));
+    assert_eq!(srv.state(), &p.client);
+
+    // Held in a block until COMMIT.
+    run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+    run(
+        &mut p,
+        &mut srv,
+        "set statement_timeout = 2",
+        &[cc("SET"), rfq(b'T')],
+    );
+    assert_eq!(p.client.get("statement_timeout"), Some("1"));
+    run(&mut p, &mut srv, "COMMIT", &[cc("COMMIT"), rfq(b'I')]);
+    assert_eq!(p.client.get("statement_timeout"), Some("2"));
+
+    // Dropped on ROLLBACK, and on a COMMIT of a failed block (tag ROLLBACK).
+    for end in ["ROLLBACK", "COMMIT"] {
+        run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+        run(
+            &mut p,
+            &mut srv,
+            "set statement_timeout = 3",
+            &[cc("SET"), rfq(b'T')],
+        );
+        run(&mut p, &mut srv, "select 1/0", &[err(), rfq(b'E')]);
+        run(&mut p, &mut srv, end, &[cc("ROLLBACK"), rfq(b'I')]);
+        assert_eq!(p.client.get("statement_timeout"), Some("2"), "{end}");
+    }
+    assert_eq!(srv.state(), &p.client);
+    assert!(!srv.is_dirty());
+
+    // A SET whose text the proxy does not know is unreadable.
+    p.on_batch_reply(&cc("SET"), &mut srv, &Replies::default());
+    assert!(srv.is_dirty());
+    p.on_query_reply(&rfq(b'I'), &mut srv);
+    srv.clear();
+    // An implicit transaction that fails after the SET undoes it.
+    p.hold(Arc::new(timeout("4")));
+    p.on_query_reply(&err(), &mut srv);
+    p.on_query_reply(&rfq(b'I'), &mut srv);
+    assert_eq!(p.client.get("statement_timeout"), Some("2"));
+
+    // SET LOCAL is ignored; a multi-statement query is unreadable.
+    run(
+        &mut p,
+        &mut srv,
+        "set local statement_timeout = 5",
+        &[cc("SET"), rfq(b'I')],
+    );
+    assert!(!srv.is_dirty());
+    run(
+        &mut p,
+        &mut srv,
+        "set statement_timeout = 6; select 1",
+        &[cc("SET"), cc("SELECT 1"), rfq(b'I')],
+    );
+    assert!(srv.is_dirty());
+    assert_eq!(p.client.get("statement_timeout"), Some("2"));
+}
+
+#[test]
+fn search_path_is_the_effective_value() {
+    let startup = state(&[("search_path", "E'app'")]);
+    let mut p = SessionParams::new(startup);
+    let mut srv = ServerSession::default();
+    assert_eq!(p.search_path(), Some("E'app'"), "from the startup packet");
+    run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+    run(
+        &mut p,
+        &mut srv,
+        "set search_path = a",
+        &[cc("SET"), rfq(b'T')],
+    );
+    assert_eq!(p.search_path(), Some("a"), "held inside the transaction");
+    run(
+        &mut p,
+        &mut srv,
+        "set statement_timeout = 1",
+        &[cc("SET"), rfq(b'T')],
+    );
+    assert_eq!(p.search_path(), Some("a"), "other settings do not count");
+    run(
+        &mut p,
+        &mut srv,
+        "reset search_path",
+        &[cc("RESET"), rfq(b'T')],
+    );
+    assert_eq!(
+        p.search_path(),
+        Some("E'app'"),
+        "RESET returns to the startup value"
+    );
+    run(
+        &mut p,
+        &mut srv,
+        "set search_path = b",
+        &[cc("SET"), rfq(b'T')],
+    );
+    run(&mut p, &mut srv, "ROLLBACK", &[cc("ROLLBACK"), rfq(b'I')]);
+    assert_eq!(p.search_path(), Some("E'app'"), "rolled back");
+    run(
+        &mut p,
+        &mut srv,
+        "set search_path = c",
+        &[cc("SET"), rfq(b'I')],
+    );
+    assert_eq!(p.search_path(), Some("c"), "committed");
+    run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+    run(&mut p, &mut srv, "RESET ALL", &[cc("RESET"), rfq(b'T')]);
+    assert_eq!(p.search_path(), Some("E'app'"), "RESET ALL held");
+    assert_eq!(
+        SessionParams::new(ParamState::default()).search_path(),
+        None
+    );
+}
+
+#[test]
+fn rollback_after_a_savepoint_marks_dirty() {
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+    run(
+        &mut p,
+        &mut srv,
+        "SAVEPOINT s",
+        &[cc("SAVEPOINT"), rfq(b'T')],
+    );
+    run(
+        &mut p,
+        &mut srv,
+        "set statement_timeout = 1",
+        &[cc("SET"), rfq(b'T')],
+    );
+    run(
+        &mut p,
+        &mut srv,
+        "ROLLBACK TO s",
+        &[cc("ROLLBACK"), rfq(b'T')],
+    );
+    assert!(srv.is_dirty());
+    run(
+        &mut p,
+        &mut srv,
+        "set lock_timeout = 2",
+        &[cc("SET"), rfq(b'T')],
+    );
+    run(&mut p, &mut srv, "COMMIT", &[cc("COMMIT"), rfq(b'I')]);
+    assert_eq!(p.client.get("statement_timeout"), None);
+    assert_eq!(p.client.get("lock_timeout"), Some("2"));
+    // The next block starts without the savepoint.
+    srv.clear();
+    run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
+    run(
+        &mut p,
+        &mut srv,
+        "set lock_timeout = 3",
+        &[cc("SET"), rfq(b'T')],
+    );
+    run(&mut p, &mut srv, "ROLLBACK", &[cc("ROLLBACK"), rfq(b'I')]);
+    assert!(!srv.is_dirty());
+}
+
+#[test]
+fn reset_returns_to_startup_values_and_discard_all_clears() {
+    let startup = startup_state(&pairs(&[("application_name", "app")])).unwrap();
+    let mut p = SessionParams::new(startup.clone());
+    let mut srv = ServerSession::default();
+    assert_eq!(
+        p.diff_sql(&srv).as_deref(),
+        Some("SET application_name = E'app'")
+    );
+    p.replayed(&mut srv);
+    assert_eq!(p.diff_sql(&srv), None);
+    run(
+        &mut p,
+        &mut srv,
+        "set application_name = 'x'",
+        &[cc("SET"), rfq(b'I')],
+    );
+    run(
+        &mut p,
+        &mut srv,
+        "set statement_timeout = 1",
+        &[cc("SET"), rfq(b'I')],
+    );
+    run(
+        &mut p,
+        &mut srv,
+        "RESET application_name",
+        &[cc("RESET"), rfq(b'I')],
+    );
+    assert_eq!(p.client.get("application_name"), Some("E'app'"));
+    assert_eq!(srv.state().get("application_name"), None, "server default");
+    run(&mut p, &mut srv, "RESET ALL", &[cc("RESET"), rfq(b'I')]);
+    assert_eq!(p.client, startup);
+    assert!(srv.state().is_empty());
+    run(
+        &mut p,
+        &mut srv,
+        "set statement_timeout = 1",
+        &[cc("SET"), rfq(b'I')],
+    );
+    srv.mark_dirty();
+    run(
+        &mut p,
+        &mut srv,
+        "DISCARD ALL",
+        &[cc("DISCARD ALL"), rfq(b'I')],
+    );
+    assert_eq!(p.client, startup);
+    assert!(srv.state().is_empty() && !srv.is_dirty());
+}
+
+#[test]
+fn limits_make_a_set_unreadable() {
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    for i in 0..MAX_PARAMS {
+        run(
+            &mut p,
+            &mut srv,
+            &format!("set x.p{i} = 1"),
+            &[cc("SET"), rfq(b'I')],
+        );
+    }
+    assert!(!srv.is_dirty());
+    run(
+        &mut p,
+        &mut srv,
+        "set x.one_more = 1",
+        &[cc("SET"), rfq(b'I')],
+    );
+    assert!(srv.is_dirty());
+    assert_eq!(p.client.len(), MAX_PARAMS);
+    // Replacing a value keeps the count; a value too large does not fit.
+    srv.clear();
+    let big = format!("set x.p0 = '{}'", "v".repeat(MAX_PARAM_BYTES));
+    run(&mut p, &mut srv, &big, &[cc("SET"), rfq(b'I')]);
+    assert!(srv.is_dirty());
+    assert_eq!(p.client.get("x.p0"), Some("1"));
+}
+
+#[test]
+fn executes_are_tagged_from_the_parse_behind_their_portal() {
+    use crate::session::extended::decode;
+    use crate::session::statements::{ParseBody, StatementKey};
+    let key = StatementKey::from_bytes([1; 32]);
+    let msg = |tag: u8, payload: Vec<u8>| Message {
+        tag,
+        payload: payload.into(),
+    };
+    let parse = |name: &str, sql: &str| {
+        let mut v = format!("{name}\0{sql}\0").into_bytes();
+        v.extend_from_slice(&[0, 0]);
+        msg(b'P', v)
+    };
+    let bind = |portal: &str, stmt: &str| {
+        let mut v = format!("{portal}\0{stmt}\0").into_bytes();
+        v.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        msg(b'B', v)
+    };
+    let exec = |portal: &str| {
+        let mut v = format!("{portal}\0").into_bytes();
+        v.extend_from_slice(&[0, 0, 0, 0]);
+        msg(b'E', v)
+    };
+    let mut statements = ClientStatements::new();
+    let body = ParseBody::decode(&parse("old", "set lock_timeout = 1").payload, &key, None)
+        .unwrap()
+        .1;
+    statements.insert(b"old", body);
+    let reqs: Vec<Request> = [
+        parse("", "set statement_timeout = 1"),
+        bind("", ""),
+        exec(""),
+        parse("s1", "select 1"),
+        bind("p", "s1"),
+        bind("", "old"),
+        exec("p"),
+        exec(""),
+        exec("nope"),
+    ]
+    .into_iter()
+    .map(|m| decode(m, &key, None).unwrap())
+    .collect();
+    let mut p = SessionParams::new(ParamState::default());
+    let lock = SetStmt::Set {
+        name: "lock_timeout".into(),
+        value: "1".into(),
+    };
+    assert_eq!(
+        p.tag_batch(&reqs, &statements),
+        [Some(timeout("1")), None, Some(lock), None].map(|s| s.map(Arc::new))
+    );
+    // The unnamed statement carries over to the next batch.
+    let next: Vec<Request> = [bind("", ""), exec("")]
+        .into_iter()
+        .map(|m| decode(m, &key, None).unwrap())
+        .collect();
+    assert_eq!(
+        p.tag_batch(&next, &statements),
+        [Some(Arc::new(timeout("1")))]
+    );
+}
+
+/// Whatever statements they come from: the reply slots hold them until the batch is answered, while the statements may
+/// be refused or forgotten meanwhile.
+#[test]
+fn a_batch_keeps_no_more_of_its_sets_than_a_transaction() {
+    use crate::session::extended::decode;
+    use crate::session::statements::{ParseBody, StatementKey};
+    let key = StatementKey::from_bytes([1; 32]);
+    let message = |tag, parts: &[&[u8]]| Message {
+        tag,
+        payload: parts.concat().into(),
+    };
+    let parse =
+        |name: &str, sql: &str| message(b'P', &[name.as_bytes(), b"\0", sql.as_bytes(), &[0; 3]]);
+    let run = |name: &str| {
+        [
+            message(b'B', &[b"\0", name.as_bytes(), &[0; 7]]),
+            message(b'E', &[&[0; 5]]),
+        ]
+    };
+    let long = "v".repeat(MAX_PARAM_BYTES / 4);
+    // How many of a batch are known: four values do not fit with their names.
+    for (value, many, known) in [(&*long, 8, 3), ("v", MAX_HELD + 8, MAX_HELD)] {
+        let sql = |i: usize| format!("set x.p{i} = '{value}'");
+        let mut stored = ClientStatements::new();
+        for i in 0..many {
+            let name = format!("s{i}");
+            let body = ParseBody::decode(&parse(&name, &sql(i)).payload, &key, None);
+            stored.insert(name.as_bytes(), body.unwrap().1);
+        }
+        let each = |f: &dyn Fn(usize) -> Vec<Message>| (0..many).flat_map(f).collect();
+        let batches: [(&str, Vec<Message>); 4] = [
+            (
+                "unnamed",
+                each(&|i| [&[parse("", &sql(i))], &run("")[..]].concat()),
+            ),
+            (
+                "new",
+                each(&|i| {
+                    let name = format!("n{i}");
+                    [&[parse(&name, &sql(i))], &run(&name)[..]].concat()
+                }),
+            ),
+            (
+                "a name in use",
+                each(&|i| [&[parse("s0", &sql(i))], &run("s0")[..]].concat()),
+            ),
+            ("stored", each(&|i| run(&format!("s{i}")).to_vec())),
+        ];
+        for (kind, batch) in batches {
+            let reqs: Vec<Request> = batch
+                .into_iter()
+                .map(|m| decode(m, &key, None).unwrap())
+                .collect();
+            let mut p = SessionParams::new(ParamState::default());
+            let sets = p.tag_batch(&reqs, &stored);
+            assert_eq!(sets.len(), many);
+            let unknown = Some(Arc::new(SetStmt::TooMany));
+            let first = sets.iter().take_while(|s| **s != unknown).count();
+            assert_eq!(first, known, "{kind}");
+            assert!(sets[first..].iter().all(|s| *s == unknown), "{kind}");
+        }
+    }
+}
+
+/// Runs `sql` in one extended-protocol batch that ends with Sync, each from the unnamed statement or, if `named`, one of
+/// its own. The server answers all of them, reports `status` before ReadyForQuery, and is idle.
+fn run_batch(
+    p: &mut SessionParams,
+    server: &mut ServerSession,
+    named: bool,
+    sql: &[String],
+    status: &[Message],
+) {
+    use crate::session::extended::{decode, plan};
+    use crate::session::statements::{ServerStatements, StatementKey};
+    let key = StatementKey::from_bytes([1; 32]);
+    let message = |tag, parts: &[&[u8]]| Message {
+        tag,
+        payload: parts.concat().into(),
+    };
+    let mut reqs = Vec::new();
+    for (i, sql) in sql.iter().enumerate() {
+        let name = if named {
+            format!("s{i}")
+        } else {
+            String::new()
+        };
+        let name = name.as_bytes();
+        reqs.extend([
+            message(b'P', &[name, b"\0", sql.as_bytes(), &[0; 3]]),
+            message(b'B', &[b"\0", name, &[0; 7]]),
+            message(b'E', &[&[0; 5]]),
+        ]);
+    }
+    reqs.push(message(b'S', &[]));
+    let reqs: Vec<Request> = reqs
+        .into_iter()
+        .map(|m| decode(m, &key, None).unwrap())
+        .collect();
+    let mut client = ClientStatements::new();
+    let mut prepared = ServerStatements::new(sql.len());
+    let sets = p.tag_batch(&reqs, &client);
+    let mut plan = plan(&reqs, &mut client, &mut prepared, false, false);
+    plan.tag_executes(sets);
+    let mut replies = Replies::default();
+    replies.push(plan.slots);
+    let mut answer = |m: Message| {
+        p.on_batch_reply(&m, server, &replies);
+        let out = &mut BytesMut::new();
+        let event = replies.on_server(&m, out, &mut client, &mut prepared);
+        assert!(event.is_ok());
+    };
+    for sql in sql {
+        answer(message(b'1', &[]));
+        answer(message(b'2', &[]));
+        let first = sql.split(' ').next().unwrap();
+        answer(cc(&first.to_uppercase()));
+    }
+    status.iter().cloned().for_each(&mut answer);
+    answer(rfq(b'I'));
+    assert!(replies.is_empty());
+}
+
+/// As with simple queries: not with the first of them, whose last word may have been a `RESET` that is not known.
+#[test]
+fn too_many_changes_in_a_batch_are_unknown() {
+    let status = |value: &str| Message {
+        tag: b'S',
+        payload: format!("TimeZone\0{value}\0").into_bytes().into(),
+    };
+    let big = "v".repeat(MAX_PARAM_BYTES / 4);
+    let many = (0..=MAX_HELD).map(|i| format!("set x.a = {i}"));
+    let long = (0..5).map(|i| format!("set x.a = '{big}{i}'"));
+    for named in [false, true] {
+        for changes in [many.clone().collect::<Vec<_>>(), long.clone().collect()] {
+            let mut p = SessionParams::new(state(&[("timezone", "E'UTC'")]));
+            p.told_at_login(&pairs(&[("TimeZone", "UTC")]));
+            let mut srv = ServerSession::default();
+            run_batch(&mut p, &mut srv, named, &["set x.a = 0".into()], &[]);
+            assert!(!srv.is_dirty());
+            let mut batch = vec!["set timezone = 'Asia/Tokyo'".to_string()];
+            batch.extend(changes);
+            batch.push("reset x.a".into());
+            p.relay_status(&status("Asia/Tokyo"), &mut BytesMut::new());
+            run_batch(&mut p, &mut srv, named, &batch, &[]);
+            assert!(srv.is_dirty());
+            assert_eq!(p.client.get("x.a"), Some("0"), "named: {named}");
+            assert_eq!(p.client.get("timezone"), Some("E'UTC'"));
+            let mut told = BytesMut::new();
+            p.tell_restored(&mut told);
+            assert_eq!(told, parameter_status("TimeZone", "UTC"));
+            // The next transaction starts afresh.
+            srv.clear();
+            run_batch(&mut p, &mut srv, named, &["set x.a = 5".into()], &[]);
+            assert!(!srv.is_dirty());
+            assert_eq!(p.client.get("x.a"), Some("5"));
+        }
+    }
+}
+
+/// Of a transaction before the one that has too many, everything counts.
+#[test]
+fn too_many_changes_in_a_batch_leave_what_was_committed_before() {
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    let mut batch = ["begin", "set x.a = 1", "commit", "begin"]
+        .map(String::from)
+        .to_vec();
+    batch.extend((0..=MAX_HELD).map(|_| "set x.a = 2".to_string()));
+    batch.push("commit".into());
+    run_batch(&mut p, &mut srv, false, &batch, &[]);
+    assert!(srv.is_dirty());
+    assert_eq!(p.client.get("x.a"), Some("1"));
+}
+
+/// `SET LOCAL` leaves nothing to hold, so it takes no room from what does.
+#[test]
+fn many_local_changes_in_a_batch_cost_nothing() {
+    for named in [false, true] {
+        let mut p = SessionParams::new(ParamState::default());
+        let mut srv = ServerSession::default();
+        let mut batch = vec!["begin".to_string()];
+        for i in 0..1100 {
+            batch.push(format!("set local x.tenant = {i}"));
+            batch.push(format!("insert into t values ({i})"));
+        }
+        batch.extend(["set x.a = 'v'", "commit"].map(String::from));
+        run_batch(&mut p, &mut srv, named, &batch, &[]);
+        assert!(!srv.is_dirty(), "named: {named}");
+        assert_eq!(p.client.get("x.a"), Some("'v'"));
+    }
+}
+
+/// PostgreSQL cuts the names of portals, so a long one can be another name of a short one.
+#[test]
+fn a_portal_with_a_long_name_is_not_known() {
+    use crate::session::extended::decode;
+    use crate::session::statements::StatementKey;
+    let key = StatementKey::from_bytes([1; 32]);
+    let message = |tag, parts: &[&[u8]]| Message {
+        tag,
+        payload: parts.concat().into(),
+    };
+    let bind = |portal: &str, stmt: &str| {
+        message(b'B', &[portal.as_bytes(), b"\0", stmt.as_bytes(), &[0; 7]])
+    };
+    let parse = |sql: &str| message(b'P', &[b"\0", sql.as_bytes(), &[0; 3]]);
+    let exec = |portal: &str| message(b'E', &[portal.as_bytes(), &[0; 5]]);
+    let close = |portal: &str| message(b'C', &[b"P", portal.as_bytes(), b"\0"]);
+    let (cut, long) = ("p".repeat(63), "p".repeat(64));
+    let mut p = SessionParams::new(ParamState::default());
+    let mut tag = |messages: Vec<Message>| {
+        let reqs: Vec<Request> = messages
+            .into_iter()
+            .map(|m| decode(m, &key, None).unwrap())
+            .collect();
+        p.tag_batch(&reqs, &ClientStatements::new())
+    };
+    let set = Some(Arc::new(timeout("1")));
+    let batch = vec![
+        parse("set statement_timeout = 1"),
+        bind(&cut, ""),
+        exec(&cut),
+        exec(&long),
+    ];
+    assert_eq!(tag(batch), [set, None]);
+    let batch = vec![
+        close(&long),
+        parse("set lock_timeout = 1"),
+        bind(&long, ""),
+        exec(&cut),
+        exec(&long),
+    ];
+    assert_eq!(tag(batch), [None, None]);
+}
+
+/// The client goes on with what it had, not with some of what the transaction set, and hears of it.
+#[test]
+fn too_many_changes_in_a_transaction_are_unknown() {
+    let status = |value: &str| Message {
+        tag: b'S',
+        payload: format!("TimeZone\0{value}\0").into_bytes().into(),
+    };
+    let big = "v".repeat(MAX_PARAM_BYTES / 2);
+    let changes = [
+        vec![format!("set x.a = '{big}'"), format!("set x.b = '{big}'")],
+        (0..=MAX_HELD).map(|_| "set x.a = 1".to_string()).collect(),
+    ];
+    for changes in changes {
+        let mut p = SessionParams::new(state(&[("timezone", "E'UTC'")]));
+        p.told_at_login(&pairs(&[("TimeZone", "UTC")]));
+        let mut srv = ServerSession::default();
+        run(&mut p, &mut srv, "set x.a = 0", &[cc("SET"), rfq(b'I')]);
+        run(&mut p, &mut srv, "begin", &[cc("BEGIN"), rfq(b'T')]);
+        run(
+            &mut p,
+            &mut srv,
+            "set timezone = 'Asia/Tokyo'",
+            &[cc("SET")],
+        );
+        p.relay_status(&status("Asia/Tokyo"), &mut BytesMut::new());
+        p.on_query_reply(&rfq(b'T'), &mut srv);
+        for sql in &changes {
+            run(&mut p, &mut srv, sql, &[cc("SET"), rfq(b'T')]);
+        }
+        assert!(p.held_bytes <= 2 * MAX_PARAM_BYTES && p.held.len() <= MAX_HELD);
+        run(&mut p, &mut srv, "commit", &[cc("COMMIT"), rfq(b'I')]);
+        assert!(srv.is_dirty());
+        assert_eq!(p.client.get("x.a"), Some("0"));
+        assert_eq!(p.client.get("timezone"), Some("E'UTC'"));
+        let mut told = BytesMut::new();
+        p.tell_restored(&mut told);
+        assert_eq!(told, parameter_status("TimeZone", "UTC"));
+        // The next transaction starts afresh.
+        srv.clear();
+        run(&mut p, &mut srv, "set x.a = 5", &[cc("SET"), rfq(b'I')]);
+        assert!(!srv.is_dirty());
+        assert_eq!(p.client.get("x.a"), Some("5"));
+    }
+}
+
+/// The value of a parameter can be as long as a message. It is not kept with what the client was told.
+#[test]
+fn a_very_long_reported_value_is_told_and_not_kept() {
+    let long = "a".repeat(MAX_PARAM_BYTES + 1);
+    let mut p = SessionParams::new(ParamState::default());
+    p.told_at_login(&pairs(&[("search_path", "x")]));
+    let msg = Message {
+        tag: b'S',
+        payload: format!("search_path\0{long}\0").into_bytes().into(),
+    };
+    let mut out = BytesMut::new();
+    p.relay_status(&msg, &mut out);
+    let reported = BTreeMap::from([("search_path".to_string(), long.clone())]);
+    p.report_differences(&reported, &mut out);
+    let once = parameter_status("search_path", &long);
+    assert!(out == [&once[..], &once[..]].concat());
+    assert!(p.told.is_empty());
+    out.clear();
+    let reported = BTreeMap::from([("search_path".to_string(), "x".to_string())]);
+    p.report_differences(&reported, &mut out);
+    assert_eq!(out, parameter_status("search_path", "x"));
+}
+
+#[test]
+fn client_is_told_only_what_differs() {
+    let status = |name: &str, value: &str| {
+        let framed = parameter_status(name, value);
+        Message {
+            tag: b'S',
+            payload: framed.slice(5..),
+        }
+    };
+    let names = |out: &BytesMut| {
+        let mut v = Vec::new();
+        let mut rest = &out[..];
+        while !rest.is_empty() {
+            let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+            let (name, tail) = split_cstr(&rest[5..1 + len]).unwrap();
+            let (value, _) = split_cstr(tail).unwrap();
+            v.push(format!(
+                "{}={}",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(value)
+            ));
+            rest = &rest[1 + len..];
+        }
+        v
+    };
+    let mut p = SessionParams::new(ParamState::default());
+    p.told_at_login(&pairs(&[("DateStyle", "ISO, MDY"), ("TimeZone", "UTC")]));
+    let mut out = BytesMut::new();
+    // The same value is not sent again; a different one is, once.
+    p.relay_status(&status("DateStyle", "ISO, MDY"), &mut out);
+    p.relay_status(&status("DateStyle", "German, DMY"), &mut out);
+    p.relay_status(&status("DateStyle", "German, DMY"), &mut out);
+    assert_eq!(names(&out), vec!["DateStyle=German, DMY"]);
+    out.clear();
+    // A connection that differs from what the client was told, in values the replay did not touch.
+    let reported: BTreeMap<String, String> = pairs(&[
+        ("DateStyle", "German, DMY"),
+        ("TimeZone", "Asia/Tokyo"),
+        ("application_name", "x"),
+    ])
+    .into_iter()
+    .collect();
+    p.report_differences(&reported, &mut out);
+    assert_eq!(
+        names(&out),
+        vec!["TimeZone=Asia/Tokyo", "application_name=x"]
+    );
+    out.clear();
+    p.report_differences(&reported, &mut out);
+    assert!(out.is_empty(), "nothing new");
+}
