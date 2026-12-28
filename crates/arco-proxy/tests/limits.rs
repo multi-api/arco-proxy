@@ -986,7 +986,8 @@ async fn a_batch_that_waits_for_its_first_statement_stays_counted() {
     ];
     frames.extend((0..PARSES).map(|_| (b'P', long.clone())));
     frames.push(sync());
-    c.send_all(&frames).await;
+    let sent = tokio::time::timeout(Duration::from_secs(60), c.send_all(&frames)).await;
+    sent.expect("the proxy takes the batch");
     // Written, so that nothing but what waits is left: the bytes of the names alone are 20 MB.
     let least = PARSES * 300;
     let deadline = Instant::now() + Duration::from_secs(60);

@@ -66,7 +66,7 @@ pub struct NodeConfig {
     pub shutdown_grace: Duration,
     /// Bytes the proxy may hold in client batches and stored statement text, all clients together.
     pub memory_limit: usize,
-    /// The longest message taken from a server, as its length word counts it. Each server connection holds one, twice.
+    /// The longest message taken from a server, as its length word counts it.
     pub max_server_message: usize,
     /// Concurrent cancel connections per pool.
     pub cancel_permits_per_pool: usize,

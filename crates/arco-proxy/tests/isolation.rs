@@ -3,8 +3,9 @@
 //! client may ever see a row, a user, a database, a statement text or a session parameter that is not its own, and no
 //! client may get an error the gate did not provoke itself. A client that freezes must be cut, and the others of its
 //! tenant must go on. Ignored by default; run it with
-//! `cargo test -p arco-proxy --test isolation -- --ignored --nocapture` against the throwaway PostgreSQL
-//! (`scripts/test-pg.sh up`).
+//! `ARCO_TEST_REQUIRED=1 scripts/dev cargo test --locked -p arco-proxy --test isolation -- --ignored --nocapture`
+//! against the throwaway PostgreSQL (`scripts/test-pg.sh up`). Without
+//! `ARCO_TEST_REQUIRED=1` it passes when there is none.
 //!
 //! The run prints its seed. `ARCO_ISOLATION_SEED=<seed>` repeats every client's decisions (which key, when to cancel,
 //! disconnect or `SET`); the interleaving of the clients is up to the scheduler and is never exactly repeated.
