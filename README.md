@@ -9,6 +9,17 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
 console, metrics, configuration reload, AWS SSM Parameter Store as a configuration source, and Arco Cloud mode. Do
 not run it in production yet.
 
+> **Not yet safe to deploy.** Milestone 1 lacks protections that production needs:
+>
+> - **No timeout for a stuck client inside a transaction.** A client that freezes inside a transaction, or stops
+>   reading in the middle of a result, keeps its server connection. Enough of them can take a whole upstream's
+>   `upstream_max` away from the other tenants.
+> - **No client idle timeout and no TCP keep-alive.** A client that vanishes without closing its connection keeps its
+>   client slot.
+> - **No cap on connections that have not logged in yet**, beyond `max_clients` and the 30 s startup timeout.
+>
+> These are the first work of the next milestone.
+
 ## What it is
 
 - A transaction pooler. A client holds a server connection only from the first statement of a transaction until the
@@ -37,7 +48,8 @@ and directly against PostgreSQL and requires the same output from both, on PHP 8
 emulated prepares, transactions with nested savepoints, statement objects freed inside and outside a transaction,
 `DEALLOCATE name` and `DEALLOCATE ALL` sent by the application, persistent connections (`ATTR_PERSISTENT`),
 reconnecting, the `SET` sequence of Laravel's PostgreSQL connector, a 100,000-row result, `COPY` in both directions,
-recovery from an error inside a transaction, a `search_path` per client, and two tenants interleaved in one process.
+recovery from an error inside a transaction, a `search_path` per client, a column added while a prepared statement is
+held, and two tenants interleaved in one process.
 
 `pdo_pgsql` frees a prepared statement (when a statement object is destroyed) in one of two ways, and the proxy
 handles both: it answers either one itself and never forwards it, since server-side statements are shared. Which one
@@ -71,9 +83,13 @@ and 18.
   whose connection is not TLS is refused with `28000` before authentication.
 - **Prepared statements are shared.** A named statement a client prepares (protocol `Parse`) is kept per client and
   prepared on server connections under a name the proxy chooses (`ARCO_` and 16 hex digits), shared by all clients
-  of the same (database, user) pool that prepare the same text. A client must not use statement names of the form
-  `ARCO_...` in SQL. SQL-level `PREPARE` and `EXECUTE` sent as queries are not tracked: they run on whatever server
-  connection the transaction gets.
+  of the same (database, user) pool that prepare the same text with the same `search_path`. A client must not use
+  statement names of the form `ARCO_...` in SQL. SQL-level `PREPARE` and `EXECUTE` sent as queries are not tracked:
+  they run on whatever server connection the transaction gets.
+- **After a schema change, a statement prepared before it can fail once per server connection** with `0A000`
+  (`cached plan must not change result type`), for example after a migration adds a column to a table it reads. The
+  proxy then closes that server connection, so the statement works again on the next try. Applications should retry
+  the request.
 - **`DEALLOCATE name` and `DEALLOCATE ALL`** sent as a query are answered by the proxy and only remove the client's
   own statements; so is a protocol `Close`. `DISCARD ALL` is forwarded and clears the client's statements too.
 - **Session settings.** The proxy tracks, per client, its startup parameters and each session-level `SET` it can read
@@ -87,8 +103,15 @@ and 18.
   changed settings.
 - **`set_config()`, and settings changed inside functions, are not detected.** A value set that way can stay on the
   server connection and be seen by the next client of the same pool (never by another pool).
-- **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user); beyond that,
-  attempts get `53300` instead of an answer about their password. Successful logins are never limited.
+- **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user). A login with
+  the right password never uses up that budget, but while a (source address, database, user) is at its limit, every
+  login for it is refused with `53300`, including one with the right password. So a single stale deployment that
+  still uses an old password, behind the same source address (for example the same NAT), can lock out correct logins
+  for that database user until it stops.
+- **Laravel sends `client_encoding` when it connects**, so each of its logins briefly takes a server connection from
+  the pool. When the pool stays saturated for `query_wait_timeout`, the login fails with `53300`.
+- **Messages larger than 64 MiB** are refused in either direction: a client that sends one is disconnected, and a
+  server connection that sends one is closed (the client gets `08006`).
 - **No retry when a pooled server connection turns out to be dead.** The client whose statement finds it gets
   `08006` and is disconnected; it must reconnect.
 - **`query_wait_timeout` bounds the whole wait for a server connection**, including opening a new one. A client
@@ -165,8 +188,8 @@ transaction, while a statement runs, or between a Parse and its Sync), a cancel 
 `SET application_name` of the client's own. Every row is checked for `current_user`, `current_database()`, the
 tenant's own `who` column or literal, and the client's own `application_name`. The first mismatch, a hang or any
 error fails it, except a `57014` on the client's own cancelled `pg_sleep`. Afterwards no row of a rolled-back
-transaction may remain. It also fails if PostgreSQL ever
-shows more than 8 tenant backends, or if fewer than 95 % of the iterations succeed. It prints its seed; set
+transaction may remain. It also fails if PostgreSQL ever shows more than 8 tenant backends, or if fewer than 95 % of
+the iterations succeed. It prints its seed; set
 `ARCO_ISOLATION_SEED` to repeat the clients' decisions.
 
 ## Security
