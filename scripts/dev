@@ -12,6 +12,7 @@ fi
 docker network inspect arco-test >/dev/null 2>&1 || docker network create arco-test >/dev/null
 pg_env=()
 if docker ps --format '{{.Names}}' | grep -qx arco-test-pg; then pg_env=(-e ARCO_TEST_PG=arco-test-pg:5432); fi
+if docker ps --format '{{.Names}}' | grep -qx arco-test-pg-tls; then pg_env+=(-e ARCO_TEST_PG_TLS=arco-test-pg-tls:5432); fi
 exec docker run --rm --network arco-test \
   -v "$root":/work -w /work \
   -v arco-proxy-cargo-registry:/usr/local/cargo/registry \

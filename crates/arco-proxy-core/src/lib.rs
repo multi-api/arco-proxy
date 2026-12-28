@@ -5,6 +5,7 @@ pub mod auth;
 pub mod config;
 pub mod protocol;
 pub mod secret;
+pub mod server;
 
 pub use auth::{AuthError, ScramClient, ScramServer, ScramVerifier, md5_response};
 pub use secret::Secret;

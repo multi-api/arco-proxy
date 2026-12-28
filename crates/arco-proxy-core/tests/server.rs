@@ -1,0 +1,246 @@
+//! Integration tests for the upstream connection. They need the throwaway PostgreSQL (`scripts/test-pg.sh up`).
+
+use std::time::{Duration, Instant};
+
+use arco_proxy_core::Secret;
+use arco_proxy_core::config::{PoolConfig, PoolKey, Upstream, UpstreamTls};
+use arco_proxy_core::server::{ServerConn, ServerError};
+use test_support::{
+    TestPg, create_tenant, create_tenant_md5, superuser_password, test_pg, test_pg_tls,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn upstream(pg: &TestPg, tls: UpstreamTls) -> Upstream {
+    Upstream {
+        host: pg.host.clone(),
+        port: pg.port,
+        upstream_max: 10,
+        tls,
+    }
+}
+
+fn pool(user: &str, database: &str, password: &str) -> PoolConfig {
+    PoolConfig {
+        key: PoolKey {
+            database: database.into(),
+            user: user.into(),
+        },
+        upstream: "main".into(),
+        upstream_database: database.into(),
+        password: Secret::new(password.into()),
+        pool_size: 2,
+    }
+}
+
+fn ca_pem() -> Vec<u8> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.test-certs/ca.crt");
+    std::fs::read(path).expect("read .test-certs/ca.crt (run scripts/test-pg.sh up)")
+}
+
+#[tokio::test]
+async fn connects_with_scram() {
+    let Some(pg) = test_pg() else {
+        println!("skipped: ARCO_TEST_PG is not set");
+        return;
+    };
+    let pw = create_tenant(&pg, "t4_scram").await;
+    let params = [("application_name".to_string(), "arco-test".to_string())];
+    let mut conn = ServerConn::connect(
+        &upstream(&pg, UpstreamTls::Disable),
+        &pool("t4_scram", "t4_scram", &pw),
+        &params,
+        TIMEOUT,
+    )
+    .await
+    .expect("connect");
+    conn.simple("select 1").await.expect("select 1");
+    assert_ne!(conn.backend_pid, 0);
+    assert!(!conn.backend_key.is_empty());
+    assert!(conn.params.contains_key("server_version"));
+    assert_eq!(conn.params["application_name"], "arco-test");
+    assert_eq!(conn.tx_status(), b'I');
+    assert_eq!(conn.pool.user, "t4_scram");
+}
+
+#[tokio::test]
+async fn connects_with_md5() {
+    let Some(pg) = test_pg() else {
+        println!("skipped: ARCO_TEST_PG is not set");
+        return;
+    };
+    let pw = create_tenant_md5(&pg, "t4_md5").await;
+    let mut conn = ServerConn::connect(
+        &upstream(&pg, UpstreamTls::Disable),
+        &pool("t4_md5", "t4_md5", &pw),
+        &[],
+        TIMEOUT,
+    )
+    .await
+    .expect("connect");
+    conn.simple("select 1").await.expect("select 1");
+}
+
+#[tokio::test]
+async fn wrong_password_is_auth_error() {
+    let Some(pg) = test_pg() else {
+        println!("skipped: ARCO_TEST_PG is not set");
+        return;
+    };
+    create_tenant(&pg, "t4_wrongpw").await;
+    let bad = "definitely-not-the-password";
+    let err = ServerConn::connect(
+        &upstream(&pg, UpstreamTls::Disable),
+        &pool("t4_wrongpw", "t4_wrongpw", bad),
+        &[],
+        TIMEOUT,
+    )
+    .await
+    .expect_err("must fail");
+    assert!(matches!(err, ServerError::Auth(_)), "got {err:?}");
+    assert!(!format!("{err:?} {err}").contains(bad));
+}
+
+#[tokio::test]
+async fn unknown_database_is_fatal_with_sqlstate() {
+    let Some(pg) = test_pg() else {
+        println!("skipped: ARCO_TEST_PG is not set");
+        return;
+    };
+    let pw = create_tenant(&pg, "t4_nodb").await;
+    let mut p = pool("t4_nodb", "t4_nodb", &pw);
+    p.upstream_database = "t4_does_not_exist".into();
+    let err = ServerConn::connect(&upstream(&pg, UpstreamTls::Disable), &p, &[], TIMEOUT)
+        .await
+        .expect_err("must fail");
+    assert!(
+        matches!(&err, ServerError::Fatal { sqlstate } if sqlstate == "3D000" || sqlstate == "28000"),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn query_error_leaves_the_connection_usable() {
+    let Some(pg) = test_pg() else {
+        println!("skipped: ARCO_TEST_PG is not set");
+        return;
+    };
+    let pw = create_tenant(&pg, "t4_qerr").await;
+    let mut conn = ServerConn::connect(
+        &upstream(&pg, UpstreamTls::Disable),
+        &pool("t4_qerr", "t4_qerr", &pw),
+        &[],
+        TIMEOUT,
+    )
+    .await
+    .expect("connect");
+    let err = conn
+        .simple("select 1/0")
+        .await
+        .expect_err("division by zero");
+    assert!(
+        matches!(&err, ServerError::Fatal { sqlstate } if sqlstate == "22012"),
+        "got {err:?}"
+    );
+    assert!(!format!("{err:?}").contains("select"));
+    conn.simple("select 1").await.expect("still usable");
+    assert_eq!(conn.tx_status(), b'I');
+    conn.simple("begin").await.expect("begin");
+    assert_eq!(conn.tx_status(), b'T');
+}
+
+#[tokio::test]
+async fn require_against_a_server_without_tls_is_a_tls_error() {
+    let Some(pg) = test_pg() else {
+        println!("skipped: ARCO_TEST_PG is not set");
+        return;
+    };
+    let err = ServerConn::connect(
+        &upstream(&pg, UpstreamTls::Require),
+        &pool("postgres", "postgres", superuser_password()),
+        &[],
+        TIMEOUT,
+    )
+    .await
+    .expect_err("must fail");
+    assert!(matches!(err, ServerError::Tls(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn verify_full_rejects_unknown_ca() {
+    let Some(pg) = test_pg_tls() else {
+        println!("skipped: ARCO_TEST_PG_TLS is not set");
+        return;
+    };
+    let p = pool("postgres", "postgres", superuser_password());
+    let err = ServerConn::connect(
+        &upstream(&pg, UpstreamTls::VerifyFull { extra_ca_pem: None }),
+        &p,
+        &[],
+        TIMEOUT,
+    )
+    .await
+    .expect_err("unknown CA must be rejected");
+    assert!(matches!(err, ServerError::Tls(_)), "got {err:?}");
+
+    let tls = UpstreamTls::VerifyFull {
+        extra_ca_pem: Some(ca_pem()),
+    };
+    let mut conn = ServerConn::connect(&upstream(&pg, tls), &p, &[], TIMEOUT)
+        .await
+        .expect("connects with the CA");
+    conn.simple("select 1").await.expect("select 1");
+
+    // Require encrypts without verifying the certificate.
+    let mut conn = ServerConn::connect(&upstream(&pg, UpstreamTls::Require), &p, &[], TIMEOUT)
+        .await
+        .expect("require connects");
+    conn.simple("select 1").await.expect("select 1");
+}
+
+#[tokio::test]
+async fn verify_full_checks_the_host_name() {
+    let Some(pg) = test_pg_tls() else {
+        println!("skipped: ARCO_TEST_PG_TLS is not set");
+        return;
+    };
+    let p = pool("postgres", "postgres", superuser_password());
+    // Same server, trusted CA, but reached under a name the certificate does not carry.
+    let addr = tokio::net::lookup_host((pg.host.as_str(), pg.port))
+        .await
+        .expect("resolve")
+        .next()
+        .expect("address");
+    let by_ip = Upstream {
+        host: addr.ip().to_string(),
+        port: pg.port,
+        upstream_max: 10,
+        tls: UpstreamTls::VerifyFull {
+            extra_ca_pem: Some(ca_pem()),
+        },
+    };
+    let err = ServerConn::connect(&by_ip, &p, &[], TIMEOUT)
+        .await
+        .expect_err("name mismatch must be rejected");
+    assert!(matches!(err, ServerError::Tls(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn connect_timeout_fires() {
+    let Some(_pg) = test_pg() else {
+        println!("skipped: ARCO_TEST_PG is not set");
+        return;
+    };
+    let up = Upstream {
+        host: "10.255.255.1".into(),
+        port: 5432,
+        upstream_max: 1,
+        tls: UpstreamTls::Disable,
+    };
+    let start = Instant::now();
+    let err = ServerConn::connect(&up, &pool("u", "d", "pw"), &[], Duration::from_millis(300))
+        .await
+        .expect_err("must time out");
+    assert!(matches!(err, ServerError::Timeout), "got {err:?}");
+    assert!(start.elapsed() < Duration::from_secs(1));
+}

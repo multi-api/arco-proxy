@@ -1,0 +1,15 @@
+[package]
+name = "test-support"
+description = "Shared helpers for arco-proxy integration tests (not published)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rand = "0.9"
+tokio = { version = "1", features = ["rt", "net"] }
+tokio-postgres = "0.7"

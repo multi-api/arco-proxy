@@ -6,3 +6,10 @@ Third-party code
 No third-party code has been copied into this repository yet. If code from
 PgCat or PgBouncer (or any other project) is ever copied, its original
 copyright and license notice must be added here at the same time.
+
+Embedded data
+-------------
+crates/arco-proxy-core/certs/rds-global-bundle.pem is the Amazon RDS global certificate authority bundle (public CA
+certificates, no private keys), embedded to verify TLS connections to Amazon RDS and Aurora.
+  Source:   https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+  SHA-256:  90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b
