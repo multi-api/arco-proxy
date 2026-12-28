@@ -1,0 +1,312 @@
+//! Startup phase of a client session: TLS negotiation, the startup packet, admission checks and SCRAM-SHA-256.
+//! The caller bounds all of it with one timeout.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use bytes::{BufMut, BytesMut};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+
+use super::stream::{ClientStream, FrontendReader};
+use super::{SessionError, Shared};
+use crate::auth::{AuthError, ScramServer};
+use crate::cancel::{KEY_LEN_3_0, KEY_LEN_3_2};
+use crate::config::PoolKey;
+use crate::pool::{Connector, Pool};
+use crate::protocol::{Startup, error_response, read_startup, write_message};
+
+/// Largest message accepted before authentication; SASL messages are a few hundred bytes.
+const MAX_AUTH_MESSAGE: usize = 8 * 1024;
+const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
+/// PostgreSQL truncates identifiers to this many bytes; the user name echoed in errors is bounded the same way.
+const MAX_SHOWN_NAME: usize = 63;
+/// Newest protocol minor version the proxy speaks toward clients (3.2: long cancel keys).
+const NEWEST_MINOR: u32 = 2;
+
+/// An authenticated client, ready for ParameterStatus, BackendKeyData and ReadyForQuery.
+pub(super) struct Login<S, C: Connector> {
+    pub stream: ClientStream<S>,
+    pub reader: FrontendReader,
+    pub pool: Arc<Pool<C>>,
+    /// Cancel key length for the negotiated protocol version.
+    pub key_len: usize,
+}
+
+pub(super) async fn write_flush<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut ClientStream<S>,
+    bytes: &[u8],
+) -> Result<(), SessionError> {
+    stream.write_all(bytes).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// Sends a FATAL error (best effort) and returns `err`.
+async fn refuse<S: AsyncRead + AsyncWrite + Unpin, T>(
+    stream: &mut ClientStream<S>,
+    sqlstate: &str,
+    message: &str,
+    err: SessionError,
+) -> Result<T, SessionError> {
+    let _ = write_flush(stream, &error_response("FATAL", sqlstate, message)).await;
+    Err(err)
+}
+
+fn auth_request(out: &mut BytesMut, code: i32, data: &[u8]) {
+    let mut p = Vec::with_capacity(4 + data.len());
+    p.extend_from_slice(&code.to_be_bytes());
+    p.extend_from_slice(data);
+    write_message(out, b'R', &p);
+}
+
+/// The longest prefix of `s` of at most `max` bytes that ends on a character boundary.
+fn truncate(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Runs the startup phase. `Ok(None)`: the connection carried a CancelRequest and is done.
+pub(super) async fn login<S, C>(
+    stream: S,
+    peer: SocketAddr,
+    shared: &Shared<C>,
+    over_client_limit: bool,
+) -> Result<Option<Login<S, C>>, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Connector,
+{
+    let mut stream = ClientStream::Plain(stream);
+    let (mut ssl_answered, mut gss_answered) = (false, false);
+    let (version, params) = loop {
+        match read_startup(&mut stream).await? {
+            Startup::Ssl if !ssl_answered => {
+                ssl_answered = true;
+                // `read_startup` read exactly the request, so no plaintext byte can be left over for TLS.
+                match &shared.tls {
+                    Some(acceptor) => {
+                        write_flush(&mut stream, b"S").await?;
+                        stream = match stream {
+                            ClientStream::Plain(s) => ClientStream::Tls(Box::new(
+                                acceptor.accept(s).await.map_err(|_| SessionError::Tls)?,
+                            )),
+                            tls => tls,
+                        };
+                    }
+                    None => write_flush(&mut stream, b"N").await?,
+                }
+            }
+            Startup::GssEnc if !gss_answered && !stream.is_tls() => {
+                gss_answered = true;
+                write_flush(&mut stream, b"N").await?;
+            }
+            Startup::Ssl | Startup::GssEnc => {
+                return Err(SessionError::Protocol("repeated encryption request"));
+            }
+            // Cancel requests are handled in a later milestone task: read and close.
+            Startup::Cancel { .. } => return Ok(None),
+            Startup::Params { version, params } => break (version, params),
+        }
+    };
+
+    if over_client_limit {
+        return refuse(
+            &mut stream,
+            "53300",
+            "too many clients",
+            SessionError::Refused("too many clients"),
+        )
+        .await;
+    }
+    if let Some(tls) = &shared.config.node.client_tls
+        && tls.required
+        && !stream.is_tls()
+    {
+        return refuse(
+            &mut stream,
+            "28000",
+            "TLS is required",
+            SessionError::Refused("TLS is required"),
+        )
+        .await;
+    }
+
+    let minor = version & 0xFFFF;
+    let unknown_options: Vec<&str> = params
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| k.starts_with("_pq_."))
+        .collect();
+    let mut out = BytesMut::new();
+    if minor > NEWEST_MINOR || !unknown_options.is_empty() {
+        let mut p = Vec::new();
+        p.put_u32(minor.min(NEWEST_MINOR));
+        p.put_u32(unknown_options.len() as u32);
+        for o in &unknown_options {
+            p.extend_from_slice(o.as_bytes());
+            p.push(0);
+        }
+        write_message(&mut out, b'v', &p);
+    }
+    let key_len = if minor >= NEWEST_MINOR {
+        KEY_LEN_3_2
+    } else {
+        KEY_LEN_3_0
+    };
+
+    let param = |name: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let Some(user) = param("user").filter(|u| !u.is_empty()) else {
+        return refuse(
+            &mut stream,
+            "28000",
+            "no user name in the startup packet",
+            SessionError::Protocol("no user name in the startup packet"),
+        )
+        .await;
+    };
+    let database = param("database").filter(|d| !d.is_empty()).unwrap_or(user);
+    let key = PoolKey {
+        database: database.to_string(),
+        user: user.to_string(),
+    };
+    let failed = format!(
+        "password authentication failed for user \"{}\"",
+        truncate(user, MAX_SHOWN_NAME)
+    );
+
+    if shared.auth_limiter.is_limited(peer.ip()) {
+        return refuse(
+            &mut stream,
+            "53300",
+            "too many failed login attempts",
+            SessionError::Refused("too many failed login attempts"),
+        )
+        .await;
+    }
+
+    // An unknown (database, user) pair runs the same exchange against the dummy verifier, which no password
+    // matches, so it fails exactly like a wrong password and nothing reaches the server.
+    let pool = shared.registry.pool(&key);
+    let verifier = match (&pool, shared.verifiers.get(&key)) {
+        (Some(_), Some(v)) => v,
+        _ => &shared.dummy_verifier,
+    };
+    let mut reader = FrontendReader::new();
+    let mut scram = ScramServer::new(verifier);
+
+    let mut mechanisms = SCRAM_MECHANISM.as_bytes().to_vec();
+    mechanisms.extend_from_slice(b"\0\0");
+    auth_request(&mut out, 10, &mechanisms);
+    write_flush(&mut stream, &out).await?;
+    out.clear();
+
+    let msg = read_password_message(&mut stream, &mut reader).await?;
+    let Some((mechanism, client_first)) = parse_sasl_initial(&msg) else {
+        return sasl_violation(&mut stream).await;
+    };
+    if mechanism != SCRAM_MECHANISM {
+        return sasl_violation(&mut stream).await;
+    }
+    let server_first = match scram.handle_client_first(client_first) {
+        Ok(m) => m,
+        Err(_) => return sasl_violation(&mut stream).await,
+    };
+    auth_request(&mut out, 11, &server_first);
+    write_flush(&mut stream, &out).await?;
+    out.clear();
+
+    let msg = read_password_message(&mut stream, &mut reader).await?;
+    match (scram.handle_client_final(&msg), pool) {
+        (Ok(server_final), Some(pool)) => {
+            auth_request(&mut out, 12, &server_final);
+            auth_request(&mut out, 0, &[]);
+            write_flush(&mut stream, &out).await?;
+            Ok(Some(Login {
+                stream,
+                reader,
+                pool,
+                key_len,
+            }))
+        }
+        (Ok(_) | Err(AuthError::BadProof), _) => {
+            shared.auth_limiter.record_failure(peer.ip());
+            refuse(&mut stream, "28P01", &failed, SessionError::AuthFailed).await
+        }
+        (Err(_), _) => sasl_violation(&mut stream).await,
+    }
+}
+
+async fn sasl_violation<S: AsyncRead + AsyncWrite + Unpin, T>(
+    stream: &mut ClientStream<S>,
+) -> Result<T, SessionError> {
+    refuse(
+        stream,
+        "08P01",
+        "invalid SASL authentication message",
+        SessionError::Protocol("invalid SASL authentication message"),
+    )
+    .await
+}
+
+/// Reads one PasswordMessage (`p`), the only message type allowed during authentication.
+async fn read_password_message<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut ClientStream<S>,
+    reader: &mut FrontendReader,
+) -> Result<bytes::Bytes, SessionError> {
+    match reader.read(stream, MAX_AUTH_MESSAGE).await? {
+        Some(m) if m.tag == b'p' => Ok(m.payload),
+        Some(_) => sasl_violation(stream).await,
+        None => Err(SessionError::Client(std::io::ErrorKind::UnexpectedEof)),
+    }
+}
+
+/// SASLInitialResponse: mechanism name, then the length-prefixed client-first message.
+fn parse_sasl_initial(payload: &[u8]) -> Option<(&str, &[u8])> {
+    let nul = payload.iter().position(|b| *b == 0)?;
+    let mechanism = std::str::from_utf8(&payload[..nul]).ok()?;
+    let rest = &payload[nul + 1..];
+    let len = i32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
+    let data = &rest[4..];
+    (usize::try_from(len).ok()? == data.len()).then_some((mechanism, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sasl_initial_response_is_parsed_strictly() {
+        let mut p = b"SCRAM-SHA-256\0".to_vec();
+        p.extend_from_slice(&3i32.to_be_bytes());
+        p.extend_from_slice(b"abc");
+        assert_eq!(parse_sasl_initial(&p), Some(("SCRAM-SHA-256", &b"abc"[..])));
+        let mut bad = b"SCRAM-SHA-256\0".to_vec();
+        bad.extend_from_slice(&(-1i32).to_be_bytes());
+        assert_eq!(parse_sasl_initial(&bad), None);
+        let mut short = b"SCRAM-SHA-256\0".to_vec();
+        short.extend_from_slice(&5i32.to_be_bytes());
+        short.extend_from_slice(b"abc");
+        assert_eq!(parse_sasl_initial(&short), None);
+        assert_eq!(parse_sasl_initial(b"no-nul"), None);
+    }
+
+    #[test]
+    fn shown_name_is_bounded_on_a_char_boundary() {
+        assert_eq!(truncate("alice", 63), "alice");
+        let long = "é".repeat(40); // 80 bytes
+        let t = truncate(&long, 63);
+        assert_eq!(t.len(), 62);
+        assert!(long.starts_with(t));
+    }
+}

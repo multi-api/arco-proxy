@@ -92,8 +92,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub struct ServerConn {
     stream: Box<dyn Io>,
     buf: BytesMut,
-    /// Set at creation, never changed.
-    pub pool: PoolKey,
+    /// Set at creation, never changed: private so that nothing can move the connection to another pool.
+    pool: PoolKey,
     pub backend_pid: i32,
     /// Cancel key from BackendKeyData. A secret: not part of `Debug`.
     pub backend_key: Bytes,
@@ -197,6 +197,11 @@ impl ServerConn {
             _ => {}
         }
         Ok(msg)
+    }
+
+    /// The pool this connection was opened for.
+    pub fn pool(&self) -> &PoolKey {
+        &self.pool
     }
 
     /// Transaction status of the last ReadyForQuery: `b'I'` idle, `b'T'` in a transaction, `b'E'` failed transaction.

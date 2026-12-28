@@ -60,7 +60,7 @@ async fn connects_with_scram() {
     assert!(conn.params.contains_key("server_version"));
     assert_eq!(conn.params["application_name"], "arco-test");
     assert_eq!(conn.tx_status(), b'I');
-    assert_eq!(conn.pool.user, "t4_scram");
+    assert_eq!(conn.pool().user, "t4_scram");
 }
 
 #[tokio::test]

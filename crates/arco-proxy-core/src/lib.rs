@@ -2,11 +2,14 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod cancel;
 pub mod config;
+pub mod connector;
 pub mod pool;
 pub mod protocol;
 pub mod secret;
 pub mod server;
+pub mod session;
 
 pub use auth::{AuthError, ScramClient, ScramServer, ScramVerifier, md5_response};
 pub use secret::Secret;

@@ -1,5 +1,10 @@
-//! Helpers shared by the integration tests: locate the throwaway PostgreSQL and create tenants in it.
+//! Helpers shared by the integration tests: locate the throwaway PostgreSQL, create tenants in it and run the proxy
+//! binary.
 #![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -36,6 +41,11 @@ pub fn test_pg_tls() -> Option<TestPg> {
 /// Superuser password of the test PostgreSQL servers.
 pub fn superuser_password() -> &'static str {
     SUPERUSER_PASSWORD
+}
+
+/// A superuser connection straight to the test PostgreSQL (not through the proxy), on database `dbname`.
+pub async fn admin_client(pg: &TestPg, dbname: &str) -> Client {
+    admin(pg, dbname).await
 }
 
 async fn admin(pg: &TestPg, dbname: &str) -> Client {
@@ -98,4 +108,111 @@ async fn create(pg: &TestPg, name: &str, md5: bool) -> String {
         .await
         .expect("create table");
     password
+}
+
+/// A directory under the system temp dir, removed with its contents on drop.
+pub struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    pub fn new(prefix: &str) -> Self {
+        let suffix: String = rand::rng()
+            .sample_iter(rand::distr::Alphanumeric)
+            .take(12)
+            .map(char::from)
+            .collect();
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{suffix}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A running proxy process. Killed on drop.
+pub struct TestProxy {
+    pub port: u16,
+    child: Child,
+    _dir: TempDir,
+}
+
+impl TestProxy {
+    /// Process id of the proxy, to send it signals.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Whether the process has exited.
+    pub fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+}
+
+impl Drop for TestProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts the proxy binary `bin` (pass `env!("CARGO_BIN_EXE_arco-proxy")`) with `toml` as its configuration, on a free
+/// port of 127.0.0.1 (`node.listen` is set here; `toml` must not set it), and waits until the port accepts
+/// connections. Set `ARCO_TEST_PROXY_LOG=1` to see the proxy's output.
+pub async fn spawn_proxy(bin: &Path, toml: &str) -> TestProxy {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("pick a free port")
+        .port();
+    let listen = format!("listen = \"127.0.0.1:{port}\"\n");
+    let toml = if toml.contains("[node]\n") {
+        toml.replacen("[node]\n", &format!("[node]\n{listen}"), 1)
+    } else {
+        format!("[node]\n{listen}\n{toml}")
+    };
+    let dir = TempDir::new("arco-proxy-test");
+    let config = dir.path().join("arco-proxy.toml");
+    std::fs::write(&config, toml).expect("write config");
+
+    let log = std::env::var_os("ARCO_TEST_PROXY_LOG").is_some();
+    let output = || if log { Stdio::inherit() } else { Stdio::null() };
+    let mut child = Command::new(bin)
+        .arg("--config")
+        .arg(&config)
+        .stdin(Stdio::null())
+        .stdout(output())
+        .stderr(output())
+        .spawn()
+        .expect("start the proxy binary");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("the proxy exited before listening: {status}");
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the proxy did not listen on port {port} within 20 s");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    TestProxy {
+        port,
+        child,
+        _dir: dir,
+    }
 }

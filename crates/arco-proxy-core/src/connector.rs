@@ -1,0 +1,36 @@
+//! The production [`Connector`]: opens [`ServerConn`]s to the upstream a pool points at.
+
+use std::sync::Arc;
+
+use crate::config::{Config, PoolConfig, PoolKey};
+use crate::pool::Connector;
+use crate::server::{ServerConn, ServerError};
+
+/// Opens server connections with the pool's own credentials, bounded by `NodeConfig.connect_timeout`.
+pub struct UpstreamConnector {
+    config: Arc<Config>,
+}
+
+impl UpstreamConnector {
+    pub fn new(config: Arc<Config>) -> Self {
+        Self { config }
+    }
+}
+
+impl Connector for UpstreamConnector {
+    type Conn = ServerConn;
+
+    fn belongs_to(conn: &ServerConn, key: &PoolKey) -> bool {
+        conn.pool() == key
+    }
+
+    async fn connect(&self, pool: &PoolConfig) -> Result<ServerConn, ServerError> {
+        // Registry::new validated the config, so the upstream exists.
+        let upstream = self
+            .config
+            .upstreams
+            .get(&pool.upstream)
+            .ok_or(ServerError::Protocol("pool refers to an unknown upstream"))?;
+        ServerConn::connect(upstream, pool, &[], self.config.node.connect_timeout).await
+    }
+}

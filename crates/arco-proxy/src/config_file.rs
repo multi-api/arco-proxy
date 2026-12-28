@@ -1,5 +1,4 @@
-//! TOML loader for `Config`. Task 6 (the binary's main) uses it.
-#![allow(dead_code)]
+//! TOML loader for `Config`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
