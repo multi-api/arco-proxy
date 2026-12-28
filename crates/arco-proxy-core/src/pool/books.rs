@@ -234,16 +234,21 @@ impl<T> UpstreamState<T> {
         goodbye: bool,
     ) -> Closing<T> {
         entry.server.closing();
-        self.closing += 1;
-        let p = &mut self.pools[pool];
-        p.closing += 1;
-        p.load.send_modify(|l| l.closing += 1);
+        self.mark_closing(pool);
         Closing {
             entry,
             seat: self.seat(pool),
             goodbye,
             yielded: false,
         }
+    }
+
+    /// Counts a connection of `pool`, or the opening of one, as being closed, until [`Self::let_go`].
+    pub(super) fn mark_closing(&mut self, pool: usize) {
+        self.closing += 1;
+        let p = &mut self.pools[pool];
+        p.closing += 1;
+        p.load.send_modify(|l| l.closing += 1);
     }
 
     /// The server has let go of a connection that was being closed: its place is free, and offered to those that wait.

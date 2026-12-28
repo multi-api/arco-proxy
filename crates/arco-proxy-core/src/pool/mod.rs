@@ -9,7 +9,8 @@
 //! [`Waiting`] guard takes back whatever was sent to it and returns it, so no slot, budget unit or connection leaks.
 //!
 //! A connection that is closed keeps its place, in every count, until the server has let go of it, so that the server
-//! never has more of them than the limits say: see [`CLOSE_LIMIT`]. Nobody waits for that but a task of its own.
+//! never has more of them than the limits say: see [`CLOSE_LIMIT`]. So does an opening that is given up, since the server
+//! goes on with it. Nobody waits for that but a task of its own.
 //!
 //! # Changes while the proxy runs
 //!
@@ -36,6 +37,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Waker};
@@ -59,7 +61,8 @@ pub(crate) use registry::DERIVING_FAILED;
 pub use registry::Registry;
 use registry::{Place, Unsettled, pool_fields};
 
-/// How long a server gets to let go of a connection that the proxy closes. Past it the place is free all the same.
+/// How long a server gets to let go of a connection that the proxy closes, or of an opening that it gives up. Past it the
+/// place is free all the same.
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 /// The settings of the node that concern server connections.
@@ -118,6 +121,9 @@ pub trait Connector: Send + Sync + 'static {
 
     /// Opens a connection for `pool` to `upstream`. The caller passes what is in force at that moment, except that
     /// `upstream_max` can be an earlier one: an implementation keeps no configuration of its own.
+    ///
+    /// The caller also sees to `connect_timeout`: an implementation that gave up by itself would hide that the server may
+    /// still have the connection. An error means that it has not, or is ending it.
     fn connect(
         &self,
         upstream: &Upstream,
@@ -198,7 +204,7 @@ pub struct Pool<C: Connector> {
     /// Replaced only with the lock of the seat's upstream held; read with or without it.
     setup: watch::Sender<Arc<Setup<C::Conn>>>,
     load: Arc<watch::Sender<Load>>,
-    /// Those of the removed pools of the same name that had clients when this one was added.
+    /// Those of the removed pools of the same name that had something open when this one was added.
     former: Vec<Arc<watch::Sender<Load>>>,
     settings: Arc<watch::Sender<ServerSettings>>,
     /// Numbers the checkouts in the order they begin.
@@ -210,12 +216,17 @@ pub struct Pool<C: Connector> {
     server_params: Mutex<Option<ServerParams>>,
 }
 
-/// The place of a connection that is being closed. Dropping it, after the connection, gives the place to whoever waits.
+/// An opening under way. It owns what it needs, so that it can outlive the checkout that began it.
+type Connecting<C> =
+    Pin<Box<dyn Future<Output = Result<<C as Connector>::Conn, ServerError>> + Send>>;
+
+/// The place of a connection that is being closed, or of an opening that was given up. Dropping it, after the connection,
+/// gives the place to whoever waits.
 struct Leaving<C: Connector> {
     seat: Seat<C::Conn>,
     yielded: bool,
-    /// Keeps the connection in snapshots until then.
-    _server: Arc<stats::Server>,
+    /// Keeps the connection in snapshots until then. An opening is not in them.
+    _server: Option<Arc<stats::Server>>,
 }
 
 impl<C: Connector> Drop for Leaving<C> {
@@ -246,13 +257,51 @@ fn close_one<C: Connector>(closing: Closing<C::Conn>) {
     let leaving = Leaving::<C> {
         seat,
         yielded,
-        _server: entry.server,
+        _server: Some(entry.server),
     };
-    let deadline = Instant::now() + CLOSE_LIMIT;
     let mut gone = Box::pin(C::close(entry.conn, goodbye));
     let polled = gone.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    let rt = tokio::runtime::Handle::try_current();
-    let (true, Ok(rt)) = (polled.is_pending(), rt) else {
+    if polled.is_pending() {
+        leave_after(gone, leaving, counters);
+    } else {
+        drop(gone);
+        drop(leaving);
+    }
+}
+
+/// Leaves an opening that nobody waits for any more to a task, and with it the place in `seat`: the server goes on with
+/// the login, so the connection is closed as any other once it is there. [`CLOSE_LIMIT`] counts from now for all of it.
+/// Never call it with the lock held.
+///
+/// It is not kept for the next client: its place is given back as a whole, so that whoever is owed one gets it.
+fn abandon<C: Connector>(connect: Connecting<C>, seat: Seat<C::Conn>, counters: Arc<stats::Pool>) {
+    {
+        let mut st = lock(&seat.upstream);
+        let i = st.index(seat.id);
+        st.mark_closing(i);
+    }
+    let leaving = Leaving::<C> {
+        seat,
+        yielded: false,
+        _server: None,
+    };
+    let gone = Box::pin(async move {
+        if let Ok(conn) = connect.await {
+            C::close(conn, true).await;
+        }
+    });
+    leave_after(gone, leaving, counters);
+}
+
+/// Drops `leaving` when `gone` ends, or after [`CLOSE_LIMIT`], in a task of its own. Without a runtime, or with one that
+/// is shutting down, both are dropped at once.
+fn leave_after<C: Connector>(
+    mut gone: Pin<Box<impl Future<Output = ()> + Send + 'static>>,
+    leaving: Leaving<C>,
+    counters: Arc<stats::Pool>,
+) {
+    let deadline = Instant::now() + CLOSE_LIMIT;
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
         drop(gone);
         drop(leaving);
         return;

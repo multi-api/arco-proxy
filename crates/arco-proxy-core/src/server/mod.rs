@@ -236,15 +236,15 @@ impl ServerConn {
         startup_params: &[(String, String)],
         timeout: Duration,
     ) -> Result<Self, ServerError> {
-        match tokio::time::timeout(timeout, Self::connect_inner(upstream, pool, startup_params))
-            .await
-        {
+        let connect = Self::connect_unbounded(upstream, pool, startup_params);
+        match tokio::time::timeout(timeout, connect).await {
             Ok(r) => r,
             Err(_) => Err(ServerError::Timeout),
         }
     }
 
-    async fn connect_inner(
+    /// [`Self::connect`] for a caller that has a limit of its own.
+    pub(crate) async fn connect_unbounded(
         upstream: &Upstream,
         pool: &PoolConfig,
         startup_params: &[(String, String)],

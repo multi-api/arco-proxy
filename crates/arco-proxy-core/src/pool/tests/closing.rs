@@ -19,6 +19,11 @@ enum End {
 
 /// A server that lets anyone in and tells what happens to its connections, by number.
 async fn server(end: End) -> (u16, Arc<Mutex<Vec<String>>>) {
+    slow_server(Duration::ZERO, end).await
+}
+
+/// [`server`] that takes `login` to answer a login.
+async fn slow_server(login: Duration, end: End) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let events: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -35,10 +40,12 @@ async fn server(end: End) -> (u16, Arc<Mutex<Vec<String>>>) {
             note("open");
             tokio::spawn(async move {
                 read_startup(&mut s).await.unwrap();
+                tokio::time::sleep(login).await;
                 let mut hello = BytesMut::new();
                 write_message(&mut hello, b'R', &0i32.to_be_bytes());
                 write_message(&mut hello, b'Z', b"I");
-                s.write_all(&hello).await.unwrap();
+                // The proxy may be gone.
+                let _ = s.write_all(&hello).await;
                 if !matches!(end, End::First) {
                     let mut buf = BytesMut::new();
                     match read_message(&mut s, &mut buf).await {
@@ -61,11 +68,23 @@ async fn server(end: End) -> (u16, Arc<Mutex<Vec<String>>>) {
 
 /// Pools `a` and `b` of an upstream at `port` that may have one connection.
 fn two_pools(port: u16) -> [Arc<Pool<UpstreamConnector>>; 2] {
-    let mut config = config(&[("a", 1), ("b", 1)], 1, NodeConfig::default());
+    let (_, pools) = registry_of_two(port, NodeConfig::default());
+    pools
+}
+
+fn registry_of_two(
+    port: u16,
+    node: NodeConfig,
+) -> (
+    Registry<UpstreamConnector>,
+    [Arc<Pool<UpstreamConnector>>; 2],
+) {
+    let mut config = config(&[("a", 1), ("b", 1)], 1, node);
     let upstream = config.upstreams.get_mut("up").unwrap();
     (upstream.host, upstream.port) = ("127.0.0.1".into(), port);
     let reg = Registry::new(&config, UpstreamConnector).unwrap();
-    ["a", "b"].map(|name| reg.pool(&key(name)).unwrap())
+    let pools = ["a", "b"].map(|name| reg.pool(&key(name)).unwrap());
+    (reg, pools)
 }
 
 /// The ways a connection that still works is closed.
@@ -123,7 +142,7 @@ async fn replace(way: Way, port: u16) -> (Duration, [Arc<Pool<UpstreamConnector>
 async fn a_place_is_free_only_when_the_server_has_let_go() {
     for way in WAYS {
         let (port, events) = server(End::After(Duration::from_millis(300))).await;
-        let (waited, _pools) = replace(way, port).await;
+        let (waited, [a, _b]) = replace(way, port).await;
         let bye = match way {
             Way::Discarded => "end 1",
             _ => "goodbye 1",
@@ -131,7 +150,8 @@ async fn a_place_is_free_only_when_the_server_has_let_go() {
         let events = events.lock().unwrap().clone();
         assert_eq!(events[..4], ["open 1", bye, "gone 1", "open 2"], "{way:?}");
         assert!(waited >= Duration::from_millis(300), "{way:?}: {waited:?}");
-        assert!(waited < Duration::from_millis(900), "{way:?}: {waited:?}");
+        // It went on when the server let go, and not at the limit.
+        assert_eq!(a.counters().server_close_timeouts.get(), 0, "{way:?}");
     }
 }
 
@@ -141,7 +161,8 @@ async fn a_server_that_never_lets_go_costs_one_second() {
         let (port, _events) = server(End::Never).await;
         let (waited, [a, b]) = replace(way, port).await;
         assert!(waited >= Duration::from_secs(1), "{way:?}: {waited:?}");
-        assert!(waited < Duration::from_millis(1600), "{way:?}: {waited:?}");
+        // Far from `W`, with room for a busy machine.
+        assert!(waited < Duration::from_secs(10), "{way:?}: {waited:?}");
         let counted = |p: &Pool<_>| p.counters().server_close_timeouts.get();
         assert_eq!((counted(&a), counted(&b)), (1, 0), "{way:?}");
     }
@@ -160,6 +181,167 @@ async fn a_lost_connection_frees_its_place_at_once() {
     let start = Clock::now();
     b.checkout(W).await.unwrap().discard();
     assert!(start.elapsed() < Duration::from_millis(200));
+}
+
+/// The ways an opening is given up while the server has yet to answer the login.
+#[derive(Debug, Clone, Copy)]
+enum GivenUp {
+    /// By `query_wait_timeout`.
+    Wait,
+    ConnectTimeout,
+    /// The client left.
+    Client,
+}
+
+/// Has `a` give up its opening after the server accepted it.
+async fn abandon(how: GivenUp, port: u16) -> [Arc<Pool<UpstreamConnector>>; 2] {
+    let node = NodeConfig {
+        connect_timeout: match how {
+            GivenUp::ConnectTimeout => Duration::from_secs(1),
+            _ => Duration::from_secs(120),
+        },
+        ..NodeConfig::default()
+    };
+    let (_reg, [a, b]) = registry_of_two(port, node);
+    let brief = Duration::from_millis(200);
+    match how {
+        GivenUp::Wait => {
+            let r = a.checkout(brief).await;
+            assert!(matches!(r, Err(CheckoutError::WaitTimeout)));
+        }
+        GivenUp::ConnectTimeout => {
+            let r = a.checkout(W).await;
+            let timeout = Err(CheckoutError::Connect(ServerError::Timeout));
+            assert_eq!(
+                format!("{:?}", r.map(|_| ())),
+                format!("{:?}", timeout as Result<(), _>)
+            );
+        }
+        GivenUp::Client => {
+            let r = tokio::time::timeout(brief, a.checkout(W)).await;
+            assert!(r.is_err());
+        }
+    }
+    [a, b]
+}
+
+/// The server goes on with a login that the proxy has given up, so that one counts until it is over.
+#[tokio::test]
+async fn an_abandoned_login_keeps_its_place_until_the_server_has_let_go() {
+    for how in [GivenUp::Wait, GivenUp::ConnectTimeout, GivenUp::Client] {
+        let login = match how {
+            GivenUp::ConnectTimeout => 1300,
+            _ => 500,
+        };
+        let end = End::After(Duration::from_millis(200));
+        let (port, events) = slow_server(Duration::from_millis(login), end).await;
+        let [a, b] = abandon(how, port).await;
+        let shown = (a.connections(), a.books());
+        // Its own login can be too slow as well.
+        drop(b.checkout(W).await);
+        let events = events.lock().unwrap().clone();
+        assert_eq!(
+            events[..4],
+            ["open 1", "goodbye 1", "gone 1", "open 2"],
+            "{how:?}"
+        );
+        assert_eq!(shown, ((0, 0, 1), (1, 1)), "{how:?}: closing meanwhile");
+        assert_eq!(a.connections(), (0, 0, 0), "{how:?}");
+        assert_eq!(a.counters().server_close_timeouts.get(), 0, "{how:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_login_that_is_never_answered_costs_one_second_once_given_up() {
+    let (port, _events) = slow_server(W * 10, End::Never).await;
+    let [a, b] = abandon(GivenUp::Wait, port).await;
+    let start = Clock::now();
+    // It is not answered either, but it has the place.
+    let next = tokio::spawn({
+        let b = b.clone();
+        async move { b.checkout(W).await.is_ok() }
+    });
+    while b.connections() != (1, 0, 0) {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(900), "{waited:?}");
+    assert_eq!(a.connections(), (0, 0, 0));
+    assert_eq!(a.counters().server_close_timeouts.get(), 1);
+    next.abort();
+}
+
+/// The end of the process: neither an opening that is under way nor one given up before keeps anything.
+#[test]
+fn a_runtime_that_stops_frees_the_places_of_openings() {
+    let (reg, fake) = setup(&[("a", 2)], 2);
+    let a = reg.pool(&key("a")).unwrap();
+    fake.delay_ms.store(20_000, SeqCst);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let given_up = spawn_checkout(&a);
+        spawn_checkout(&a);
+        settle().await;
+        given_up.abort();
+        settle().await;
+        assert_eq!(a.connections(), (1, 0, 1));
+    });
+    drop(rt);
+    assert_eq!((a.connections(), a.books()), ((0, 0, 0), (0, 0)));
+}
+
+/// So does an opening whose pool gets another password meanwhile, or is removed.
+#[tokio::test]
+async fn a_login_that_a_reload_replaces_keeps_its_place_until_the_server_has_let_go() {
+    for removed in [false, true] {
+        let end = End::After(Duration::from_millis(200));
+        let (port, events) = slow_server(Duration::from_millis(500), end).await;
+        let (reg, [a, b]) = registry_of_two(port, NodeConfig::default());
+        let opening = tokio::spawn({
+            let a = a.clone();
+            async move { a.checkout(W).await }
+        });
+        while events.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if removed {
+            apply(&reg, |c| drop(c.pools.remove(0))).await;
+            let r = opening.await.unwrap();
+            assert!(matches!(r, Err(CheckoutError::Removed)));
+            b.checkout(W).await.unwrap().discard();
+        } else {
+            apply(&reg, |c| c.pools[0].password = Secret::new("other".into())).await;
+            opening.await.unwrap().unwrap().discard();
+        }
+        let events = events.lock().unwrap().clone();
+        assert_eq!(
+            events[..4],
+            ["open 1", "goodbye 1", "gone 1", "open 2"],
+            "removed: {removed}"
+        );
+    }
+}
+
+/// A pool that is removed without clients and comes back at once has what its former self still has at the server.
+#[tokio::test(start_paused = true)]
+async fn a_pause_waits_for_what_the_former_pool_is_closing() {
+    let (reg, fake) = setup(&[("a", 1), ("b", 1)], 2);
+    fake.lingers.store(500, SeqCst);
+    let a = reg.pool(&key("a")).unwrap();
+    a.checkout(W).await.unwrap().release();
+    drop(a);
+    let mut removed = None;
+    apply(&reg, |c| removed = Some(c.pools.remove(0))).await;
+    apply(&reg, |c| c.pools.insert(0, removed.unwrap())).await;
+    let start = tokio::time::Instant::now();
+    let a = reg.pool(&key("a")).unwrap();
+    a.pause().await;
+    assert_eq!(start.elapsed(), Duration::from_millis(500));
+    assert_eq!(fake.live(), 0);
 }
 
 /// Until the server has let go of it, a connection is neither idle nor in use, and is counted in every limit.

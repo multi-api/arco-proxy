@@ -200,7 +200,7 @@ async fn cancelled_waiter_holding_a_slot_returns_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancel_mid_connect_returns_slot_and_budget() {
+async fn cancel_mid_connect_returns_slot_and_budget_once_closed() {
     let gate = Arc::new(Notify::new());
     let fake = Fake {
         gate: Some(gate.clone()),
@@ -213,14 +213,12 @@ async fn cancel_mid_connect_returns_slot_and_budget() {
     assert_eq!(pool.stats().active, 1); // the connection being opened counts
     t.abort();
     let _ = t.await;
-    assert_eq!(
-        pool.stats(),
-        PoolStats {
-            idle: 0,
-            active: 0,
-            waiting: 0
-        }
-    );
+    assert_eq!(pool.connections(), (0, 0, 1));
+    settle().await;
+    gate.notify_one();
+    settle().await;
+    assert_eq!((pool.books(), fake.live()), ((0, 0), 0));
+    assert_eq!(fake.closes.load(SeqCst), 1, "it had come after all");
     gate.notify_one();
     assert!(pool.checkout(W).await.is_ok());
 }
@@ -382,15 +380,9 @@ async fn wait_deadline_bounds_the_connect() {
         e >= Duration::from_secs(1) && e < Duration::from_millis(1100),
         "{e:?}"
     );
-    assert_eq!(
-        pool.stats(),
-        PoolStats {
-            idle: 0,
-            active: 0,
-            waiting: 0
-        }
-    );
-    assert_eq!(pool.books(), (0, 0));
+    assert_eq!((pool.connections(), pool.books()), ((0, 0, 1), (1, 1)));
+    tokio::time::sleep(CLOSE_LIMIT * 2).await;
+    assert_eq!((pool.connections(), pool.books()), ((0, 0, 0), (0, 0)));
     fake.delay_ms.store(0, SeqCst);
     assert!(pool.checkout(W).await.is_ok());
 }
@@ -416,6 +408,8 @@ async fn time_queued_counts_against_the_connect() {
         elapsed >= Duration::from_secs(1) && elapsed < Duration::from_millis(1100),
         "{elapsed:?}"
     );
+    assert_eq!(pool.books(), (1, 1));
+    tokio::time::sleep(CLOSE_LIMIT * 2).await;
     assert_eq!(pool.books(), (0, 0));
 }
 
@@ -471,6 +465,7 @@ async fn replacing_an_unusable_connection_keeps_the_deadline() {
     let r = pool.checkout(Duration::from_secs(1)).await;
     assert!(matches!(r, Err(CheckoutError::WaitTimeout)));
     assert!(start.elapsed() < Duration::from_millis(1100));
+    tokio::time::sleep(CLOSE_LIMIT * 2).await;
     assert_eq!(pool.books(), (0, 0));
 }
 

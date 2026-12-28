@@ -433,7 +433,7 @@ pub fn metrics(snapshot: &Snapshot) -> String {
     m.pools(
         "servers_closing",
         "gauge",
-        "Server connections the proxy has closed and the server has yet to let go of; they keep their places meanwhile.",
+        "Server connections the proxy has closed or given up opening and the server has yet to let go of; they keep their places meanwhile.",
         |p| p.servers_closing,
     );
     m.pools(
@@ -507,7 +507,7 @@ pub fn metrics(snapshot: &Snapshot) -> String {
     m.pools(
         "server_close_timeouts_total",
         "counter",
-        "Server connections the server had not let go of 1 second after the proxy closed them.",
+        "Server connections the server had not let go of 1 second after the proxy closed them or gave up opening them.",
         |p| p.server_close_timeouts_total,
     );
     m.pools(

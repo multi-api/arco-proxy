@@ -340,7 +340,8 @@ impl ServerState {
 pub(crate) struct Server {
     backend_pid: i32,
     opened: Instant,
-    /// 0 while it is held for a client; [`Self::CLOSING`] once the proxy has closed it; else 1 more than the microseconds from `opened` to its return to the pool.
+    /// 0 while it is held for a client; [`Self::CLOSING`] once the proxy has closed it; else 1 more than the
+    /// microseconds from `opened` to its return to the pool.
     idle: AtomicU64,
     statements: AtomicUsize,
 }
@@ -477,8 +478,8 @@ pub struct PoolSnapshot {
     pub servers_active: usize,
     /// Server connections open and free.
     pub servers_idle: usize,
-    /// Server connections the proxy has closed and the server has yet to let go of. They count against `pool_size` and
-    /// `upstream_max` until it has, for 1 second at most.
+    /// Server connections the proxy has closed, or given up opening, and the server has yet to let go of. They count
+    /// against `pool_size` and `upstream_max` until it has, for 1 second at most.
     pub servers_closing: usize,
     /// Transactions ended: by a commit, a rollback, the end of a statement outside a transaction block (an implicit
     /// transaction), or the loss of the connection.

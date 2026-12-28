@@ -4,7 +4,7 @@ use crate::config::{PoolConfig, PoolKey, Upstream};
 use crate::pool::{Connector, ServerSettings};
 use crate::server::{ServerConn, ServerError};
 
-/// Opens server connections with the pool's own credentials, bounded by `connect_timeout`.
+/// Opens server connections with the pool's own credentials.
 pub struct UpstreamConnector;
 
 impl Connector for UpstreamConnector {
@@ -36,7 +36,7 @@ impl Connector for UpstreamConnector {
         pool: &PoolConfig,
         settings: ServerSettings,
     ) -> Result<ServerConn, ServerError> {
-        let conn = ServerConn::connect(upstream, pool, &[], settings.connect_timeout).await?;
+        let conn = ServerConn::connect_unbounded(upstream, pool, &[]).await?;
         Ok(conn.with_statement_cache(settings.prepared_cache_size))
     }
 }

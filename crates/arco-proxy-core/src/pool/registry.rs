@@ -8,7 +8,7 @@ use crate::config::{Config, ConfigDiff, ConfigError, PoolChange, PoolKey, Upstre
 use crate::log::{self, Level, Value};
 use crate::stats::{self, UpstreamSnapshot};
 
-use super::books::{Shared, UpstreamState, lock};
+use super::books::{Load, Shared, UpstreamState, lock};
 use super::{Connector, Pool, ServerSettings, close_all};
 
 /// The configuration in force, its pools and the budget of each upstream. [`Self::apply`] puts another in force.
@@ -27,6 +27,8 @@ struct Current<C: Connector> {
     upstreams: BTreeMap<String, Place<C::Conn>>,
     /// Removed pools, each alive as long as one of its clients is.
     former_pools: Vec<Weak<Pool<C>>>,
+    /// Of the removed pools that still have something open. A connection being closed outlives its pool.
+    former_loads: Vec<(PoolKey, Weak<watch::Sender<Load>>)>,
     /// Removed upstreams, each alive as long as a connection is counted in it: if the name comes back meanwhile, so
     /// does what is open.
     former_upstreams: BTreeMap<String, Weak<Mutex<UpstreamState<C::Conn>>>>,
@@ -124,6 +126,7 @@ impl<C: Connector> Registry<C> {
                 pools,
                 upstreams,
                 former_pools: Vec::new(),
+                former_loads: Vec::new(),
                 former_upstreams: BTreeMap::new(),
             })),
             applying: tokio::sync::Mutex::default(),
@@ -244,15 +247,19 @@ impl<C: Connector> Registry<C> {
         let mut unsettled = Unsettled(HashMap::new());
 
         let mut former_pools = old.former_pools.clone();
+        let mut former_loads = old.former_loads.clone();
         for key in &diff.removed {
             if let Some(pool) = old.pools.get(key) {
                 if let Some(books) = pool.withdraw() {
                     unsettled.add(&books);
                 }
                 former_pools.push(Arc::downgrade(pool));
+                former_loads.push((key.clone(), Arc::downgrade(&pool.load)));
             }
         }
         former_pools.retain(|p| p.strong_count() > 0);
+        // Nothing is opened for a removed pool, so one that has nothing is done with.
+        former_loads.retain(|(_, l)| l.upgrade().is_some_and(|l| l.borrow().units > 0));
 
         let mut upstreams = BTreeMap::new();
         for (name, upstream) in &config.upstreams {
@@ -309,7 +316,8 @@ impl<C: Connector> Registry<C> {
                     let counters = former.first().map(|f| f.counters.clone());
                     let counters =
                         counters.unwrap_or_else(|| Arc::new(stats::Pool::new(p.key.clone())));
-                    let former = former.iter().map(|f| f.load.clone()).collect();
+                    let former = former_loads.iter().filter(|(key, _)| *key == p.key);
+                    let former = former.filter_map(|(_, load)| load.upgrade()).collect();
                     Pool::new(
                         &self.connector,
                         &self.settings,
@@ -342,6 +350,7 @@ impl<C: Connector> Registry<C> {
             pools,
             upstreams,
             former_pools,
+            former_loads,
             former_upstreams,
         });
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = new;
@@ -374,6 +383,7 @@ impl<C: Connector> Registry<C> {
             pools: old.pools.clone(),
             upstreams: old.upstreams.clone(),
             former_pools: old.former_pools.clone(),
+            former_loads: old.former_loads.clone(),
             former_upstreams: old.former_upstreams.clone(),
         });
     }

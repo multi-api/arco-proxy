@@ -7,7 +7,10 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::books::{Closing, Entry, Grant, Seat, lock};
-use super::{CheckoutError, Connector, Pool, close_all, close_one, is_expired};
+use super::{
+    CheckoutError, Connecting, Connector, Pool, abandon, close_all, close_one, is_expired,
+};
+use crate::server::ServerError;
 
 /// A reserved slot and budget unit for a connection being opened. Dropping it returns both.
 struct SlotGuard<C: Connector> {
@@ -34,6 +37,34 @@ impl<C: Connector> Drop for SlotGuard<C> {
     fn drop(&mut self) {
         if let Some(pool) = &self.pool {
             pool.free_slot(&self.seat);
+        }
+    }
+}
+
+/// A connection being opened in a slot. Dropping it before [`Self::done`] gives the opening up, for whatever reason: the
+/// server may go on with it, so the place is free only once that is over (see [`abandon`]).
+struct Opening<C: Connector> {
+    connect: Option<Connecting<C>>,
+    /// `None` once the opening has ended or was given up.
+    slot: Option<SlotGuard<C>>,
+}
+
+impl<C: Connector> Opening<C> {
+    /// Waits for the end of the opening, whose slot is then the caller's.
+    async fn done(&mut self) -> (Result<C::Conn, ServerError>, SlotGuard<C>) {
+        let connect = self.connect.as_mut().expect("asked until it has ended");
+        let result = connect.await;
+        self.connect = None;
+        (result, self.slot.take().expect("held until now"))
+    }
+}
+
+impl<C: Connector> Drop for Opening<C> {
+    fn drop(&mut self) {
+        if let (Some(connect), Some(slot)) = (self.connect.take(), self.slot.take()) {
+            let counters = slot.pool.as_ref().map(|p| p.counters.clone());
+            let counters = counters.expect("a slot not yet disarmed has its pool");
+            abandon::<C>(connect, slot.disarm(), counters);
         }
     }
 }
@@ -82,14 +113,16 @@ enum Opened<C: Connector> {
 /// What a checkout got before the pool changed.
 enum Unfit<C: Connector> {
     Slot(SlotGuard<C>),
+    Opening(Opening<C>),
     Conn(Checkout<C>),
 }
 
 impl<C: Connector> Unfit<C> {
-    /// Returns the place: at once, or when the server has let go of the connection.
+    /// Returns the place: at once if the server has nothing of it, or when it has let go.
     fn give_up(self) {
         match self {
             Self::Slot(slot) => drop(slot),
+            Self::Opening(opening) => drop(opening),
             Self::Conn(conn) => conn.close(),
         }
     }
@@ -100,9 +133,9 @@ impl<C: Connector> Pool<C> {
     /// connection that is no longer usable is closed and the checkout goes on as if it had not been there.
     ///
     /// `wait` is one deadline for the whole checkout: time queued for a slot or budget unit plus the connect
-    /// (the spec binds a client waiting on a connection being opened to `query_wait_timeout`). On expiry the
-    /// connect future is dropped, its slot and budget unit are returned and dispatched, and `WaitTimeout` is
-    /// returned. Safe to drop at any await point.
+    /// (the spec binds a client waiting on a connection being opened to `query_wait_timeout`). On expiry it ends at once
+    /// with `WaitTimeout`; the slot and budget unit of an opening are returned and dispatched once the server is done
+    /// with it. Safe to drop at any await point.
     ///
     /// If the pool's password or target changes meanwhile, a connection of before is not returned: the checkout goes on
     /// with the new ones, in the place in the queue that it had. If the pool is removed it ends with `Removed` at once.
@@ -194,18 +227,36 @@ impl<C: Connector> Pool<C> {
         let superseded = async {
             let _ = changes.wait_for(|s| s.epoch != setup.epoch).await;
         };
-        let connector = &self.connector;
-        let connect = connector.connect(&setup.upstream, &setup.pool, self.settings());
+        let settings = self.settings();
+        let connect_by = Instant::now() + settings.connect_timeout;
+        let connect = {
+            let (connector, setup) = (self.connector.clone(), setup.clone());
+            async move {
+                let (upstream, pool) = (&setup.upstream, &setup.pool);
+                connector.connect(upstream, pool, settings).await
+            }
+        };
+        let mut opening = Opening {
+            connect: Some(Box::pin(connect)),
+            slot: Some(slot),
+        };
         let opened = tokio::select! {
             biased;
-            _ = superseded => return Ok(Opened::Superseded(Unfit::Slot(slot))),
-            opened = tokio::time::timeout_at(deadline, connect) => opened,
+            opened = tokio::time::timeout_at(deadline.min(connect_by), opening.done()) => Some(opened),
+            _ = superseded => None,
         };
-        let Ok(result) = opened else {
-            // Given up here and not by `connect_timeout`, but the server did not answer: the client is told of the wait
-            // only, so nobody else counts it.
-            self.counters.server_connect_errors.inc();
-            return Err(CheckoutError::WaitTimeout);
+        let (result, slot) = match opened {
+            Some(Ok(ended)) => ended,
+            Some(Err(_)) if deadline < connect_by => {
+                // Given up here and not by `connect_timeout`, but the server did not answer: the client is told of the
+                // wait only, so nobody else counts it.
+                self.counters.server_connect_errors.inc();
+                return Err(CheckoutError::WaitTimeout);
+            }
+            Some(Err(_)) if setup.epoch == self.setup().epoch => {
+                return Err(CheckoutError::Connect(ServerError::Timeout));
+            }
+            _ => return Ok(Opened::Superseded(Unfit::Opening(opening))),
         };
         let now = Instant::now();
         let opened = result.map(|conn| Entry {

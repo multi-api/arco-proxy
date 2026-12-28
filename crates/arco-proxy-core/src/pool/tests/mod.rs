@@ -306,7 +306,7 @@ impl Fake {
 }
 
 /// Puts what `change` makes of the configuration in force.
-async fn apply(reg: &Registry<Fake>, change: impl FnOnce(&mut Config)) {
+async fn apply<C: Connector>(reg: &Registry<C>, change: impl FnOnce(&mut Config)) {
     let old = reg.config();
     let mut new = Config::clone(&old);
     change(&mut new);

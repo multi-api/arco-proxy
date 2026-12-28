@@ -192,7 +192,8 @@ async fn a_connection_handed_over_before_the_change_is_not_used_after_it() {
     assert_books(&fake, &a);
 }
 
-/// The old upstream may be the one that does not answer: whoever waits for it goes on with the new one at once.
+/// The old upstream may be the one that does not answer: whoever waits for it goes on with the new one as soon as the
+/// place of the old attempt is free, which takes [`CLOSE_LIMIT`] at most.
 #[tokio::test(start_paused = true)]
 async fn a_connect_under_old_settings_is_given_up() {
     let (reg, fake) = setup(&[("a", 1)], 1);
@@ -204,10 +205,8 @@ async fn a_connect_under_old_settings_is_given_up() {
     let start = Instant::now();
     apply(&reg, retarget).await;
     let c = waiter.await.unwrap().unwrap();
-    assert_eq!(
-        (&*c.opened_with, start.elapsed()),
-        ("h2/a/pw", Duration::ZERO)
-    );
+    assert_eq!((&*c.opened_with, start.elapsed()), ("h2/a/pw", CLOSE_LIMIT));
+    assert_eq!(a.counters().server_close_timeouts.get(), 1);
     assert_eq!(fake.opens.load(SeqCst), 1);
     assert_books(&fake, &a);
     c.discard();
@@ -217,7 +216,9 @@ async fn a_connect_under_old_settings_is_given_up() {
     settle().await;
     a.retire();
     assert!(matches!(waiter.await.unwrap(), Err(CheckoutError::Removed)));
-    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(start.elapsed(), CLOSE_LIMIT, "not a moment later");
+    assert_eq!(a.connections(), (0, 0, 1));
+    tokio::time::sleep(CLOSE_LIMIT * 2).await;
     assert_eq!(a.stats(), stats(0, 0, 0));
 }
 
@@ -569,7 +570,8 @@ async fn superseded_checkouts_keep_their_order() {
     assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3, 4]);
     let counters = a.counters();
     let wait = counters.wait.snapshot();
-    assert_eq!((wait.count, wait.sum_seconds), (5, 5.0));
+    // 1 s until the reload, and 1 s until the first of the old attempts is not waited for any longer.
+    assert_eq!((wait.count, wait.sum_seconds), (5, 10.0));
     let connects = counters.server_connects.get();
     assert_eq!((connects, counters.server_connect_errors.get()), (1, 0));
     assert_books(&fake, &a);
