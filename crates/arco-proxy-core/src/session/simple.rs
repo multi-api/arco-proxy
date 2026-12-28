@@ -32,7 +32,7 @@ where
         }
         let in_transaction = self.checkout.is_some();
         if self.checkout.is_none() && !self.checkout().await? {
-            self.out.extend_from_slice(&ready_for_query(b'I'));
+            self.say(&ready_for_query(b'I'))?;
             return self.flush().await;
         }
         self.params.start_query(sql);
@@ -83,8 +83,8 @@ where
                 return self.refuse("26000", &message).await;
             }
         };
-        self.out.extend_from_slice(&command_complete(tag));
-        self.out.extend_from_slice(&ready_for_query(status));
+        self.say(&command_complete(tag))?;
+        self.say(&ready_for_query(status))?;
         self.flush().await
     }
 
@@ -97,9 +97,8 @@ where
         message: &str,
     ) -> Result<(), SessionError> {
         if self.checkout.is_none() {
-            self.out
-                .extend_from_slice(&error_response("ERROR", sqlstate, message));
-            self.out.extend_from_slice(&ready_for_query(b'I'));
+            self.say(&error_response("ERROR", sqlstate, message))?;
+            self.say(&ready_for_query(b'I'))?;
             return self.flush().await;
         }
         let plan = extended::refuse_query(sqlstate, message);

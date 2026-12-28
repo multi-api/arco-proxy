@@ -161,3 +161,53 @@ async fn the_end_of_the_shutdown_cuts_who_is_left() {
     assert_eq!(server.unwrap().unwrap(), "QQX");
     becomes(&shared, "let go of", |s| s.node.upstreams[0].servers == 0).await;
 }
+
+/// At the end of a shutdown, and at its start, a client with a message partly sent is closed without a word.
+#[tokio::test]
+async fn shutdown_in_the_middle_closes_in_silence() {
+    let (shared, pool, _log) = stall_setup().await;
+    let (mut c, mut session) = direct(&shared, &pool, 4096);
+    half_sent(&mut session).await;
+    session.cut().await;
+    expect_half_then_end(&mut c).await;
+
+    // Nothing waits to be written: the flag alone keeps the proxy quiet.
+    let (mut c, mut session) = direct(&shared, &pool, 4096);
+    half_sent(&mut session).await;
+    session.out.clear();
+    session.cut().await;
+    expect_half_then_end(&mut c).await;
+
+    let (mut c, mut session) = direct(&shared, &pool, 4096);
+    half_sent(&mut session).await;
+    let ended = session.shutting_down().await;
+    assert!(
+        matches!(ended, Err(SessionError::ShuttingDown)),
+        "{ended:?}"
+    );
+    expect_half_then_end(&mut c).await;
+}
+
+#[tokio::test]
+async fn a_removed_pool_in_the_middle_closes_in_silence() {
+    let (shared, pool, _log) = stall_setup().await;
+    let (mut c, mut session) = direct(&shared, &pool, 4096);
+    half_sent(&mut session).await;
+    let ended = session.pool_removed().await;
+    assert!(matches!(ended, Err(SessionError::PoolRemoved)), "{ended:?}");
+    expect_half_then_end(&mut c).await;
+}
+
+#[tokio::test]
+async fn between_messages_the_client_is_told() {
+    let (shared, pool, _log) = stall_setup().await;
+    let (mut c, mut session) = direct(&shared, &pool, 4096);
+    assert!(session.server_lost().await.is_err());
+    let told = recv(&mut c).await;
+    assert_eq!(error_of(&told), ("FATAL".into(), "08006".into()));
+    assert!(read_message(&mut c, &mut BytesMut::new()).await.is_err());
+
+    let (mut c, mut session) = direct(&shared, &pool, 4096);
+    session.cut().await;
+    expect_shutdown(&mut c).await;
+}

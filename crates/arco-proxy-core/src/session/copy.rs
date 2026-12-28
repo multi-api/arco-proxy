@@ -120,9 +120,8 @@ where
             self.farewell("0A000", COPY_BOTH_UNSUPPORTED).await;
             return Err(SessionError::Server("COPY BOTH mode is not supported"));
         }
-        self.out
-            .extend_from_slice(&error_response("ERROR", "0A000", COPY_BOTH_UNSUPPORTED));
-        self.out.extend_from_slice(&ready_for_query(b'I'));
+        self.say(&error_response("ERROR", "0A000", COPY_BOTH_UNSUPPORTED))?;
+        self.say(&ready_for_query(b'I'))?;
         self.flush().await
     }
 }

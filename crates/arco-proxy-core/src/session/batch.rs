@@ -129,8 +129,7 @@ where
             let plan = extended::refuse_batch("53200", OUT_OF_MEMORY);
             return self.send_plan(plan, None).await;
         }
-        self.out
-            .extend_from_slice(&error_response("ERROR", "53200", OUT_OF_MEMORY));
+        self.say(&error_response("ERROR", "53200", OUT_OF_MEMORY))?;
         self.replies.start_discarding();
         self.flush().await
     }
@@ -207,17 +206,19 @@ where
                 // An earlier batch failed before reaching a server: skip to the Sync, as PostgreSQL would.
                 if reqs.iter().any(Request::is_sync) {
                     self.replies.synced();
-                    self.out.extend_from_slice(&ready_for_query(b'I'));
+                    self.say(&ready_for_query(b'I'))?;
                 }
                 return self.flush().await;
             }
             if extended::answer_locally(&reqs, &mut self.statements, &mut self.out) {
+                // Nothing to add: this drops what was just answered if the client may not be spoken to.
+                self.say(&[])?;
                 return self.flush().await;
             }
             if !self.checkout().await? {
                 // The error stands at the first message; the rest is skipped up to Sync.
                 if reqs.iter().any(Request::is_sync) {
-                    self.out.extend_from_slice(&ready_for_query(b'I'));
+                    self.say(&ready_for_query(b'I'))?;
                 } else {
                     self.replies.start_discarding();
                 }

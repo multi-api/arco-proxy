@@ -145,3 +145,56 @@ async fn idle_in_transaction_farewell_obeys_a_shorter_write_timeout() {
     assert_eq!(pool.stats().idle, 1, "rolled back and returned");
     drop(stalled);
 }
+
+/// With a message partly sent the client would read anything more as the rest of it: it is told nothing.
+#[tokio::test]
+async fn a_lost_server_in_the_middle_closes_in_silence() {
+    let (shared, pool, _log) = stall_setup().await;
+    let (mut c, mut session) = direct(&shared, &pool, 4096);
+    half_sent(&mut session).await;
+    let ended = session.server_failed(&ServerError::ReplyTooLarge).await;
+    assert!(matches!(ended, Err(SessionError::Server(_))), "{ended:?}");
+    expect_half_then_end(&mut c).await;
+    assert_eq!(pool.counters().server_lost.get(), 1, "counted all the same");
+}
+
+/// The client takes half a message and no more: after the write timeout nothing follows it.
+#[tokio::test]
+async fn a_write_timeout_in_the_middle_closes_in_silence() {
+    let limit = Duration::from_millis(100);
+    let (shared, pool, _log) = stall_setup_with(|n| n.client_idle_timeout = Some(limit)).await;
+    let (mut c, mut session) = direct(&shared, &pool, HALF.len());
+    half_sent(&mut session).await;
+    let ended = session.flush().await;
+    assert!(
+        matches!(ended, Err(SessionError::ClientTimeout(CLIENT_IDLE_TIMEOUT))),
+        "{ended:?}"
+    );
+    drop(session);
+    expect_half_then_end(&mut c).await;
+}
+
+#[tokio::test]
+async fn a_silent_client_in_the_middle_closes_in_silence() {
+    let (shared, pool, _log) = stall_setup().await;
+    let (mut c, mut session) = direct(&shared, &pool, 4096);
+    half_sent(&mut session).await;
+    let ended = session.client_late(stream::Late::Silent).await;
+    assert!(
+        matches!(ended, Err(SessionError::ClientTimeout(CLIENT_IDLE_TIMEOUT))),
+        "{ended:?}"
+    );
+    expect_half_then_end(&mut c).await;
+}
+
+/// An answer the client would go on after is no more to be written than a last word: the session ends instead.
+#[tokio::test]
+async fn an_answer_in_the_middle_ends_the_session_in_silence() {
+    let (shared, pool, _log) = stall_setup().await;
+    let (mut c, mut session) = direct(&shared, &pool, 4096);
+    half_sent(&mut session).await;
+    let ended = session.refuse("42939", "no").await;
+    assert!(matches!(ended, Err(SessionError::Server(_))), "{ended:?}");
+    drop(session);
+    expect_half_then_end(&mut c).await;
+}

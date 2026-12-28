@@ -224,6 +224,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         retry: None,
         unsynced: false,
         poisoned: false,
+        mid_message: false,
         params: SessionParams::new(startup_params.clone().unwrap_or_default()),
         cancel_pid: cancel.pid(),
         client,
@@ -295,6 +296,9 @@ struct Session<S, C: Connector> {
     /// The held connection's prepared statements are not what the proxy recorded: discard it instead of releasing
     /// it when its transaction ends.
     poisoned: bool,
+    /// A message is partly sent: its first byte was handed to the client's write path and its last was not. From then
+    /// the proxy writes nothing of its own to the client ([`Session::may_speak`]).
+    mid_message: bool,
     /// The client's session parameters, replayed on each connection it checks out.
     params: SessionParams,
     /// The client's cancel pid, linked to the held connection.
@@ -341,7 +345,7 @@ where
         }
         self.out
             .extend_from_slice(&backend_key_data(cancel.pid(), cancel.key()));
-        self.out.extend_from_slice(&ready_for_query(b'I'));
+        self.say(&ready_for_query(b'I'))?;
         self.flush().await
     }
 
@@ -427,13 +431,10 @@ where
                     ));
                 }
                 b'F' => {
-                    self.out.extend_from_slice(&error_response(
-                        "ERROR",
-                        "0A000",
-                        FUNCTION_CALL_UNSUPPORTED,
-                    ));
+                    let refusal = error_response("ERROR", "0A000", FUNCTION_CALL_UNSUPPORTED);
+                    self.say(&refusal)?;
                     let status = self.tx_status();
-                    self.out.extend_from_slice(&ready_for_query(status));
+                    self.say(&ready_for_query(status))?;
                     self.flush().await?;
                 }
                 // CopyData, CopyDone and CopyFail outside COPY are ignored, as PostgreSQL does.

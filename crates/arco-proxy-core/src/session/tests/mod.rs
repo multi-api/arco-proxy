@@ -15,6 +15,7 @@ use crate::config::{
 use crate::connector::UpstreamConnector;
 use crate::protocol::{command_complete, read_message, read_startup, write_message};
 use crate::secret::Secret;
+use crate::server::ServerError;
 use crate::session::statements::STATEMENT_OVERHEAD;
 use crate::stats::{ClientState, PoolSnapshot, ServerState, Snapshot};
 
@@ -116,6 +117,68 @@ fn error_of(m: &Message) -> (String, String) {
         }
     }
     (sev, code)
+}
+
+type Direct = Session<DuplexStream, UpstreamConnector>;
+
+/// Half a DataRow of a hundred bytes: what a client has of a message that is partly sent.
+const HALF: &[u8] = b"D\0\0\0\x68\0\x01\0\0\0\x5ehalf of a row";
+
+/// A session driven by the test itself, past its login, and the client's end of its stream, which holds `room` bytes.
+fn direct(
+    shared: &Arc<Shared<UpstreamConnector>>,
+    pool: &Arc<Pool<UpstreamConnector>>,
+    room: usize,
+) -> (DuplexStream, Direct) {
+    let (c, server_side) = tokio::io::duplex(room);
+    let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let counters = pool.counters().clone();
+    let client = stats::Client::new(counters.clone(), peer, false, Instant::now());
+    let client = Arc::new(client);
+    let cancel = shared.cancels.register(4, client.clone());
+    let session = Session {
+        stream: Counted::new(stream::ClientStream::Plain(server_side), counters),
+        reader: FrontendReader::new(),
+        out: BytesMut::new(),
+        shared: shared.clone(),
+        pool: pool.clone(),
+        checkout: None,
+        statements: ClientStatements::new(),
+        batch: Vec::new(),
+        batch_bytes: 0,
+        batch_memory: None,
+        replies_memory: None,
+        replies: Replies::default(),
+        retry: None,
+        unsynced: false,
+        poisoned: false,
+        mid_message: false,
+        params: SessionParams::new(Default::default()),
+        cancel_pid: cancel.pid(),
+        client,
+        peer,
+        shutdown: shared.shutdown.subscribe(),
+    };
+    (c, session)
+}
+
+/// Sends the client [`HALF`], after which the session is in the middle of a message with more of it waiting.
+async fn half_sent(session: &mut Direct) {
+    session.out.extend_from_slice(HALF);
+    session.flush().await.unwrap();
+    session.mid_message = true;
+    session.out.extend_from_slice(b"and the rest of it");
+}
+
+/// The client reads exactly [`HALF`], and then the end of the stream.
+async fn expect_half_then_end(c: &mut DuplexStream) {
+    let mut got = Vec::new();
+    let read = tokio::io::AsyncReadExt::read_to_end(c, &mut got);
+    tokio::time::timeout(Duration::from_secs(3), read)
+        .await
+        .expect("the client's stream is closed")
+        .unwrap();
+    assert_eq!(got, HALF);
 }
 
 async fn login(c: &mut DuplexStream) {

@@ -30,13 +30,14 @@ where
     C: Connector<Conn = ServerConn>,
 {
     /// The end of the shutdown came first: whatever the session was doing was dropped, and may have been anything. The
-    /// server connection is closed. The client is told if nothing was being written to it.
+    /// server connection is closed. The client is told if nothing was being written to it, and closed without a word if
+    /// it was in the middle of a message.
     pub(super) async fn cut(&mut self) {
         if let Some(conn) = self.end_transaction() {
             drop(self.shared.cancels.unlink(self.cancel_pid));
             conn.close();
         }
-        if self.out.is_empty() {
+        if self.mid_message || self.out.is_empty() {
             let told = self.farewell("57P01", SHUTTING_DOWN);
             let _ = tokio::time::timeout(CUT_TIMEOUT, told).await;
         }
@@ -96,15 +97,40 @@ where
         Err(SessionError::ClientTimeout(setting))
     }
 
-    /// Sends a FATAL error and closes the client side, best effort and bounded by [`FAREWELL_TIMEOUT`], or by
-    /// `client_write_timeout` if that is shorter and a server connection waits for it.
+    /// The one place that says whether the proxy may write a message of its own to the client. Not while one is partly
+    /// sent: the client would read it as part of that one. Then what waits in `out` is dropped too, and the client's
+    /// connection is to be closed without a word.
+    pub(super) fn may_speak(&mut self) -> bool {
+        if self.mid_message {
+            self.out = BytesMut::new();
+        }
+        !self.mid_message
+    }
+
+    /// Adds a message of the proxy's own to what waits for a client that goes on. While a message is partly sent there
+    /// is no going on: the session ends, and the client is closed without a word.
+    pub(super) fn say(&mut self, message: &[u8]) -> Result<(), SessionError> {
+        if !self.may_speak() {
+            return Err(SessionError::Server(
+                "a message to the client was cut short",
+            ));
+        }
+        self.out.extend_from_slice(message);
+        Ok(())
+    }
+
+    /// Sends a FATAL error, unless the client [may not be spoken to](Self::may_speak), and closes the client side, best
+    /// effort and bounded by [`FAREWELL_TIMEOUT`], or by `client_write_timeout` if that is shorter and a server
+    /// connection waits for it.
     pub(super) async fn farewell(&mut self, sqlstate: &str, message: &str) {
         let mut limit = FAREWELL_TIMEOUT;
         if self.checkout.is_some() {
             limit = limit.min(self.shared.config().node.client_write_timeout);
         }
-        self.out
-            .extend_from_slice(&error_response("FATAL", sqlstate, message));
+        if self.may_speak() {
+            self.out
+                .extend_from_slice(&error_response("FATAL", sqlstate, message));
+        }
         let _ = tokio::time::timeout(limit, async {
             let _ = self.write_out(None, "").await;
             let _ = self.stream.shutdown().await;
