@@ -1078,6 +1078,74 @@ async fn a_seed_does_not_disturb_the_next_client() {
     assert_eq!(seen, "TDCZ");
 }
 
+/// What no `RESET` undoes cannot be given to a client's transactions and taken away again: refused at login, whichever way
+/// it is given, and nobody else notices.
+#[tokio::test]
+async fn what_reset_does_not_undo_is_refused_at_login() {
+    let Some(env) = setup("setlogin").await else {
+        return;
+    };
+    let mut other = env.raw().await;
+    for (name, value) in [
+        ("seed", "0.5"),
+        ("Seed", "0.5"),
+        ("transaction_isolation", "serializable"),
+        ("transaction_read_only", "on"),
+        ("transaction_deferrable", "on"),
+        ("role", "postgres"),
+        ("session_authorization", "postgres"),
+    ] {
+        let option = format!("-c {name}={value}");
+        for given in [(name, value), ("options", option.as_str())] {
+            let refused = env.raw_with(&[given]).await.err();
+            other.send_query("select 1").await;
+            let mut seen = String::new();
+            while let Some(m) = other.try_recv().await {
+                seen.push(m.tag as char);
+                if m.tag == b'Z' {
+                    break;
+                }
+            }
+            assert_eq!(seen, "TDCZ", "the next client, after {given:?}");
+            let (code, message) = refused.unwrap_or_else(|| panic!("{given:?} was accepted"));
+            assert_eq!(code, "0A000", "{given:?}");
+            assert!(message.contains("RESET does not undo"), "{message}");
+        }
+    }
+}
+
+/// A procedure that commits takes the `SET` before it along, though the batch fails after it and its ReadyForQuery tells
+/// of no commit.
+#[tokio::test]
+async fn a_set_committed_by_a_procedure_reaches_nobody_else() {
+    let Some(env) = setup("setcall").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    for how in ["commit", "rollback"] {
+        let create =
+            format!("create procedure {how}s() language plpgsql as $$ begin {how}; end $$");
+        assert_eq!(tags(&a.query(&create).await), "CZ");
+    }
+    // PostgreSQL 18 refuses the CALL there, and then all of it is rolled back.
+    let batch = one_batch(&[
+        "set statement_timeout = 4321",
+        "call commits()",
+        "select 1/0",
+    ]);
+    let replies = tags(&a.exchange(&batch).await);
+    println!("the batch was answered {replies}");
+    assert!(replies.contains('E'), "{replies}");
+    assert_eq!(show(&mut b, "statement_timeout").await, "0");
+
+    // The other way round the SET is undone without a word, but the client was told it had worked: it keeps it.
+    let batch = one_batch(&["set statement_timeout = 4321", "call rollbacks()"]);
+    let replies = tags(&a.exchange(&batch).await);
+    let kept = if replies.contains('E') { "0" } else { "4321ms" };
+    assert_eq!(show(&mut a, "statement_timeout").await, kept, "{replies}");
+    assert_eq!(show(&mut b, "statement_timeout").await, "0");
+}
+
 /// Whatever a client runs, in whatever framing, the next one has its own settings: a few thousand random statements
 /// from one client, and after each transaction another that has set a value itself, or none. Now and then the first client
 /// goes away in the middle, and the proxy ends its transaction.

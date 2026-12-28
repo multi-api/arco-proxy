@@ -213,12 +213,12 @@ Errors the proxy itself sends (PostgreSQL's own errors are passed on unchanged, 
 |---|---|
 | `08006` | a server connection could not be opened (the server is down, refuses the pool's password, or its certificate fails), or was lost while in use. The connection is closed |
 | `08P01` | a message that is not valid, or larger than 64 MiB, from the client. The connection is closed |
-| `0A000` | the function call protocol; `COPY BOTH`; a `replication` startup parameter that asks for replication; an `options` parameter other than `-c name=value` and `--name=value`; a startup parameter that cannot be replayed |
+| `0A000` | the function call protocol; `COPY BOTH`; a `replication` startup parameter that asks for replication; an `options` parameter other than `-c name=value` and `--name=value`; a startup parameter that cannot be replayed, or that no `RESET` undoes (`role`, `seed`, `transaction_isolation`, ...) |
 | `25P02` | a command that the proxy answers itself, in a failed transaction |
 | `26000` | a statement the client did not prepare, such as `DEALLOCATE` of an unknown name outside a transaction |
 | `28000` | TLS is required and the client does not use it |
 | `28P01` | wrong password, or no pool for this database and user (the two look the same) |
-| `42939` | SQL that prepares or deallocates a name of the proxy's form `ARCO_...` |
+| `42939` | SQL that prepares or deallocates a name of the proxy's form `ARCO_...`, or that contains `ARCO_` and has a literal or comment without end |
 | `42P05` | a `Parse` with a name the client already has |
 | `53200` | `memory_limit` is reached |
 | `53300` | `max_clients`; too many failed logins; no server connection within `query_wait_timeout` |
@@ -590,7 +590,15 @@ clients of the same (database, user) pool.
 - in both cases above where a client loses a setting it hears of it only with the reply to its next statement. If the setting
   was `client_encoding`, or `standard_conforming_strings`, that one statement was written for a value no longer in force:
   its text may be read wrongly. Set these at login, or in a `SET` of their own
-- `SET seed` cannot be undone, so it is not carried to the client's later transactions
+- **`SET seed` and `setseed()` leave the random generator of the server connection as they set it**: nothing resets it, so
+  the pool's next clients on that connection get the numbers of `random()` that follow. It is not carried to the client's
+  later transactions. At login, `seed`, `transaction_isolation`, `transaction_read_only`, `transaction_deferrable`, `role`
+  and `session_authorization` are refused
+- what a procedure or `DO` block that commits or rolls back does to a `SET` before it in the same pipeline (possible up to
+  PostgreSQL 17) is not known: the server connection is reset, and the client keeps the value if the batch succeeded
+- `PREPARE` and `DEALLOCATE` of a name `ARCO_...` run by SQL that the server builds itself (`EXECUTE` in PL/pgSQL). The names
+  cannot be guessed, only read in `pg_prepared_statements`; the server connection is closed once the proxy finds a
+  statement missing
 - `RESET` of a parameter the client gave at login gives the server's default only up to the end of the transaction; then
   the login value is back, and the client is told so with the reply
 

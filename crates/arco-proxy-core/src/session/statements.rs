@@ -490,6 +490,10 @@ impl Token<'_> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Unterminated;
 
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
 fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_' || c >= 0x80
 }
@@ -499,7 +503,9 @@ fn is_ident_char(c: u8) -> bool {
 }
 
 /// Splits SQL text into tokens the way PostgreSQL's scanner delimits them: comments (nested `/* */` and `--`), string
-/// literals (`'...'`, `E'...'`, dollar-quoted), quoted identifiers.
+/// literals (`'...'`, `E'...'`, `U&'...'`, dollar-quoted), quoted identifiers. As in its rule `quotecontinue`, a `'...'`
+/// that follows such a literal with nothing between them but white space and `--` comments, a newline among them, belongs
+/// to it and is read as it is.
 ///
 /// It yields one token at a time and allocates nothing: a client may send 64 MiB of them, and one process serves the
 /// clients of many pools. After an error it ends. `tests/classifier_cost.rs` holds its users to that.
@@ -543,14 +549,14 @@ impl<'a> Lexer<'a> {
             b'/' if next == Some(b'*') => (Tok::Comment, skip_comment(sql, start)?),
             b'\'' => {
                 let escapes = self.backslash_quotes || self.e_end == Some(start);
-                (Tok::Other, skip_quoted(sql, start, b'\'', escapes)?)
+                (Tok::Other, skip_literal(sql, start, escapes)?)
             }
             b'"' => (Tok::Quoted, skip_quoted(sql, start, b'"', false)?),
             b'u' | b'U' if next == Some(b'&') && sql.get(start + 2) == Some(&b'"') => {
                 (Tok::Unicode, skip_quoted(sql, start + 2, b'"', false)?)
             }
             b'u' | b'U' if next == Some(b'&') && sql.get(start + 2) == Some(&b'\'') => {
-                (Tok::Other, skip_quoted(sql, start + 2, b'\'', false)?)
+                (Tok::Other, skip_literal(sql, start + 2, false)?)
             }
             b'$' => {
                 // `$tag$...$tag$` or `$$...$$`; otherwise a parameter such as `$1`.
@@ -580,9 +586,8 @@ impl<'a> Iterator for Lexer<'a> {
     type Item = Result<Token<'a>, Unterminated>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
         let rest = &self.sql[self.at..];
-        let Some(skipped) = rest.iter().position(|b| !space(b)) else {
+        let Some(skipped) = rest.iter().position(|b| !is_space(*b)) else {
             self.at = self.sql.len();
             return None;
         };
@@ -631,6 +636,38 @@ fn skip_dollar_quoted(sql: &[u8], from: usize, tag: &[u8]) -> Option<usize> {
             return Some(i + tag.len());
         }
         i += 1;
+    }
+}
+
+/// The index after the string literal whose first quote is at `start`, with all that continues it.
+fn skip_literal(sql: &[u8], start: usize, escapes: bool) -> Option<usize> {
+    let mut end = skip_quoted(sql, start, b'\'', escapes)?;
+    while let Some(next) = continuation(sql, end) {
+        end = skip_quoted(sql, next, b'\'', escapes)?;
+    }
+    Some(end)
+}
+
+/// Whether `text` is an ordinary string literal that is not continued.
+pub(crate) fn is_one_piece(text: &[u8]) -> bool {
+    text.first() == Some(&b'\'') && skip_quoted(text, 0, b'\'', false) == Some(text.len())
+}
+
+/// Where the string literal that ended before `at` goes on, if it does.
+fn continuation(sql: &[u8], at: usize) -> Option<usize> {
+    let (mut i, mut newline) = (at, false);
+    loop {
+        match *sql.get(i)? {
+            b'\'' => return newline.then_some(i),
+            b'-' if sql.get(i + 1) == Some(&b'-') => {
+                i += sql[i..].iter().position(|b| matches!(b, b'\n' | b'\r'))?;
+            }
+            b if is_space(b) => {
+                newline |= matches!(b, b'\n' | b'\r');
+                i += 1;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -780,7 +817,10 @@ pub fn is_server_name(name: &[u8]) -> bool {
 ///
 /// The text is checked both with and without backslash escapes in ordinary literals, since the server's
 /// `standard_conforming_strings` is not known here, and a `U&"..."` name whose escapes the proxy cannot decode
-/// counts as a match. Text that does not lex (an unterminated literal) is rejected by the server anyway.
+/// counts as a match. The server rejects text with a literal or comment that does not end; should it be the proxy that
+/// misread it, a name may be hidden in what it took for a literal, so such text counts as a match if it contains `arco_`
+/// in any case. If it ends in the reading without backslash escapes, which is the usual one, only a name of the full shape
+/// counts: `'C:\'` is a common literal, and a table may well be called `arco_users`.
 ///
 /// Residual gap: SQL the server builds and runs itself — `EXECUTE` in PL/pgSQL (`DO` blocks, functions), and
 /// statements a function runs through SPI — is not visible here. A statement dropped that way makes the proxy's
@@ -788,21 +828,36 @@ pub fn is_server_name(name: &[u8]) -> bool {
 /// `Replies::poisoned`), and the shared names are unpredictable (keyed by a per-process secret).
 pub fn touches_server_names(sql: &[u8]) -> bool {
     // Cheap filter: a matching name contains `ARCO_` literally, unless spelled with U& escapes.
-    let named = |at: usize| at >= 4 && sql[at - 4..at].eq_ignore_ascii_case(b"arco");
-    let mut suspects = sql.iter().enumerate().filter(|(_, b)| **b == b'_');
-    let plausible = sql.contains(&b'&') || suspects.any(|(at, _)| named(at));
-    plausible && (scan_server_names(sql, false) || scan_server_names(sql, true))
+    let plausible = sql.contains(&b'&') || names_server(sql, false);
+    if !plausible {
+        return false;
+    }
+    scan_server_names(sql, false).unwrap_or_else(|_| names_server(sql, false))
+        || scan_server_names(sql, true).unwrap_or_else(|_| names_server(sql, true))
 }
 
-fn scan_server_names(sql: &[u8], backslash_quotes: bool) -> bool {
+/// Whether `arco_` stands anywhere in the text: `whole`, as the start of a name of the proxy.
+fn names_server(sql: &[u8], whole: bool) -> bool {
+    sql.iter().enumerate().any(|(at, b)| {
+        let start = at.wrapping_sub(4);
+        *b == b'_'
+            && if whole {
+                let name = sql.get(start..start.wrapping_add(SERVER_NAME_LEN));
+                name.is_some_and(is_server_name)
+            } else {
+                sql.get(start..at)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"arco"))
+            }
+    })
+}
+
+fn scan_server_names(sql: &[u8], backslash_quotes: bool) -> Result<bool, Unterminated> {
     // A `UESCAPE` anywhere puts every `U&"..."` name in doubt.
     let (mut found, mut unicode, mut uescape) = (false, false, false);
     // The last token but comments was PREPARE or DEALLOCATE (or both: `DEALLOCATE PREPARE`).
     let mut named_next = false;
     for token in Lexer::new(sql, backslash_quotes) {
-        let Ok(token) = token else {
-            return false;
-        };
+        let token = token?;
         if token.kind == Tok::Comment {
             continue;
         }
@@ -813,7 +868,7 @@ fn scan_server_names(sql: &[u8], backslash_quotes: bool) -> bool {
         uescape |= token.is("uescape");
         named_next = token.is("prepare") || token.is("deallocate");
     }
-    found || (unicode && uescape)
+    Ok(found || (unicode && uescape))
 }
 
 /// Whether statement text is one PostgreSQL accepts in an aborted transaction (its `IsTransactionExitStmt`):
@@ -1295,5 +1350,86 @@ mod tests {
         c.insert(b"hidden_name", b);
         assert!(!format!("{c:?}").contains("hidden"));
         assert!(!format!("{c:?}").contains("secret"));
+    }
+
+    fn tokens(sql: &str) -> Vec<&str> {
+        let texts = Lexer::new(sql.as_bytes(), false).map(|t| t.map_or("?", text_of));
+        texts.collect()
+    }
+
+    fn text_of(token: Token<'_>) -> &str {
+        std::str::from_utf8(token.text).unwrap()
+    }
+
+    /// PostgreSQL's `quotecontinue`: white space and `--` comments with a newline among them.
+    #[test]
+    fn a_literal_goes_on_after_a_newline() {
+        for one in [
+            "'a'\n'b'",
+            "'a' \t\r 'b'",
+            "'a' -- c'\n 'b'",
+            "'a'\n--c\n--d\n'b'",
+            "'a'\n'b'\n'c'",
+            "'a'\n''",
+            r"U&'\0061'
+              'b'",
+        ] {
+            assert_eq!(tokens(one), [one]);
+            assert_eq!(tokens(&format!("{one}, 1")), [one, ",", "1"]);
+        }
+        for (two, first) in [
+            ("'a' 'b'", "'a'"),
+            ("'a'\n/* c */ 'b'", "'a'"),
+            ("'a'\n$$b$$", "'a'"),
+            ("'a'\nE'b'", "'a'"),
+            ("\"a\"\n\"b\"", "\"a\""),
+            ("$$a$$\n'b'", "$$a$$"),
+        ] {
+            assert_eq!(tokens(two)[0], first, "{two}");
+        }
+        // The pieces are read as the first is.
+        assert_eq!(tokens("E'a'\n'\\'' x"), ["E", "'a'\n'\\''", "x"]);
+        assert_eq!(tokens("'a'\n'\\' x"), ["'a'\n'\\'", "x"]);
+        assert_eq!(tokens("'a'\n'b"), ["?"]);
+    }
+
+    #[test]
+    fn a_name_after_a_continued_literal_is_seen() {
+        let name = "\"ARCO_0123456789abcdef\"";
+        for open in [
+            r"select E'a'
+'\'' , 'x\', 1;",
+            r"select E'a' -- c
+ '\'' , 'x\', 1;",
+        ] {
+            let sql = format!("{open} deallocate {name}");
+            assert!(touches_server_names(sql.as_bytes()), "{sql}");
+        }
+        // Read with backslash escapes, the pieces of a `U&'...'` have none.
+        let sql = format!("select U&'a'\n'\\', 1; deallocate {name}; select '\\'");
+        assert!(touches_server_names(sql.as_bytes()), "{sql}");
+    }
+
+    /// Text the proxy cannot read to its end is not known to leave the names alone.
+    #[test]
+    fn a_name_in_text_that_does_not_end_is_suspect() {
+        for sql in [
+            "select 'open; deallocate \"ARCO_0123456789abcdef\"",
+            "select 1 /* open deallocate \"arco_x\"",
+            "select $a$ Arco_",
+            "deallocate \"ARCO_0123456789abcdef",
+        ] {
+            assert!(touches_server_names(sql.as_bytes()), "{sql}");
+        }
+        for sql in [
+            "select 'open",
+            "select $a$ marco",
+            // It ends when backslashes are ordinary characters, which they may not be: only a name of the proxy counts.
+            r"select * from arco_users where path = 'C:\'",
+        ] {
+            assert!(!touches_server_names(sql.as_bytes()), "{sql}");
+        }
+        let sql = r#"select 'C:\', "ARCO_0123456789abcdef""#;
+        assert!(touches_server_names(sql.as_bytes()));
     }
 }

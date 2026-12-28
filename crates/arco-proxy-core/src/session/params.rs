@@ -42,7 +42,12 @@
 //! the other half is the server's default, as in a session of its own.
 //!
 //! Not noticed: a parameter PostgreSQL does not report (`statement_timeout`, `role`, `search_path` before 18, ...). A value
-//! that a function gives it stays on the connection for the next clients of the pool.
+//! that a function gives it stays on the connection for the next clients of the pool. And no reset undoes `seed`: the
+//! generator of `random()` stays as a `SET seed` or `setseed()` left it.
+//!
+//! A procedure or `DO` block outside a transaction block can commit, or roll back, the statements before it in its batch
+//! (up to PostgreSQL 17, in a pipeline). If changes are held then, or the batch fails with anything but tracked statements in
+//! it, whether they count is not known, and the connection is marked.
 //!
 //! # What the client is told
 //!
@@ -51,11 +56,12 @@
 //! sends is taken from a connection already brought to the client's startup parameters, and while the client holds a
 //! connection every reported value that differs from what it was told is sent to it, whether it changed through the
 //! client's own statement, the replay, or an earlier client. So when the replies to the client's statements reach it,
-//! what it was told is what is in force on the connection.
+//! what it was told is what is in force on the connection, with one exception, at the end of a transaction:
 //!
 //! A `RESET` (or `RESET ALL`, `DISCARD ALL`) of a parameter that the client gave at login puts the server's default in
 //! force, up to the end of the transaction; from the next one on the login value is replayed. The client is told both, the
-//! second ahead of the ReadyForQuery that ends the transaction.
+//! second ahead of the ReadyForQuery that ends the transaction: then what it was told is what will be in force on the
+//! connection of its next transaction, not on the one it has just used.
 //!
 //! It is not known to it in time in one place: the first statement on a connection is written before the connection is
 //! chosen, and the differences are sent ahead of its reply, not before it runs. So that statement may have been composed
@@ -76,7 +82,7 @@ use std::fmt::Write as _;
 use bytes::BytesMut;
 
 use super::extended::{Replies, Request};
-use super::statements::{ClientStatements, Lexer, MAX_NAME_BYTES, Tok, Token, split_cstr};
+use super::statements::{self, ClientStatements, Lexer, MAX_NAME_BYTES, Tok, Token, split_cstr};
 use crate::protocol::{Message, parameter_status, write_message};
 use crate::server::IN_HOT_STANDBY;
 
@@ -100,6 +106,8 @@ pub(crate) const UNSUPPORTED_OPTIONS: &str =
     "only -c name=value and --name=value are supported in the options startup parameter";
 const REPLICATION_UNSUPPORTED: &str = "the proxy does not support replication connections";
 pub(crate) const UNSUPPORTED_PARAMETER: &str = "unsupported startup parameter";
+const NOT_CARRIED: &str = "unsupported startup parameter: RESET does not undo role, session_authorization, seed and \
+     transaction_*, so the proxy cannot carry them";
 
 /// Parameters whose string values PostgreSQL quotes as identifiers in `SET` (`GUC_LIST_QUOTE`): a startup value is a
 /// list and is replayed element by element.
@@ -173,9 +181,11 @@ enum Value {
     Text(String),
 }
 
-/// A change to `name`, or `Local` for the characteristics of the current transaction, which end with it, or `None`
-/// (unreadable) for what `RESET ALL` does not undo: the role, the session authorization, and `seed`, for which `RESET`
-/// is an error since PostgreSQL 16.
+/// The one rule for what the proxy carries from connection to connection, for SQL and startup parameters: a change to
+/// `name`, or `Local` for the characteristics of the current transaction, which end with it, or `None` (unreadable) for
+/// what `RESET ALL` does not undo: the role, the session authorization, and `seed`. For the last and the characteristics
+/// `RESET` is an error since PostgreSQL 16, so a connection that was given one could not be brought back. A login that
+/// asks for any of them is refused.
 fn tracked(name: &str, value: Value) -> Option<SetStmt> {
     match name {
         "role" | "session_authorization" | "seed" => return None,
@@ -377,7 +387,7 @@ impl<'a> Rest<'a> {
         match token.kind {
             Tok::Word if text.bytes().all(plain) => {}
             Tok::Quoted => {}
-            Tok::Other if text.starts_with('\'') => {}
+            Tok::Other if statements::is_one_piece(token.text) => {}
             _ => return self.number(put),
         }
         put(text);
@@ -891,9 +901,11 @@ impl SessionParams {
         }
     }
 
-    /// The held changes were rolled back. A `DISCARD ALL` counted at once, and what it left was not seen.
+    /// The held changes were rolled back. A `DISCARD ALL` counted at once, and what it left was not seen. With `mixed`
+    /// something that ran since the last ReadyForQuery may have committed them first: a procedure can.
     fn roll_back(&mut self, server: &mut ServerSession) {
-        if self.held.iter().any(|h| h.stmt == SetStmt::ResetAll) {
+        let committed = self.mixed && !self.held.is_empty();
+        if committed || self.held.iter().any(|h| h.stmt == SetStmt::ResetAll) {
             server.mark_dirty();
         }
         self.held.clear();
@@ -949,6 +961,8 @@ impl SessionParams {
                         });
                         return;
                     }
+                    // It may have ended transactions, with the changes before it committed or rolled back.
+                    b"CALL" | b"DO" if !self.held.is_empty() => server.mark_dirty(),
                     b"BEGIN" | b"START TRANSACTION" => return,
                     _ => {}
                 }
@@ -959,7 +973,6 @@ impl SessionParams {
             b'E' => self.failed = true,
             b'Z' => {
                 self.settle();
-                self.mixed = false;
                 if msg.payload.first() == Some(&b'I') {
                     // The transaction ended: an implicit one commits unless it failed.
                     if self.failed {
@@ -977,6 +990,7 @@ impl SessionParams {
                     self.portals.clear();
                 }
                 self.failed = false;
+                self.mixed = false;
             }
             _ => {}
         }
@@ -1093,11 +1107,14 @@ pub(crate) fn startup_state(params: &[(String, String)]) -> Result<ParamState, &
     let mut state = ParamState::default();
     for (name, raw) in pairs {
         let name = name.to_ascii_lowercase();
-        if !valid_name(&name) || matches!(name.as_str(), "role" | "session_authorization") {
+        if !valid_name(&name) {
             return Err(UNSUPPORTED_PARAMETER);
         }
         let value = startup_literal(&name, &raw).ok_or(UNSUPPORTED_PARAMETER)?;
-        state.apply(&SetStmt::Set { name, value });
+        match tracked(&name, Value::Text(value)) {
+            Some(set @ SetStmt::Set { .. }) => state.apply(&set),
+            _ => return Err(NOT_CARRIED),
+        }
         if !state.within_limits() {
             return Err(UNSUPPORTED_PARAMETER);
         }
@@ -1380,6 +1397,20 @@ mod tests {
         }
     }
 
+    /// PostgreSQL makes one value of the pieces, but there may be a comment between them.
+    #[test]
+    fn a_value_in_pieces_is_unreadable() {
+        for sql in [
+            "SET a = 'x'\n'y'",
+            "SET a = 'x' -- c\n'y'",
+            "SET TIME ZONE 'U'\n'TC'",
+        ] {
+            assert_eq!(classify(sql), Some(SetStmt::Unreadable), "{sql}");
+        }
+        let whole = "'x\n''y'";
+        assert_eq!(classify(&format!("SET a = {whole}")), set("a", whole));
+    }
+
     /// Text a client controls never becomes a second statement or another setting in the replayed SQL: each hostile
     /// input is either tracked with a value that is one complete token list, or `Unreadable`.
     #[test]
@@ -1402,6 +1433,8 @@ mod tests {
             "SET a = U&'d\\0061t'",
             "SET a = B'0101'",
             "SET a = 'x' 'y'",
+            "SET a = 'x'\n'y'",
+            "SET a = 'x' -- c\n'y'",
             "SET a = 'x' || 'y'",
             "SET a = (1)",
             "SET a = 1, , 2",
@@ -1580,12 +1613,18 @@ mod tests {
         for bad in [
             "role",
             "session_authorization",
-            "a b",
-            "x;y",
-            "1x",
-            "a..b",
-            "",
+            "seed",
+            "SEED",
+            "transaction_isolation",
+            "transaction_read_only",
+            "transaction_deferrable",
         ] {
+            for given in [(bad, "1"), ("options", &*format!("-c {bad}=1"))] {
+                let state = startup_state(&pairs(&[given]));
+                assert_eq!(state, Err(NOT_CARRIED), "{given:?}");
+            }
+        }
+        for bad in ["a b", "x;y", "1x", "a..b", ""] {
             assert_eq!(
                 startup_state(&pairs(&[(bad, "1")])),
                 Err(UNSUPPORTED_PARAMETER),
@@ -1852,6 +1891,7 @@ mod tests {
         // A SET whose text the proxy does not know is unreadable.
         p.on_batch_reply(&cc("SET"), &mut srv, &Replies::default());
         assert!(srv.is_dirty());
+        p.on_query_reply(&rfq(b'I'), &mut srv);
         srv.clear();
         // An implicit transaction that fails after the SET undoes it.
         p.held.push(Held {
