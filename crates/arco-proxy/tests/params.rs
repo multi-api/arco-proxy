@@ -1254,18 +1254,50 @@ const VALUES: [&[(&str, &str)]; 4] = [
 /// What `SHOW` of a custom name that nothing has defined gives.
 const UNKNOWN: &str = "<unknown>";
 
-/// What a statement of the random test does, as far as [`accepted`] needs to know.
+/// What `SHOW` gives after each of [`VALUES`] is set, by a `SET` and by `set_config()`.
+struct Forms {
+    set: [Vec<String>; 4],
+    called: [Vec<String>; 4],
+}
+
+impl Forms {
+    /// Asked of PostgreSQL, on a session that is good for nothing else afterwards.
+    async fn of(c: &mut RawClient) -> Self {
+        let mut forms = Self {
+            set: Default::default(),
+            called: Default::default(),
+        };
+        for (p, name) in NAMES.iter().enumerate() {
+            let show = format!("show {name}");
+            for (value, argument) in VALUES[p] {
+                assert_eq!(
+                    tags(&c.query(&format!("set {name} = {value}")).await).replace('S', ""),
+                    "CZ"
+                );
+                forms.set[p].push(shown_value(c, &show).await);
+                let call = format!("select set_config('{name}', '{argument}', false)");
+                assert!(!tags(&c.query(&call).await).contains('E'));
+                forms.called[p].push(shown_value(c, &show).await);
+            }
+        }
+        forms
+    }
+}
+
+/// What a statement of the random test does, as far as [`accepted`] needs to know. A parameter is an index into
+/// [`NAMES`], a value one into its [`VALUES`].
 #[derive(Clone, Copy, PartialEq)]
 enum Does {
     Nothing,
     /// A `SET` or `RESET` for the session, written as the proxy reads them.
-    Set(usize),
+    Set(usize, usize),
     Reset(usize),
     ResetAll,
-    /// A session value given by a function or a `DO` block, which no command tag tells of.
-    Function(usize),
+    /// A session value given by a function, or by a `DO` block, which no command tag tells of.
+    Called(usize, usize),
+    Done(usize, usize),
     /// A `SET` the proxy cannot read.
-    Unreadable(usize),
+    Unreadable(usize, usize),
     /// A `CALL` or `DO` that ends a transaction itself.
     Ends,
     Savepoint,
@@ -1285,25 +1317,40 @@ fn stmt(sql: impl Into<String>, does: Does) -> Stmt {
     }
 }
 
-/// What happened in a round, for one difference between the client and its reference.
+/// Whether `SHOW` of [`NAMES`]`[p]` says the same: PostgreSQL itself cannot tell an empty custom value from none.
+fn same(p: usize, a: &str, b: &str) -> bool {
+    let none = |v: &str| v.is_empty() || v == UNKNOWN;
+    a == b || (p == TENANT && none(a) && none(b))
+}
+
+/// What happened in a round, for one difference between the client and its reference. Only what the reference ran
+/// counts: a statement that an error skipped explains nothing.
 #[derive(Clone, Default)]
 struct History {
     /// What `SHOW` gave: through the proxy, and directly.
     shown: [String; 2],
     /// The transaction was not over when it was asked.
     in_transaction: bool,
+    /// The client has just logged in, in place of one that went away in the round.
+    fresh: bool,
     /// PostgreSQL reports the parameter.
     reported: [bool; 4],
     /// The client gave it at login.
     login: [bool; 4],
+    /// The value of a client that gave none, and the value `RESET` returns to for this one.
+    default: [String; 4],
+    base: [String; 4],
+    /// The value at the start of the round.
+    start: [String; 4],
     /// Before the round the reference had no value of its own for it. Asked only when a function sets one that is
     /// reported.
     unset: [bool; 4],
-    /// What was sent in the round.
-    set: [bool; 4],
+    /// The values that `SET` and `RESET` gave in the round, as `SHOW` puts them.
+    written: [Vec<String>; 4],
     reset: [bool; 4],
-    by_function: [bool; 4],
-    unreadable: [bool; 4],
+    /// The values that functions and `DO` blocks gave, and `SET`s the proxy cannot read.
+    by_function: [Vec<String>; 4],
+    unreadable: [Vec<String>; 4],
     savepoint: bool,
     rolled_back_to: bool,
     ends_itself: bool,
@@ -1312,14 +1359,18 @@ struct History {
 }
 
 impl History {
-    fn note(&mut self, does: Does) {
+    fn note(&mut self, does: Does, forms: &Forms) {
         match does {
             Does::Nothing => {}
-            Does::Set(p) => self.set[p] = true,
-            Does::Reset(p) => self.reset[p] = true,
-            Does::ResetAll => self.reset = [true; 4],
-            Does::Function(p) => self.by_function[p] = true,
-            Does::Unreadable(p) => self.unreadable[p] = true,
+            Does::Set(p, v) => self.written[p].push(forms.set[p][v].clone()),
+            Does::Reset(p) => {
+                self.reset[p] = true;
+                self.written[p].push(self.base[p].clone());
+            }
+            Does::ResetAll => (0..4).for_each(|p| self.note(Does::Reset(p), forms)),
+            Does::Called(p, v) => self.by_function[p].push(forms.called[p][v].clone()),
+            Does::Done(p, v) => self.by_function[p].push(forms.set[p][v].clone()),
+            Does::Unreadable(p, v) => self.unreadable[p].push(forms.set[p][v].clone()),
             Does::Ends => self.ends_itself = true,
             Does::Savepoint => self.savepoint = true,
             Does::RollbackTo => self.rolled_back_to |= self.savepoint,
@@ -1327,57 +1378,92 @@ impl History {
     }
 
     /// One query of several statements: the proxy reads none of the `SET`s in it.
-    fn note_joined(&mut self, does: Does) {
+    fn note_joined(&mut self, does: Does, forms: &Forms) {
         match does {
-            Does::Set(p) | Does::Reset(p) => self.unreadable[p] = true,
-            Does::ResetAll => self.unreadable = [true; 4],
-            other => self.note(other),
+            Does::Set(p, v) => self.unreadable[p].push(forms.set[p][v].clone()),
+            Does::Reset(p) => {
+                self.reset[p] = true;
+                self.unreadable[p].push(self.base[p].clone());
+            }
+            Does::ResetAll => (0..4).for_each(|p| self.note_joined(Does::Reset(p), forms)),
+            other => self.note(other, forms),
+        }
+    }
+
+    /// Notes the first `run` of `statements`: those that were answered.
+    fn ran<'a>(
+        &mut self,
+        statements: impl IntoIterator<Item = &'a Stmt>,
+        run: usize,
+        forms: &Forms,
+    ) {
+        for s in statements.into_iter().take(run) {
+            self.note(s.does, forms);
         }
     }
 }
 
 const EMPTY_CUSTOM: &str = "the empty custom value";
 
-/// The only differences from a session of its own that a client of the proxy may show, each with its reason.
+/// The only differences from a session of its own that a client of the proxy may show, each with its reason. Each
+/// says which value the client may show instead of the reference's.
 fn accepted(name: &str, history: &History) -> Option<&'static str> {
     let p = NAMES.iter().position(|n| *n == name).expect("a name");
+    let [mine, theirs] = [&history.shown[0], &history.shown[1]];
+    let is = |values: &[String], v: &str| values.iter().any(|x| same(p, x, v));
+    // What the proxy may still have for the client: the value before the round, or one that a `SET` or `RESET` of it
+    // gave.
+    let before = same(p, &history.start[p], mine) || is(&history.written[p], mine);
+    // The reference has what a function gave, and the proxy does not.
+    let without_function = is(&history.by_function[p], theirs) && before;
+
     // Permanent: what section 5.2 of the design leaves as it is.
-    if !history.reported[p] && history.by_function[p] {
-        return Some("an unreported parameter set by a function");
+    if !history.reported[p] {
+        if without_function {
+            return Some("an unreported parameter set by a function");
+        }
+        // What a function gave the client that went away is still on the server connection.
+        if history.fresh && is(&history.by_function[p], mine) && same(p, theirs, &history.base[p]) {
+            return Some("an unreported parameter set by a function");
+        }
     }
-    if history.in_transaction && history.login[p] && history.reset[p] {
+    if history.in_transaction
+        && history.login[p]
+        && history.reset[p]
+        && same(p, mine, &history.default[p])
+        && same(p, theirs, &history.base[p])
+    {
         return Some("RESET of a login value, inside the transaction that resets it");
     }
-    if history.unreadable[p] {
+    if is(&history.unreadable[p], theirs) && before {
         return Some("a SET the proxy cannot read");
     }
-    let empty = |v: &String| v.is_empty() || v == UNKNOWN;
-    if p == TENANT && history.shown.iter().all(empty) {
+    if p == TENANT && same(p, mine, theirs) {
         return Some(EMPTY_CUSTOM);
     }
     if history.reported[p]
-        && history.by_function[p]
         && history.unset[p]
         && !history.login[p]
-        && !history.set[p]
-        && !history.reset[p]
+        && history.written[p].is_empty()
+        && same(p, mine, &history.default[p])
+        && is(&history.by_function[p], theirs)
     {
         return Some("a function set a name nobody set, which is never adopted");
     }
 
     // UNTIL_ASKED: what only the attribution of statements one by one gets wrong. It goes when the proxy asks the
-    // server.
-    let tracked = history.set[p] || history.reset[p];
-    if history.rolled_back_to && tracked {
+    // server. In each the proxy has a value from before.
+    let lost = before && !history.written[p].is_empty();
+    if history.rolled_back_to && lost {
         return Some("UNTIL_ASKED: ROLLBACK TO SAVEPOINT drops every SET of the block");
     }
-    if history.ends_itself && tracked {
+    if history.ends_itself && lost {
         return Some("UNTIL_ASKED: a CALL or DO ended a transaction with a SET in it");
     }
-    if history.bound && tracked {
+    if history.bound && lost {
         return Some("UNTIL_ASKED: more SETs or bytes than are held for a transaction");
     }
-    if history.reported[p] && history.by_function[p] {
+    if history.reported[p] && without_function {
         return Some("UNTIL_ASKED: a function set a reported parameter the client had set");
     }
     None
@@ -1393,6 +1479,12 @@ struct Pair {
     proxied: RawClient,
     reference: Reference,
     login: [bool; 4],
+    /// What `SHOW` gave after login.
+    base: [String; 4],
+    /// The transaction status of the last ReadyForQuery.
+    status: u8,
+    /// Where the replies to the client were not those to its reference.
+    differed: Vec<String>,
     /// Named statements it has prepared, to be bound again later.
     prepared: Vec<(String, Stmt)>,
     names: u32,
@@ -1407,22 +1499,43 @@ impl Pair {
             RawClient::connect_at(&env.pg.host, env.pg.port, PROTOCOL_3_0, &params, &env.pw)
                 .await
                 .expect("log in to PostgreSQL");
-        Self {
+        let mut pair = Self {
             proxied,
             reference: Reference { direct },
             login: NAMES.map(|n| login.iter().any(|(k, _)| *k == n)),
+            base: Default::default(),
+            status: b'I',
+            differed: Vec::new(),
             prepared: Vec::new(),
             names: 0,
+        };
+        for p in 0..4 {
+            pair.base[p] = pair.show(p).await[1].clone();
         }
+        pair
     }
 
-    async fn exchange(&mut self, frames: &[Frame]) {
-        self.proxied.exchange(frames).await;
-        self.reference.direct.exchange(frames).await;
+    /// Sends both the same, compares what they are answered, and returns what the reference was.
+    async fn exchange(&mut self, frames: &[Frame]) -> Vec<Message> {
+        let mine = self.proxied.exchange(frames).await;
+        let theirs = self.reference.direct.exchange(frames).await;
+        let (a, b) = (summary(&mine), summary(&theirs));
+        if a != b {
+            let at = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+            let from = |v: &[String]| v[at.saturating_sub(3)..v.len().min(at + 6)].join(" ");
+            self.differed.push(format!(
+                "reply {at} of {}: through the proxy [{}], directly [{}]",
+                b.len(),
+                from(&a),
+                from(&b)
+            ));
+        }
+        self.status = theirs.last().expect("ReadyForQuery").payload[0];
+        theirs
     }
 
-    async fn query(&mut self, sql: &str) {
-        self.exchange(&[query(sql)]).await;
+    async fn query(&mut self, sql: &str) -> Vec<Message> {
+        self.exchange(&[query(sql)]).await
     }
 
     /// `SHOW` of each of [`NAMES`], by the client and by its reference.
@@ -1458,6 +1571,36 @@ impl Pair {
     }
 }
 
+/// What two sessions must be answered alike: the type of each message, with the command tag, the SQLSTATE of an error
+/// or a notice, and the transaction status. Not the rows, which hold what may differ, nor ParameterStatus.
+fn summary(replies: &[Message]) -> Vec<String> {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    replies
+        .iter()
+        .filter(|m| m.tag != b'S')
+        .map(|m| {
+            let tag = m.tag as char;
+            match m.tag {
+                b'C' => format!("{tag}:{}", text(&m.payload[..m.payload.len() - 1])),
+                b'Z' => format!("{tag}:{}", text(&m.payload)),
+                b'E' | b'N' => {
+                    let code = m
+                        .payload
+                        .split(|b| *b == 0)
+                        .find(|f| f.first() == Some(&b'C'));
+                    format!("{tag}:{}", text(code.map_or(&[][..], |f| &f[1..])))
+                }
+                _ => tag.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// How many statements were answered as done.
+fn completed(replies: &[Message]) -> usize {
+    replies.iter().filter(|m| m.tag == b'C').count()
+}
+
 async fn shown_value(c: &mut RawClient, show: &str) -> String {
     let reply = c.query(show).await;
     values(&reply).pop().unwrap_or_else(|| UNKNOWN.to_string())
@@ -1487,11 +1630,13 @@ fn statements(r: &mut StdRng) -> Vec<Stmt> {
     // TimeZone most often: it is reported, so there are two ways to get it wrong.
     let p = [0, 0, 1, 2, 3][r.random_range(0..5)];
     let q = r.random_range(0..4);
-    let pick = |r: &mut StdRng, p: usize| VALUES[p][r.random_range(0..VALUES[p].len())];
+    let pick = |r: &mut StdRng, p: usize| r.random_range(0..VALUES[p].len());
     let (name, other) = (NAMES[p], NAMES[q]);
-    let (value, argument) = pick(r, p);
-    let second = pick(r, q).0;
-    let own = stmt(format!("set {name} = {value}"), Does::Set(p));
+    let v = pick(r, p);
+    let w = pick(r, q);
+    let (value, argument) = VALUES[p][v];
+    let second = VALUES[q][w].0;
+    let own = stmt(format!("set {name} = {value}"), Does::Set(p, v));
     let tracked = [
         own.clone(),
         own.clone(),
@@ -1501,7 +1646,7 @@ fn statements(r: &mut StdRng) -> Vec<Stmt> {
         stmt(format!("set local {name} = {value}"), Does::Nothing),
     ];
     let beside = [
-        stmt(format!("set {other} = {second}"), Does::Set(q)),
+        stmt(format!("set {other} = {second}"), Does::Set(q, w)),
         stmt(format!("reset {other}"), Does::Reset(q)),
     ];
     let ends = [
@@ -1526,11 +1671,11 @@ fn statements(r: &mut StdRng) -> Vec<Stmt> {
 
     let call = |local: bool| format!("select set_config('{name}', '{argument}', {local})");
     let functions = [
-        stmt(call(false), Does::Function(p)),
+        stmt(call(false), Does::Called(p, v)),
         stmt(call(true), Does::Nothing),
         stmt(
             format!("do $$ begin set {name} = {value}; end $$"),
-            Does::Function(p),
+            Does::Done(p, v),
         ),
     ];
     if r.random_bool(0.25) {
@@ -1538,7 +1683,7 @@ fn statements(r: &mut StdRng) -> Vec<Stmt> {
     }
     let unreadable = [stmt(
         format!("/* c */ set {name} = {value}"),
-        Does::Unreadable(p),
+        Does::Unreadable(p, v),
     )];
     if r.random_bool(0.1) {
         kinds.push(&unreadable);
@@ -1569,32 +1714,36 @@ fn statements(r: &mut StdRng) -> Vec<Stmt> {
     sql
 }
 
-/// Sends `now` in one of the framings a client may use.
+/// Sends `now` in one of the framings a client may use, and notes what of it was run.
 async fn send(
     a: &mut Pair,
     r: &mut StdRng,
     now: &[Stmt],
     history: &mut History,
     round: &mut Round,
+    forms: &Forms,
 ) {
     let texts: Vec<&str> = now.iter().map(|s| s.sql.as_str()).collect();
     let framing = r.random_range(0..100);
     if framing < 8 && now.len() > 1 {
-        now.iter().for_each(|s| history.note_joined(s.does));
         round.sent.push(format!("in one query: {texts:?}"));
-        a.query(&texts.join("; ")).await;
+        let run = completed(&a.query(&texts.join("; ")).await);
+        for s in &now[..run] {
+            history.note_joined(s.does, forms);
+        }
         return;
     }
-    now.iter().for_each(|s| history.note(s.does));
     match framing {
         ..40 => {
             round.sent.push(format!("in one batch: {texts:?}"));
-            a.exchange(&one_batch(&texts)).await;
+            let run = completed(&a.exchange(&one_batch(&texts)).await);
+            history.ran(now, run, forms);
         }
         40..65 => {
             round.sent.push(format!("each by itself: {texts:?}"));
-            for sql in texts {
-                a.query(sql).await;
+            for s in now {
+                let run = completed(&a.query(&s.sql).await);
+                history.ran([s], run, forms);
             }
         }
         65..80 => {
@@ -1611,7 +1760,8 @@ async fn send(
             }
             frames.push(sync());
             round.sent.push(format!("as named statements: {texts:?}"));
-            a.exchange(&frames).await;
+            let run = completed(&a.exchange(&frames).await);
+            history.ran(now, run, forms);
             while a.prepared.len() > 8 {
                 let (name, _) = a.prepared.remove(0);
                 a.exchange(&[close(b'S', &name), sync()]).await;
@@ -1627,8 +1777,10 @@ async fn send(
                 runs.push(execute(&portal, 0));
             }
             let reversed = r.random_bool(0.3);
+            let mut order: Vec<&Stmt> = now.iter().collect();
             if reversed {
                 runs.reverse();
+                order.reverse();
             }
             let apart = r.random_bool(0.3);
             round.sent.push(format!(
@@ -1641,63 +1793,136 @@ async fn send(
             }
             binds.extend(runs);
             binds.push(sync());
-            a.exchange(&binds).await;
+            let run = completed(&a.exchange(&binds).await);
+            history.ran(order, run, forms);
         }
     }
 }
 
 /// One batch that passes a bound of what the proxy holds for a transaction.
-async fn pass_a_bound(a: &mut Pair, r: &mut StdRng, history: &mut History, round: &mut Round) {
-    history.bound = true;
+async fn pass_a_bound(
+    a: &mut Pair,
+    r: &mut StdRng,
+    history: &mut History,
+    round: &mut Round,
+    forms: &Forms,
+) {
     let p = r.random_range(0..4);
     let (first, second) = (VALUES[p][0].0, VALUES[p][1].0);
     let set = format!("set {} = {first}", NAMES[p]);
     let mut frames = Vec::new();
+    // What each `Execute` does, in order.
+    let mut does = Vec::new();
+    let mut long = None;
     match r.random_range(0..3) {
         0 => {
             round
                 .sent
                 .push(format!("1100 x {set:?} through one statement"));
-            history.note(Does::Set(p));
             let name = a.name();
             frames.push(parse(&name, &set, &[]));
             for _ in 0..1100 {
                 frames.extend([bind("", &name, &[]), execute("", 0)]);
+                does.push(Does::Set(p, 0));
             }
         }
         1 => {
-            let last = if r.random_bool(0.5) {
-                history.note(Does::Reset(p));
-                format!("reset {}", NAMES[p])
+            let (last, then) = if r.random_bool(0.5) {
+                (format!("reset {}", NAMES[p]), Does::Reset(p))
             } else {
-                format!("set {} = {second}", NAMES[p])
+                (format!("set {} = {second}", NAMES[p]), Does::Set(p, 1))
             };
             round.sent.push(format!(
                 "1099 x {set:?} and {last:?}, each through its own named portal"
             ));
-            history.note(Does::Set(p));
             let (name, other) = (a.name(), a.name());
             frames.extend([parse(&name, &set, &[]), parse(&other, &last, &[])]);
             for i in 0..1100 {
                 let portal = format!("b{i}");
                 let of = if i < 1099 { &name } else { &other };
                 frames.extend([bind(&portal, of, &[]), execute(&portal, 0)]);
+                does.push(if i < 1099 { Does::Set(p, 0) } else { then });
             }
         }
         _ => {
             round
                 .sent
                 .push("18 x 4000 bytes of app.tenant, then a short one".into());
-            history.note(Does::Set(TENANT));
-            let long = format!("set app.tenant = '{}'", "x".repeat(4000));
-            let mut sql = vec![long.as_str(); 18];
+            let value = "x".repeat(4000);
+            let text = format!("set app.tenant = '{value}'");
+            let mut sql = vec![text.as_str(); 18];
             sql.push("set app.tenant = 'b'");
             frames = one_batch(&sql);
             frames.pop();
+            long = Some(value);
         }
     }
     frames.push(sync());
-    a.exchange(&frames).await;
+    let run = completed(&a.exchange(&frames).await);
+    history.bound = run > 0;
+    if let Some(value) = long {
+        if run > 0 {
+            history.written[TENANT].push(value);
+        }
+        // `'b'` is the second of the values of `app.tenant`, and the last statement of the batch.
+        if run > 18 {
+            history.note(Does::Set(TENANT, 1), forms);
+        }
+        return;
+    }
+    for does in does.into_iter().take(run) {
+        history.note(does, forms);
+    }
+}
+
+/// One difference of a `SHOW`.
+struct Found<'a> {
+    seed: u64,
+    round: u32,
+    name: &'a str,
+    history: &'a History,
+    sent: &'a [String],
+}
+
+impl Found<'_> {
+    /// Counts it under its reason, or keeps it as wrong.
+    fn judge(
+        &self,
+        verbose: bool,
+        tally: &mut std::collections::BTreeMap<&'static str, u32>,
+        wrong: &mut Vec<String>,
+    ) -> Option<&'static str> {
+        let Self {
+            seed,
+            round,
+            name,
+            history,
+            sent,
+        } = *self;
+        let at = if history.in_transaction {
+            ", inside the transaction"
+        } else {
+            ""
+        };
+        let [mine, theirs] = history.shown.each_ref().map(|v| {
+            // The long values of the bound rounds are not told whole.
+            v.chars().take(40).collect::<String>()
+        });
+        let what = format!(
+            "seed {seed}, round {round}{at}, {name}: {mine:?} through the proxy for {theirs:?}"
+        );
+        let reason = accepted(name, history);
+        match reason {
+            Some(reason) => {
+                *tally.entry(reason).or_default() += 1;
+                if verbose {
+                    println!("excused {what}: {reason}");
+                }
+            }
+            None => wrong.push(format!("{what}; sent {sent:#?}")),
+        }
+        reason
+    }
 }
 
 /// Login values a client of the random test may give.
@@ -1715,10 +1940,10 @@ const LOGINS: [&[(&str, &str)]; 4] = [
 
 /// Every client has what a session of its own would have, and nobody else's: clients that run a few thousand random
 /// statements, in whatever framing, take turns on one server connection, and each has a session on PostgreSQL that
-/// is sent the same. After each transaction `SHOW` of the client is compared with `SHOW` of that session, but for
-/// what [`accepted`] names; and a client that runs none of this must have its own values still. Now and then a client
-/// goes away in the middle. `ARCO_RANDOM_ROUNDS` sets the number of rounds, `ARCO_RANDOM_SEED` another run of them.
-/// The rare cases need a long one.
+/// is sent the same. Their replies must be alike, and after each transaction `SHOW` of the client is compared with
+/// `SHOW` of that session, but for what [`accepted`] names; and a client that runs none of this must have its own values still. Now and then a client
+/// goes away in the middle. `ARCO_RANDOM_ROUNDS` sets the number of rounds, `ARCO_RANDOM_SEED` another run of them,
+/// and `ARCO_RANDOM_VERBOSE=1` prints every difference that was excused. The rare cases need a long one.
 #[tokio::test]
 async fn random_transactions_leave_every_client_its_own() {
     let number = |name: &str| {
@@ -1740,6 +1965,8 @@ async fn random_transactions_leave_every_client_its_own() {
             format!("create procedure public.{end}s() language plpgsql as $$ begin {end}; end $$");
         assert_eq!(tags(&owner.query(&sql).await), "CZ");
     }
+    let forms = Forms::of(&mut owner).await;
+    let verbose = std::env::var_os("ARCO_RANDOM_VERBOSE").is_some_and(|v| v == "1");
 
     // Clients that run none of it, some with values of their own.
     let mut others = Vec::new();
@@ -1768,9 +1995,9 @@ async fn random_transactions_leave_every_client_its_own() {
         others.push((c, shown));
     }
     let mut plain = env.raw().await;
-    let mut defaults = Vec::new();
-    for name in NAMES {
-        defaults.push(shown_value(&mut plain, &format!("show {name}")).await);
+    let mut defaults: [String; 4] = Default::default();
+    for (to, name) in defaults.iter_mut().zip(NAMES) {
+        *to = shown_value(&mut plain, &format!("show {name}")).await;
     }
     let reported = NAMES.map(|n| plain.params.iter().any(|(k, _)| k == n));
 
@@ -1794,34 +2021,46 @@ async fn random_transactions_leave_every_client_its_own() {
         let mut history = History {
             reported,
             login: a.login,
+            default: defaults.clone(),
+            base: a.base.clone(),
             ..History::default()
         };
+        // Nothing that others did since its last round is to be seen.
+        for (p, name) in NAMES.iter().enumerate() {
+            let shown = a.show(p).await;
+            if !same(p, &shown[0], &shown[1]) {
+                wrong.push(format!(
+                    "seed {seed}, round {n}, before it began, {name}: {:?} for {:?}",
+                    shown[0], shown[1]
+                ));
+            }
+            history.start[p] = shown[1].clone();
+        }
         let bound = r.random_ratio(1, 50);
         let sql = statements(&mut r);
         if sql
             .iter()
-            .any(|s| matches!(s.does, Does::Function(p) if reported[p]))
+            .any(|s| matches!(s.does, Does::Called(p, _) | Does::Done(p, _) if reported[p]))
         {
             history.unset = a.unset().await;
         }
         // Values of its own to begin with, for what follows to change or to leave alone.
         for (p, name) in NAMES.iter().enumerate() {
             if r.random_bool(0.2) {
-                let value = VALUES[p][r.random_range(0..VALUES[p].len())].0;
-                let own = format!("set {name} = {value}");
-                history.note(Does::Set(p));
+                let v = r.random_range(0..VALUES[p].len());
+                let own = format!("set {name} = {}", VALUES[p][v].0);
                 round.sent.push(own.clone());
-                a.query(&own).await;
+                let run = completed(&a.query(&own).await);
+                history.ran([&stmt(own, Does::Set(p, v))], run, &forms);
             }
         }
         // It runs only as the first statement outside a transaction.
         if r.random_bool(0.1) {
-            history.note(Does::ResetAll);
             round.sent.push("discard all".into());
-            a.query("discard all").await;
+            let run = completed(&a.query("discard all").await);
+            history.ran([&stmt("", Does::ResetAll)], run, &forms);
         }
-        let block = r.random_bool(0.6);
-        if block {
+        if r.random_bool(0.6) {
             round.sent.push("begin".into());
             a.query("begin").await;
         }
@@ -1831,7 +2070,7 @@ async fn random_transactions_leave_every_client_its_own() {
             "rollback"
         };
         if bound {
-            pass_a_bound(a, &mut r, &mut history, &mut round).await;
+            pass_a_bound(a, &mut r, &mut history, &mut round, &forms).await;
         } else {
             let mut left = &sql[..];
             while !left.is_empty() {
@@ -1841,28 +2080,37 @@ async fn random_transactions_leave_every_client_its_own() {
                     // two.
                     if r.random_bool(0.7) {
                         let texts: Vec<&str> = now.iter().map(|s| s.sql.as_str()).collect();
-                        now.iter().for_each(|s| history.note(s.does));
                         round.sent.push(format!("without a Sync: {texts:?}"));
                         let frames = unsynced(&texts);
                         a.proxied.send_all(&frames).await;
                         a.reference.direct.send_all(&frames).await;
+                        // The reference's answers say what ran: after an error nothing more comes.
+                        let mut run = 0;
+                        while run < now.len() {
+                            match a.reference.direct.recv().await.tag {
+                                b'C' => run += 1,
+                                b'E' => break,
+                                _ => {}
+                            }
+                        }
+                        history.ran(now, run, &forms);
                         let quiet = Duration::from_millis(10);
                         while tokio::time::timeout(quiet, a.proxied.recv()).await.is_ok() {}
                     }
                     end = "gone";
                     break;
                 }
-                send(a, &mut r, now, &mut history, &mut round).await;
+                send(a, &mut r, now, &mut history, &mut round, &forms).await;
                 // A named statement of an earlier transaction, which may be gone.
                 if !a.prepared.is_empty() && r.random_bool(0.1) {
                     let (name, s) = a.prepared[r.random_range(0..a.prepared.len())].clone();
-                    history.note(s.does);
                     round.sent.push(format!("bound again: {:?}", s.sql));
-                    a.exchange(&[bind("", &name, &[]), execute("", 0), sync()])
-                        .await;
+                    let again = [bind("", &name, &[]), execute("", 0), sync()];
+                    let run = completed(&a.exchange(&again).await);
+                    history.ran([&s], run, &forms);
                 }
                 // Now and then asked before the transaction is over.
-                if block && r.random_bool(0.1) {
+                if a.status != b'I' && r.random_bool(0.1) {
                     // Not the custom name: where nothing has defined it `SHOW` fails, and the transaction with it, which
                     // only one of the two connections may do.
                     let p = r.random_range(0..TENANT);
@@ -1870,14 +2118,15 @@ async fn random_transactions_leave_every_client_its_own() {
                     round.sent.push(format!("show {}", NAMES[p]));
                     if shown[0] != shown[1] {
                         history.in_transaction = true;
-                        history.shown = shown.clone();
-                        match accepted(NAMES[p], &history) {
-                            Some(reason) => *tally.entry(reason).or_default() += 1,
-                            None => wrong.push(format!(
-                                "seed {seed}, round {n}, inside the transaction, {}: {:?} for {:?}; sent {:#?}",
-                                NAMES[p], shown[0], shown[1], round.sent
-                            )),
-                        }
+                        history.shown = shown;
+                        let found = Found {
+                            seed,
+                            round: n,
+                            name: NAMES[p],
+                            history: &history,
+                            sent: &round.sent,
+                        };
+                        found.judge(verbose, &mut tally, &mut wrong);
                         history.in_transaction = false;
                     }
                 }
@@ -1885,10 +2134,6 @@ async fn random_transactions_leave_every_client_its_own() {
             }
         }
 
-        // What a function gave an unreported parameter stays on the server connection, as the README says: cleared
-        // here, so that the others can be checked.
-        let leaked = (0..4).any(|p| !reported[p] && history.by_function[p]);
-        let mut differs = false;
         if end == "gone" {
             let how = [Leave::Disconnect, Leave::Terminate][r.random_range(0..2)];
             let login = LOGINS[r.random_range(0..LOGINS.len())];
@@ -1897,77 +2142,111 @@ async fn random_transactions_leave_every_client_its_own() {
                 .push(format!("goes away: {how:?}; logs in with {login:?}"));
             // The old one leaves before the new one asks for the connection it may hold.
             let gone = pairs.remove(i);
+            wrong.extend(gone.differed.iter().map(|d| {
+                format!(
+                    "seed {seed}, round {n}, replies: {d}; sent {:#?}",
+                    round.sent
+                )
+            }));
             leave(gone.proxied, how).await;
             leave(gone.reference.direct, how).await;
             pairs.insert(i, Pair::open(&env, login).await);
+            // A client that has just logged in has nothing of the one before it, but for what stays on the server
+            // connection.
             history = History {
+                fresh: true,
                 reported,
                 login: pairs[i].login,
-                unreadable: history.unreadable,
+                default: defaults.clone(),
+                base: pairs[i].base.clone(),
+                start: pairs[i].base.clone(),
                 by_function: history.by_function,
                 ..History::default()
             };
-            if leaked {
-                plain.query("discard all").await;
-            }
         } else {
             round.sent.push(end.into());
             pairs[i].query(end).await;
         }
         let a = &mut pairs[i];
+        // A difference that stays with the client, or with what it has prepared.
+        let mut differs = false;
         for (p, name) in NAMES.iter().enumerate() {
             let shown = a.show(p).await;
             if shown[0] == shown[1] {
                 continue;
             }
-            let history = History {
-                shown: shown.clone(),
-                // A client that has just logged in has nothing of the one before it.
-                unreadable: if end == "gone" {
-                    [false; 4]
-                } else {
-                    history.unreadable
-                },
-                by_function: if end == "gone" {
-                    [false; 4]
-                } else {
-                    history.by_function
-                },
-                ..history.clone()
+            history.shown = shown;
+            let found = Found {
+                seed,
+                round: n,
+                name,
+                history: &history,
+                sent: &round.sent,
             };
-            let reason = accepted(name, &history);
             // The two spellings of no value are no difference that lasts.
-            differs |= reason != Some(EMPTY_CUSTOM);
-            match reason {
-                Some(reason) => *tally.entry(reason).or_default() += 1,
-                None => wrong.push(format!(
-                    "seed {seed}, round {n}, {name}: {:?} for {:?}; sent {:#?}",
-                    shown[0], shown[1], round.sent
-                )),
+            differs |= found.judge(verbose, &mut tally, &mut wrong) != Some(EMPTY_CUSTOM);
+        }
+        differs |= !a.differed.is_empty();
+        wrong.extend(a.differed.drain(..).map(|d| {
+            format!(
+                "seed {seed}, round {n}, replies: {d}; sent {:#?}",
+                round.sent
+            )
+        }));
+
+        // The others, before anything is cleared: all of them after a difference, else one, half of the time the one
+        // without any setting, for whom nothing is replayed on a clean connection.
+        let one = [0, 0, 0, 1, 2, 3][r.random_range(0..6)];
+        let asked = if differs {
+            0..others.len()
+        } else {
+            one..one + 1
+        };
+        for o in asked {
+            let (c, own) = &mut others[o];
+            for (p, name) in NAMES.iter().enumerate() {
+                let seen = shown_value(c, &format!("show {name}")).await;
+                let expected = own[p].as_ref().unwrap_or(&defaults[p]);
+                // What a function gave an unreported parameter stays on the server connection, as the README says:
+                // the next client sees it, also one that set a value of its own, which the proxy believes is there.
+                let left = !reported[p] && history.by_function[p].iter().any(|v| same(p, v, &seen));
+                if left && !same(p, &seen, expected) {
+                    let reason = match own[p] {
+                        None => "another client saw what a function left",
+                        Some(_) => "another client saw what a function left, in place of its own",
+                    };
+                    *tally.entry(reason).or_default() += 1;
+                    if verbose {
+                        println!(
+                            "excused seed {seed}, round {n}, client {o}, {name}: {seen:?} for {expected:?}: {reason}"
+                        );
+                    }
+                } else if !same(p, &seen, expected) {
+                    wrong.push(format!(
+                        "seed {seed}, round {n}, client {o} that sent none of it, {name}: {seen:?} for \
+                         {expected:?}; sent {:#?}",
+                        round.sent
+                    ));
+                }
             }
         }
-        if leaked && end != "gone" {
-            a.discard().await;
-            differs = false;
-        }
-        // Half of the time the one without any setting, for whom nothing is replayed on a clean connection.
-        let o = [0, 0, 0, 1, 2, 3][r.random_range(0..6)];
-        let (c, own) = &mut others[o];
-        for (p, name) in NAMES.iter().enumerate() {
-            let seen = shown_value(c, &format!("show {name}")).await;
-            let expected = own[p].as_ref().unwrap_or(&defaults[p]);
-            let empty = |v: &str| v.is_empty() || v == UNKNOWN;
-            if seen != *expected && !(p == TENANT && empty(&seen) && empty(expected)) {
-                wrong.push(format!(
-                    "seed {seed}, round {n}, client {o} that sent none of it, {name}: {seen:?} for {expected:?}; \
-                     sent {:#?}",
-                    round.sent
-                ));
+        // What a function left is cleared now, so that it is not there in the rounds after it; and after a difference
+        // the client begins anew, so that it is not counted again.
+        if (0..4).any(|p| !reported[p] && !history.by_function[p].is_empty()) {
+            if end == "gone" {
+                plain.query("discard all").await;
+            } else {
+                differs = true;
             }
         }
-        // So that one difference is not counted again in the rounds after it.
         if differs {
+            let a = &mut pairs[i];
             a.discard().await;
+            wrong.extend(
+                a.differed
+                    .drain(..)
+                    .map(|d| format!("seed {seed}, round {n}, replies to discard all: {d}")),
+            );
         }
         if wrong.len() >= 10 {
             break;
