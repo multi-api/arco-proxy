@@ -116,6 +116,14 @@ and 18.
   waiting for an Aurora cluster to resume from 0 ACU needs a `query_wait_timeout` long enough for that
   (`connect_timeout`, default 120 s, bounds the opening itself). The wait the proxy measures is this same one, and an
   opening given up when it ends counts as a failed connect too.
+- **Pausing a pool** (the pool can do it; the admin console, which will offer it as `PAUSE`, is not there yet) makes its
+  queries wait, for at most `query_wait_timeout`, and is complete when no server connection of that (database, user) is
+  open, including those of a pool that was removed and added again. Clients can still log in, also after the password or
+  the target changed, except that a client that sends startup parameters (Laravel does), or the first one of a pool that
+  has not connected since the proxy started or the pool was added, needs a server connection to log in: it waits, and
+  gets `53300` at `query_wait_timeout`.
+- **After a pool is pointed at another server**, a client that logs in before the pool has connected there is first told
+  the previous server's parameters (`server_version` and the like), and what differs before its first statement runs.
 - **Cancel requests** reach the server connection the client holds at that moment, and nothing at any other time. At
   most 16 are on their way to servers at once, and at most `cancel_permits_per_pool` (default 4) for one pool;
   further ones are dropped.
@@ -169,6 +177,10 @@ show a password.
 `client_write_timeout` is the time a client that holds a server connection gets to accept each chunk of up to 64 KiB
 of its result; a client that takes longer is disconnected. At the default, a client that reads a large result more
 slowly than a few tens of kilobytes per second can be cut. Raise the setting if you have such clients.
+
+`prepared_cache_size` is fixed for a server connection when it is opened: when the configuration changes at run time, the
+new value holds for connections opened from then on, and an open one keeps the old value until it closes
+(`server_lifetime` at the latest).
 
 ## Logs
 

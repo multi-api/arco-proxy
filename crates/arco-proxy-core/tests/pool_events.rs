@@ -8,7 +8,7 @@ use std::time::Duration;
 use arco_proxy_core::Secret;
 use arco_proxy_core::config::{Config, NodeConfig, PoolConfig, PoolKey, Upstream, UpstreamTls};
 use arco_proxy_core::log::{self, Level};
-use arco_proxy_core::pool::{Connector, Registry};
+use arco_proxy_core::pool::{Connector, Registry, ServerSettings};
 use arco_proxy_core::server::ServerError;
 
 struct Never;
@@ -18,7 +18,12 @@ impl Connector for Never {
     fn belongs_to(_: &(), _: &PoolKey) -> bool {
         true
     }
-    async fn connect(&self, _: &Config, _: &PoolConfig) -> Result<(), ServerError> {
+    async fn connect(
+        &self,
+        _: &Upstream,
+        _: &PoolConfig,
+        _: ServerSettings,
+    ) -> Result<(), ServerError> {
         Err(ServerError::Timeout)
     }
 }

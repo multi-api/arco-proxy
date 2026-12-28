@@ -19,22 +19,51 @@
 //! A pool that moves to another upstream takes a new [`Seat`] in the books of that one, with its queue. The old seat
 //! stays until the last connection opened from it is closed, so each unit goes back to the budget it was taken from.
 //! Until then `pool_size` counts for each of the two.
+//!
+//! An apply touches only the pools that change, and settles the books of each upstream concerned once, at the end. No
+//! pool holds the configuration, which has the passwords of all: it knows its own settings, its target, and the
+//! [`ServerSettings`] that all pools share.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use crate::auth::ScramVerifier;
-use crate::config::{Config, ConfigDiff, ConfigError, PoolChange, PoolConfig, PoolKey};
+use crate::config::{
+    Config, ConfigDiff, ConfigError, NodeConfig, PoolChange, PoolConfig, PoolKey, Upstream,
+};
 use crate::log::{self, Level, Value};
+use crate::secret::Secret;
 use crate::server::ServerError;
 use crate::stats::{self, UpstreamSnapshot};
+
+/// The settings of the node that concern server connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerSettings {
+    pub idle_timeout: Duration,
+    pub lifetime: Duration,
+    pub connect_timeout: Duration,
+    /// Of connections opened from now on.
+    pub prepared_cache_size: usize,
+}
+
+impl From<&NodeConfig> for ServerSettings {
+    fn from(node: &NodeConfig) -> Self {
+        Self {
+            idle_timeout: node.server_idle_timeout,
+            lifetime: node.server_lifetime,
+            connect_timeout: node.connect_timeout,
+            prepared_cache_size: node.prepared_cache_size,
+        }
+    }
+}
 
 /// Opens server connections. The production implementation wraps `ServerConn::connect`.
 pub trait Connector: Send + Sync + 'static {
@@ -66,12 +95,13 @@ pub trait Connector: Send + Sync + 'static {
         0
     }
 
-    /// Opens a connection for `pool`, one of the pools of `config`. The caller passes what is in force at that moment:
-    /// an implementation keeps no configuration of its own.
+    /// Opens a connection for `pool` to `upstream`. The caller passes what is in force at that moment, except that
+    /// `upstream_max` can be an earlier one: an implementation keeps no configuration of its own.
     fn connect(
         &self,
-        config: &Config,
+        upstream: &Upstream,
         pool: &PoolConfig,
+        settings: ServerSettings,
     ) -> impl Future<Output = Result<Self::Conn, ServerError>> + Send;
 }
 
@@ -156,6 +186,13 @@ struct Load {
     paused: bool,
 }
 
+/// A checkout in the queue.
+struct Waiter<T> {
+    /// The checkout's, from [`Pool::tickets`].
+    ticket: u64,
+    tx: oneshot::Sender<Grant<T>>,
+}
+
 struct PoolState<T> {
     /// The seat's. Ascending in [`UpstreamState::pools`].
     id: u64,
@@ -164,7 +201,8 @@ struct PoolState<T> {
     total: usize,
     /// Oldest first; reuse pops the newest (LIFO) so surplus connections age out. All of the present epoch.
     idle: Vec<Entry<T>>,
-    waiters: VecDeque<oneshot::Sender<Grant<T>>>,
+    /// By ascending ticket, so in the order the checkouts began.
+    waiters: VecDeque<Waiter<T>>,
     reaper: bool,
     epoch: u64,
     /// Nobody is served and nothing is kept idle.
@@ -282,15 +320,24 @@ impl<T> UpstreamState<T> {
 
     fn has_live_waiter(&mut self, pool: usize) -> bool {
         let w = &mut self.pools[pool].waiters;
-        while w.front().is_some_and(|tx| tx.is_closed()) {
+        while w.front().is_some_and(|w| w.tx.is_closed()) {
             w.pop_front();
         }
         !w.is_empty()
     }
 
+    /// Queues a checkout in the place its ticket gives it: at the end, unless it had been served already.
+    fn enqueue(&mut self, pool: usize, ticket: u64) -> oneshot::Receiver<Grant<T>> {
+        let (tx, rx) = oneshot::channel();
+        let waiters = &mut self.pools[pool].waiters;
+        let at = waiters.partition_point(|w| w.ticket < ticket);
+        waiters.insert(at, Waiter { ticket, tx });
+        rx
+    }
+
     /// Give a connection to the first live waiter of the pool (FIFO); hands it back if nobody is waiting.
     fn hand_conn(&mut self, pool: usize, mut entry: Entry<T>) -> Option<Entry<T>> {
-        while let Some(tx) = self.pools[pool].waiters.pop_front() {
+        while let Some(Waiter { tx, .. }) = self.pools[pool].waiters.pop_front() {
             match tx.send(Grant::Conn(entry, self.seat(pool))) {
                 Ok(()) => return None,
                 Err(Grant::Conn(e, _)) => entry = e,
@@ -451,8 +498,8 @@ impl<T> UpstreamState<T> {
                     continue;
                 }
                 while self.has_live_waiter(p) {
-                    let tx = self.pools[p].waiters.pop_front().expect("live waiter");
-                    if tx.send(Grant::Slot(self.seat(p))).is_ok() {
+                    let first = self.pools[p].waiters.pop_front().expect("live waiter");
+                    if first.tx.send(Grant::Slot(self.seat(p))).is_ok() {
                         self.take_budget(p);
                         continue 'outer;
                     }
@@ -472,6 +519,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The configuration in force, its pools and the budget of each upstream. [`Self::apply`] puts another in force.
 pub struct Registry<C: Connector> {
     connector: Arc<C>,
+    /// Shared with the pools.
+    settings: Arc<watch::Sender<ServerSettings>>,
     current: RwLock<Arc<Current<C>>>,
     /// Held by the one apply that may be at work.
     applying: tokio::sync::Mutex<()>,
@@ -480,12 +529,48 @@ pub struct Registry<C: Connector> {
 struct Current<C: Connector> {
     config: Arc<Config>,
     pools: BTreeMap<PoolKey, Arc<Pool<C>>>,
-    upstreams: BTreeMap<String, Shared<C::Conn>>,
+    upstreams: BTreeMap<String, Place<C::Conn>>,
     /// Removed pools, each alive as long as one of its clients is.
     former_pools: Vec<Weak<Pool<C>>>,
     /// Removed upstreams, each alive as long as a connection is counted in it: if the name comes back meanwhile, so
     /// does what is open.
     former_upstreams: BTreeMap<String, Weak<Mutex<UpstreamState<C::Conn>>>>,
+}
+
+/// An upstream, for the pools that point at it.
+struct Place<T> {
+    books: Shared<T>,
+    /// Where it is. Replaced only when that changes, so its `upstream_max` may be out of date: the books have the one in
+    /// force.
+    target: Arc<Upstream>,
+}
+
+impl<T> Clone for Place<T> {
+    fn clone(&self) -> Self {
+        Self {
+            books: self.books.clone(),
+            target: self.target.clone(),
+        }
+    }
+}
+
+impl<T> Place<T> {
+    fn new(upstream: &Upstream) -> Self {
+        Self {
+            books: UpstreamState::new(upstream.upstream_max),
+            target: Arc::new(upstream.clone()),
+        }
+    }
+}
+
+/// The books that an apply changed and has to settle, each once.
+struct Unsettled<T>(HashMap<*const Mutex<UpstreamState<T>>, Shared<T>>);
+
+impl<T> Unsettled<T> {
+    fn add(&mut self, books: &Shared<T>) {
+        let entry = self.0.entry(Arc::as_ptr(books));
+        entry.or_insert_with(|| books.clone());
+    }
 }
 
 type Verifiers = HashMap<PoolKey, Arc<ScramVerifier>>;
@@ -508,11 +593,12 @@ impl<C: Connector> Registry<C> {
         config.validate()?;
         let config = Arc::new(config.clone());
         let connector = Arc::new(connector);
+        let settings = Arc::new(watch::Sender::new(ServerSettings::from(&config.node)));
         let verifiers = derive_verifiers(&config, |_| true);
         let upstreams: BTreeMap<_, _> = config
             .upstreams
             .iter()
-            .map(|(name, u)| (name.clone(), UpstreamState::new(u.upstream_max)))
+            .map(|(name, u)| (name.clone(), Place::new(u)))
             .collect();
         let pools = config
             .pools
@@ -520,13 +606,22 @@ impl<C: Connector> Registry<C> {
             .map(|p| {
                 let counters = Arc::new(stats::Pool::new(p.key.clone()));
                 let verifier = verifiers[&p.key].clone();
-                let upstream = &upstreams[&p.upstream];
-                let pool = Pool::new(&connector, &config, p, verifier, upstream, counters);
+                let place = &upstreams[&p.upstream];
+                let pool = Pool::new(
+                    &connector,
+                    &settings,
+                    p,
+                    verifier,
+                    place,
+                    counters,
+                    Vec::new(),
+                );
                 (p.key.clone(), pool)
             })
             .collect();
         Ok(Self {
             connector,
+            settings,
             current: RwLock::new(Arc::new(Current {
                 config,
                 pools,
@@ -569,9 +664,9 @@ impl<C: Connector> Registry<C> {
         self.current()
             .upstreams
             .iter()
-            .map(|(name, shared)| {
+            .map(|(name, place)| {
                 let (servers, upstream_max) = {
-                    let st = lock(shared);
+                    let st = lock(&place.books);
                     (st.used, st.max)
                 };
                 UpstreamSnapshot {
@@ -590,7 +685,9 @@ impl<C: Connector> Registry<C> {
     ///   password at once. Connections in use are closed when they are returned.
     /// - Connections beyond a smaller `pool_size` or `upstream_max` are closed as they are returned, idle ones now;
     ///   room made by a larger one goes to waiters now.
-    /// - The settings of the node are read from [`Self::config`] each time they are needed.
+    /// - The settings of the node are read each time they are needed. `prepared_cache_size` is needed when a connection
+    ///   is opened: those that are open keep theirs.
+    /// - A pool that did not change is not touched, except that it takes its part in the budget as that is shared anew.
     ///
     /// What `diff.restart_required` names stays as it is, in [`Self::config`] too. A `new` that is not valid is
     /// refused and changes nothing. Applies run one after the other: if another came in since `diff` was taken, what is
@@ -605,7 +702,7 @@ impl<C: Connector> Registry<C> {
         let config = new.keeping(&running, &diff.restart_required);
 
         let changed: HashMap<PoolKey, PoolChange> = diff.changed.iter().cloned().collect();
-        let mut asked: Vec<PoolKey> = diff.added.clone();
+        let mut asked: HashSet<PoolKey> = diff.added.iter().cloned().collect();
         asked.extend(
             changed
                 .iter()
@@ -634,12 +731,18 @@ impl<C: Connector> Registry<C> {
         mut verifiers: Verifiers,
     ) {
         let old = self.current();
+        let settings = ServerSettings::from(&config.node);
+        // Wakes the reapers.
+        self.settings
+            .send_if_modified(|s| std::mem::replace(s, settings) != settings);
+        let mut unsettled = Unsettled(HashMap::new());
 
-        // First, so that what they give back is there for the others.
         let mut former_pools = old.former_pools.clone();
         for key in &diff.removed {
             if let Some(pool) = old.pools.get(key) {
-                pool.retire();
+                if let Some(books) = pool.withdraw() {
+                    unsettled.add(&books);
+                }
                 former_pools.push(Arc::downgrade(pool));
             }
         }
@@ -647,56 +750,84 @@ impl<C: Connector> Registry<C> {
 
         let mut upstreams = BTreeMap::new();
         for (name, upstream) in &config.upstreams {
-            let known = old.upstreams.get(name).cloned().or_else(|| {
-                let former = old.former_upstreams.get(name)?;
-                former.upgrade()
-            });
-            let shared = match known {
-                Some(shared) => {
-                    let surplus = {
-                        let mut st = lock(&shared);
-                        st.max = upstream.upstream_max;
-                        st.settle()
-                    };
-                    close_all::<C>(surplus);
-                    shared
+            let place = match old.upstreams.get(name) {
+                Some(known) if known.target.target() == upstream.target() => known.clone(),
+                Some(known) => Place {
+                    books: known.books.clone(),
+                    target: Arc::new(upstream.clone()),
+                },
+                None => {
+                    let mut place = Place::new(upstream);
+                    let former = old.former_upstreams.get(name);
+                    if let Some(books) = former.and_then(Weak::upgrade) {
+                        place.books = books;
+                    }
+                    place
                 }
-                None => UpstreamState::new(upstream.upstream_max),
             };
-            upstreams.insert(name.clone(), shared);
+            let max = std::mem::replace(&mut lock(&place.books).max, upstream.upstream_max);
+            if max != upstream.upstream_max {
+                unsettled.add(&place.books);
+            }
+            upstreams.insert(name.clone(), place);
+        }
+
+        // Of the pools that come back, those they were before.
+        let added: HashSet<&PoolKey> = diff.added.iter().collect();
+        let mut predecessors: HashMap<PoolKey, Vec<Arc<Pool<C>>>> = HashMap::new();
+        if !added.is_empty() {
+            for pool in former_pools.iter().filter_map(Weak::upgrade) {
+                if added.contains(&pool.key) {
+                    let key = pool.key.clone();
+                    predecessors.entry(key).or_default().push(pool);
+                }
+            }
         }
 
         let mut pools = BTreeMap::new();
         for p in &config.pools {
-            let upstream = &upstreams[&p.upstream];
-            let verifier = verifiers.remove(&p.key);
-            let pool = match (old.pools.get(&p.key), verifier) {
-                (Some(pool), verifier) => {
-                    let change = changed.get(&p.key).copied().unwrap_or_default();
-                    pool.reconfigure(&config, p, verifier, upstream, change);
+            let place = &upstreams[&p.upstream];
+            let pool = match (old.pools.get(&p.key), changed.get(&p.key)) {
+                (Some(pool), None) => pool.clone(),
+                (Some(pool), Some(change)) => {
+                    let verifier = verifiers.remove(&p.key);
+                    pool.reconfigure(p, verifier, place, *change, &mut unsettled);
                     pool.clone()
                 }
-                (None, Some(verifier)) => {
+                (None, _) => {
+                    let verifier = verifiers.remove(&p.key);
+                    let verifier = verifier.expect("a pool that is new has a verifier");
+                    let former = predecessors.remove(&p.key).unwrap_or_default();
                     // A pool of this name that still has clients goes on in the same counters, so that a `_total` of
                     // this name never goes back.
-                    let former = former_pools.iter().filter_map(Weak::upgrade);
-                    let counters = former
-                        .filter(|f| f.key == p.key)
-                        .map(|f| f.counters.clone())
-                        .next()
-                        .unwrap_or_else(|| Arc::new(stats::Pool::new(p.key.clone())));
-                    Pool::new(&self.connector, &config, p, verifier, upstream, counters)
+                    let counters = former.first().map(|f| f.counters.clone());
+                    let counters =
+                        counters.unwrap_or_else(|| Arc::new(stats::Pool::new(p.key.clone())));
+                    let former = former.iter().map(|f| f.load.clone()).collect();
+                    Pool::new(
+                        &self.connector,
+                        &self.settings,
+                        p,
+                        verifier,
+                        place,
+                        counters,
+                        former,
+                    )
                 }
-                (None, None) => unreachable!("a pool that is new has a verifier"),
             };
             pools.insert(p.key.clone(), pool);
+        }
+
+        for books in unsettled.0.values() {
+            let closing = lock(books).settle();
+            close_all::<C>(closing);
         }
 
         let mut former_upstreams = old.former_upstreams.clone();
         former_upstreams.extend(
             old.upstreams
                 .iter()
-                .map(|(name, shared)| (name.clone(), Arc::downgrade(shared))),
+                .map(|(name, place)| (name.clone(), Arc::downgrade(&place.books))),
         );
         former_upstreams.retain(|name, u| u.strong_count() > 0 && !upstreams.contains_key(name));
 
@@ -756,8 +887,9 @@ struct Setup<T> {
     /// The pool was removed.
     retired: bool,
     seat: Seat<T>,
-    /// The configuration in force, for the upstream and the settings of the node.
-    config: Arc<Config>,
+    /// What to connect to (see [`Place::target`]).
+    upstream: Arc<Upstream>,
+    /// Without the password once the pool is retired.
     pool: Arc<PoolConfig>,
     /// What a client's login is checked against, derived from the password of `pool`.
     verifier: Arc<ScramVerifier>,
@@ -776,8 +908,11 @@ pub struct Pool<C: Connector> {
     /// Replaced only with the lock of the seat's upstream held; read with or without it.
     setup: watch::Sender<Arc<Setup<C::Conn>>>,
     load: Arc<watch::Sender<Load>>,
-    /// Tells the reaper that the idle timeouts changed.
-    timeouts_changed: Arc<Notify>,
+    /// Those of the removed pools of the same name that had clients when this one was added.
+    former: Vec<Arc<watch::Sender<Load>>>,
+    settings: Arc<watch::Sender<ServerSettings>>,
+    /// Numbers the checkouts in the order they begin.
+    tickets: AtomicU64,
     counters: Arc<stats::Pool>,
     /// The open connections, idle or checked out. Locked only to add one and for snapshots.
     servers: Mutex<Vec<Weak<stats::Server>>>,
@@ -865,19 +1000,20 @@ enum Opened<C: Connector> {
 impl<C: Connector> Pool<C> {
     fn new(
         connector: &Arc<C>,
-        config: &Arc<Config>,
+        settings: &Arc<watch::Sender<ServerSettings>>,
         pool: &PoolConfig,
         verifier: Arc<ScramVerifier>,
-        upstream: &Shared<C::Conn>,
+        place: &Place<C::Conn>,
         counters: Arc<stats::Pool>,
+        former: Vec<Arc<watch::Sender<Load>>>,
     ) -> Arc<Self> {
         let load = Arc::new(watch::Sender::new(Load::default()));
-        let seat = lock(upstream).join(PoolState::new(pool.pool_size, 0, load.clone()));
+        let seat = lock(&place.books).join(PoolState::new(pool.pool_size, 0, load.clone()));
         let setup = Setup {
             epoch: 0,
             retired: false,
             seat,
-            config: config.clone(),
+            upstream: place.target.clone(),
             pool: Arc::new(pool.clone()),
             verifier,
         };
@@ -886,7 +1022,9 @@ impl<C: Connector> Pool<C> {
             connector: connector.clone(),
             setup: watch::Sender::new(Arc::new(setup)),
             load,
-            timeouts_changed: Arc::default(),
+            former,
+            settings: settings.clone(),
+            tickets: AtomicU64::new(0),
             counters,
             servers: Mutex::default(),
             server_params: Mutex::default(),
@@ -901,7 +1039,11 @@ impl<C: Connector> Pool<C> {
         self.setup.borrow().clone()
     }
 
-    /// The pool's settings as they are now.
+    fn settings(&self) -> ServerSettings {
+        *self.settings.borrow()
+    }
+
+    /// The pool's settings as they are now; those of a removed pool have an empty password.
     pub fn config(&self) -> Arc<PoolConfig> {
         self.setup.borrow().pool.clone()
     }
@@ -944,7 +1086,7 @@ impl<C: Connector> Pool<C> {
             PoolStats {
                 idle: p.idle.len(),
                 active: p.load.borrow().units - p.idle.len(),
-                waiting: p.waiters.iter().filter(|tx| !tx.is_closed()).count(),
+                waiting: p.waiters.iter().filter(|w| !w.tx.is_closed()).count(),
             }
         })
         .unwrap_or_else(|| PoolStats {
@@ -986,16 +1128,13 @@ impl<C: Connector> Pool<C> {
     }
 
     /// Records the parameters the server reported on a connection opened in `epoch` at `created_at`, unless they are
-    /// known from a newer one or the pool has another password or target by now.
+    /// known from a newer one.
     pub(crate) fn note_params(
         &self,
         epoch: u64,
         created_at: std::time::Instant,
         params: impl FnOnce() -> Vec<(String, String)>,
     ) {
-        if self.setup.borrow().epoch != epoch {
-            return;
-        }
         let mut known = lock(&self.server_params);
         if known
             .as_ref()
@@ -1009,12 +1148,13 @@ impl<C: Connector> Pool<C> {
         }
     }
 
-    /// The parameters last recorded, if they are of the server the pool connects to now.
+    /// The parameters last recorded. After the password or the target changed they are those of before until the first
+    /// new connection is checked out, so that a login needs no connection then, which a paused or saturated pool could
+    /// not give it. A client told a value that is out of date is told the right one when it checks a connection out,
+    /// before anything of its own runs there.
     pub(crate) fn cached_params(&self) -> Option<Vec<(String, String)>> {
-        let epoch = self.setup.borrow().epoch;
         let known = lock(&self.server_params);
-        let known = known.as_ref().filter(|k| k.epoch == epoch)?;
-        Some(known.params.clone())
+        known.as_ref().map(|k| k.params.clone())
     }
 
     /// Takes an idle connection, opens one if the pool and the upstream have room, or queues (FIFO). An idle
@@ -1026,7 +1166,7 @@ impl<C: Connector> Pool<C> {
     /// returned. Safe to drop at any await point.
     ///
     /// If the pool's password or target changes meanwhile, a connection of before is not returned: the checkout goes on
-    /// with the new ones, ahead of the queue. If the pool is removed it ends with `Removed` at once.
+    /// with the new ones, in the place in the queue that it had. If the pool is removed it ends with `Removed` at once.
     pub async fn checkout(self: &Arc<Self>, wait: Duration) -> Result<Checkout<C>, CheckoutError> {
         self.checkout_from(Instant::now(), wait).await
     }
@@ -1049,7 +1189,8 @@ impl<C: Connector> Pool<C> {
 
     /// The checkout itself.
     async fn take(self: &Arc<Self>, deadline: Instant) -> Result<Checkout<C>, CheckoutError> {
-        let mut step = self.next_step();
+        let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
+        let mut step = self.next_step(ticket);
         loop {
             let slot = match step {
                 Step::Removed => return Err(CheckoutError::Removed),
@@ -1060,7 +1201,7 @@ impl<C: Connector> Pool<C> {
                         return Ok(conn);
                     }
                     conn.discard();
-                    step = self.next_step();
+                    step = self.next_step(ticket);
                     continue;
                 }
                 Step::Open(seat) => SlotGuard::new(self, seat),
@@ -1079,7 +1220,7 @@ impl<C: Connector> Pool<C> {
                         // The pool changed after this was sent.
                         Grant::Conn(e, seat) => {
                             C::close(e.conn);
-                            step = self.queue_again(SlotGuard::new(self, seat));
+                            step = self.queue_again(SlotGuard::new(self, seat), ticket);
                             continue;
                         }
                         Grant::Slot(seat) => SlotGuard::new(self, seat),
@@ -1088,7 +1229,7 @@ impl<C: Connector> Pool<C> {
             };
             match self.open(slot, deadline).await? {
                 Opened::Conn(conn) => return Ok(conn),
-                Opened::Superseded(slot) => step = self.queue_again(slot),
+                Opened::Superseded(slot) => step = self.queue_again(slot, ticket),
             }
         }
     }
@@ -1114,7 +1255,8 @@ impl<C: Connector> Pool<C> {
         let superseded = async {
             let _ = changes.wait_for(|s| s.epoch != setup.epoch).await;
         };
-        let connect = self.connector.connect(&setup.config, &setup.pool);
+        let connector = &self.connector;
+        let connect = connector.connect(&setup.upstream, &setup.pool, self.settings());
         let opened = tokio::select! {
             biased;
             _ = superseded => return Ok(Opened::Superseded(slot)),
@@ -1151,13 +1293,14 @@ impl<C: Connector> Pool<C> {
     }
 
     /// What a checkout does next: use an idle connection, open one in the slot it was given, or wait in the queue.
-    fn next_step(&self) -> Step<C::Conn> {
+    fn next_step(&self, ticket: u64) -> Step<C::Conn> {
+        let settings = self.settings();
         let mut closing = Vec::new();
-        let step = self.with_books(|st, i, setup| {
+        let step = self.with_books(|st, i, _| {
             let now = Instant::now();
             let mut found = None;
             while let Some(e) = st.pools[i].idle.pop() {
-                if is_expired(&setup.config, &e, now) {
+                if is_expired(settings, &e, now) {
                     st.free_one(i);
                     closing.push(e);
                 } else {
@@ -1176,9 +1319,8 @@ impl<C: Connector> Pool<C> {
                 st.take_budget(i);
                 Step::Open(st.seat(i))
             } else {
-                let (tx, rx) = oneshot::channel();
-                st.pools[i].waiters.retain(|w| !w.is_closed());
-                st.pools[i].waiters.push_back(tx);
+                st.pools[i].waiters.retain(|w| !w.tx.is_closed());
+                let rx = st.enqueue(i, ticket);
                 // If only the upstream budget limits us, idle connections of pools above their share must not make
                 // us wait.
                 closing.extend(st.rebalance());
@@ -1189,18 +1331,17 @@ impl<C: Connector> Pool<C> {
         step.unwrap_or(Step::Removed)
     }
 
-    /// Gives up `slot`, whose connection cannot be used because the pool changed, and queues again: first, as the
-    /// checkout had been served already.
-    fn queue_again(&self, slot: SlotGuard<C>) -> Step<C::Conn> {
-        let (tx, rx) = oneshot::channel();
-        let evicted = self.with_books(|st, i, _| {
-            st.pools[i].waiters.push_front(tx);
-            st.redistribute()
+    /// Gives up `slot`, whose connection cannot be used because the pool changed, and queues again: ahead of
+    /// those that began after this checkout.
+    fn queue_again(&self, slot: SlotGuard<C>, ticket: u64) -> Step<C::Conn> {
+        let queued = self.with_books(|st, i, _| {
+            let rx = st.enqueue(i, ticket);
+            (rx, st.redistribute())
         });
         // After queueing, so that a unit that goes back to this pool finds this checkout.
         drop(slot);
-        match evicted {
-            Some(evicted) => {
+        match queued {
+            Some((rx, evicted)) => {
                 close_all::<C>(evicted);
                 Step::Wait(rx)
             }
@@ -1246,7 +1387,7 @@ impl<C: Connector> Pool<C> {
             return;
         }
         entry.server.has_statements(C::statements(&entry.conn));
-        let lifetime = self.setup.borrow().config.node.server_lifetime;
+        let lifetime = self.settings().lifetime;
         let mut closing = Vec::new();
         let mut start_reaper = false;
         {
@@ -1285,7 +1426,7 @@ impl<C: Connector> Pool<C> {
         let weak = Arc::downgrade(self);
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
-                rt.spawn(reap(weak, self.timeouts_changed.clone()));
+                rt.spawn(reap(weak, self.settings.subscribe()));
             }
             Err(_) => {
                 self.with_books(|st, i, _| st.pools[i].reaper = false);
@@ -1297,11 +1438,12 @@ impl<C: Connector> Pool<C> {
     /// no idle connection is left.
     fn sweep(&self) -> Option<Instant> {
         let now = Instant::now();
+        let settings = self.settings();
         let mut closing = Vec::new();
-        let next = self.with_books(|st, i, setup| {
+        let next = self.with_books(|st, i, _| {
             let mut keep = Vec::new();
             for e in std::mem::take(&mut st.pools[i].idle) {
-                if is_expired(&setup.config, &e, now) {
+                if is_expired(settings, &e, now) {
                     st.free_one(i);
                     closing.push(e);
                 } else {
@@ -1313,7 +1455,7 @@ impl<C: Connector> Pool<C> {
                 closing.extend(st.redistribute());
             }
             let idle = st.pools[i].idle.iter();
-            let next = idle.map(|e| expiry(&setup.config, e)).min();
+            let next = idle.map(|e| expiry(settings, e)).min();
             if next.is_none() {
                 st.pools[i].reaper = false;
             }
@@ -1323,17 +1465,18 @@ impl<C: Connector> Pool<C> {
         next.flatten()
     }
 
-    /// Puts `pool` of `config` in force, `change` being what differs from before. Called by one apply at a time.
+    /// Puts `pool` in force, which points at `place`, `change` being what differs from before. Called by one apply at a
+    /// time, which settles the books this adds to `unsettled` when it is done with all pools.
     fn reconfigure(
         &self,
-        config: &Arc<Config>,
         pool: &PoolConfig,
         verifier: Option<Arc<ScramVerifier>>,
-        upstream: &Shared<C::Conn>,
+        place: &Place<C::Conn>,
         change: PoolChange,
+        unsettled: &mut Unsettled<C::Conn>,
     ) {
         let old = self.setup();
-        let moves = !Arc::ptr_eq(&old.seat.upstream, upstream);
+        let moves = !Arc::ptr_eq(&old.seat.upstream, &place.books);
         let superseded = change.password || change.target || moves;
         let epoch = old.epoch + u64::from(superseded);
         let mut closing = Vec::new();
@@ -1347,7 +1490,7 @@ impl<C: Connector> Pool<C> {
             }
             // The only place that locks the books of two upstreams, and by one apply at a time. Both stay locked until
             // the pool's setup says where it is.
-            let mut there = moves.then(|| lock(upstream));
+            let mut there = moves.then(|| lock(&place.books));
             let seat = match &mut there {
                 None => {
                     st.pools[i].size = pool.pool_size;
@@ -1367,27 +1510,23 @@ impl<C: Connector> Pool<C> {
                 epoch,
                 retired: false,
                 seat,
-                config: config.clone(),
+                upstream: place.target.clone(),
                 pool: Arc::new(pool.clone()),
                 verifier: verifier.unwrap_or_else(|| old.verifier.clone()),
             }));
-            if let Some(there) = &mut there {
-                closing.extend(there.settle());
-            }
-            closing.extend(st.settle());
             st.leave(i);
         }
         close_all::<C>(closing);
-        let timeouts = |c: &Config| (c.node.server_idle_timeout, c.node.server_lifetime);
-        if timeouts(&old.config) != timeouts(config) {
-            self.timeouts_changed.notify_one();
-        }
+        unsettled.add(&old.seat.upstream);
+        unsettled.add(&place.books);
     }
 
     /// Stops serving: checkouts wait in the queue (and time out there as any), idle connections are closed, and so are
-    /// the others when they are returned. Ends when none is open, not even one being opened for a checkout from before,
-    /// so that the upstream can be restarted or replaced; or when the pool is resumed meanwhile. Does nothing until it
-    /// is awaited; if it is dropped then, the pool stays paused.
+    /// the others when they are returned. Ends when no connection of this (database, user) is open, not even one being
+    /// opened for a checkout from before, so that the upstream can be restarted or replaced; or when the pool is
+    /// resumed meanwhile. If the pool was removed and added again, what its former self still has out counts. A pool that
+    /// is removed serves nobody anyway: this then only waits for its connections. Does nothing until it is awaited; if
+    /// it is dropped then, the pool stays paused.
     pub async fn pause(&self) {
         let evicted = self.with_books(|st, i, _| {
             if st.pools[i].paused {
@@ -1399,12 +1538,27 @@ impl<C: Connector> Pool<C> {
             evicted.extend(st.redistribute());
             Some(evicted)
         });
+        let retired = evicted.is_none();
         if let Some(Some(evicted)) = evicted {
             close_all::<C>(evicted);
             log::event(Level::Info, "pool_paused", &pool_fields(&self.key));
         }
-        let mut load = self.load.subscribe();
-        let _ = load.wait_for(|l| l.units == 0 || !l.paused).await;
+        // One after the other: what is closed stays closed, as long as nobody resumes.
+        let closed = async {
+            for load in std::iter::once(&self.load).chain(&self.former) {
+                let _ = load.subscribe().wait_for(|l| l.units == 0).await;
+            }
+        };
+        let resumed = async {
+            if retired {
+                std::future::pending::<()>().await;
+            }
+            let _ = self.load.subscribe().wait_for(|l| !l.paused).await;
+        };
+        tokio::select! {
+            _ = closed => {}
+            _ = resumed => {}
+        }
     }
 
     /// Ends a pause: the queue is served in order.
@@ -1426,28 +1580,40 @@ impl<C: Connector> Pool<C> {
     /// Ends the pool for good: checkouts, those waiting included, fail with `Removed`, idle connections are closed and
     /// the others when they are returned.
     pub fn retire(&self) {
+        if let Some(books) = self.withdraw() {
+            let closing = lock(&books).settle();
+            close_all::<C>(closing);
+        }
+    }
+
+    /// [`Self::retire`] without settling the books it leaves, which it returns. `None`: it was retired already.
+    fn withdraw(&self) -> Option<Shared<C::Conn>> {
         let retired = self.with_books(|st, i, setup| {
-            let mut evicted = st.evict_all(i);
+            let evicted = st.evict_all(i);
             st.pools[i].closed = true;
             let waiters = std::mem::take(&mut st.pools[i].waiters);
+            // Its clients can keep the pool for long, but no one can log in to it any more.
+            let pool = PoolConfig {
+                password: Secret::new(String::new()),
+                ..PoolConfig::clone(&setup.pool)
+            };
             self.setup.send_replace(Arc::new(Setup {
                 epoch: st.pools[i].epoch + 1,
                 retired: true,
                 seat: setup.seat.clone(),
-                config: setup.config.clone(),
-                pool: setup.pool.clone(),
+                upstream: setup.upstream.clone(),
+                pool: Arc::new(pool),
                 verifier: setup.verifier.clone(),
             }));
-            evicted.extend(st.redistribute());
             st.leave(i);
-            (evicted, waiters)
+            (evicted, waiters, setup.seat.upstream.clone())
         });
-        if let Some((evicted, waiters)) = retired {
-            // Wakes them.
-            drop(waiters);
-            close_all::<C>(evicted);
-            log::event(Level::Info, "pool_removed", &pool_fields(&self.key));
-        }
+        let (evicted, waiters, books) = retired?;
+        // Wakes them.
+        drop(waiters);
+        close_all::<C>(evicted);
+        log::event(Level::Info, "pool_removed", &pool_fields(&self.key));
+        Some(books)
     }
 
     /// (used budget, sum of the totals of all pools of the upstream)
@@ -1471,18 +1637,19 @@ impl<C: Connector> Pool<C> {
 }
 
 /// When an idle connection is to be closed.
-fn expiry<T>(config: &Config, e: &Entry<T>) -> Instant {
-    let node = &config.node;
-    (e.released + node.server_idle_timeout).min(e.created + node.server_lifetime)
+fn expiry<T>(settings: ServerSettings, e: &Entry<T>) -> Instant {
+    (e.released + settings.idle_timeout).min(e.created + settings.lifetime)
 }
 
-fn is_expired<T>(config: &Config, e: &Entry<T>, now: Instant) -> bool {
-    expiry(config, e) <= now
+fn is_expired<T>(settings: ServerSettings, e: &Entry<T>, now: Instant) -> bool {
+    expiry(settings, e) <= now
 }
 
 /// Holds only a weak reference between wake-ups, so it never keeps a pool alive.
-async fn reap<C: Connector>(pool: Weak<Pool<C>>, timeouts_changed: Arc<Notify>) {
+async fn reap<C: Connector>(pool: Weak<Pool<C>>, mut settings: watch::Receiver<ServerSettings>) {
     loop {
+        // Before the sweep reads them, so that no change is missed.
+        settings.borrow_and_update();
         let next = match pool.upgrade() {
             Some(p) => p.sweep(),
             None => return,
@@ -1490,7 +1657,7 @@ async fn reap<C: Connector>(pool: Weak<Pool<C>>, timeouts_changed: Arc<Notify>) 
         let Some(at) = next else { return };
         tokio::select! {
             _ = tokio::time::sleep_until(at) => {}
-            _ = timeouts_changed.notified() => {}
+            _ = settings.changed() => {}
         }
     }
 }
@@ -1587,6 +1754,7 @@ mod tests {
         key: PoolKey,
         /// `host/database/password`
         opened_with: String,
+        cache_size: usize,
         drops: Arc<AtomicUsize>,
         a_drops: Arc<AtomicUsize>,
         dead: Arc<Mutex<Vec<usize>>>,
@@ -1627,8 +1795,9 @@ mod tests {
         }
         async fn connect(
             &self,
-            config: &Config,
+            upstream: &Upstream,
             pool: &PoolConfig,
+            settings: ServerSettings,
         ) -> Result<FakeConn, ServerError> {
             if let Some(g) = &self.gate {
                 g.notified().await;
@@ -1644,9 +1813,10 @@ mod tests {
             Ok(FakeConn {
                 id,
                 key: pool.key.clone(),
+                cache_size: settings.prepared_cache_size,
                 opened_with: format!(
                     "{}/{}/{}",
-                    config.upstreams[&pool.upstream].host,
+                    upstream.host,
                     pool.upstream_database,
                     pool.password.expose()
                 ),
@@ -2228,6 +2398,10 @@ mod tests {
         no_churn(&["a", "b", "c"], 8, 2, &[4, 2, 2]).await;
     }
 
+    fn waiter<T>(ticket: u64, tx: oneshot::Sender<Grant<T>>) -> Waiter<T> {
+        Waiter { ticket, tx }
+    }
+
     fn load_of(units: usize) -> Arc<watch::Sender<Load>> {
         let paused = false;
         Arc::new(watch::Sender::new(Load { units, paused }))
@@ -2245,8 +2419,8 @@ mod tests {
         let books = UpstreamState::new(2);
         let mut st = lock(&books);
         // A holds 2 (over its share of 1) and has a waiter; B holds none and waits.
-        st.join(pool(2, VecDeque::from([a_tx])));
-        st.join(pool(0, VecDeque::from([b_tx])));
+        st.join(pool(2, VecDeque::from([waiter(0, a_tx)])));
+        st.join(pool(0, VecDeque::from([waiter(0, b_tx)])));
         st.used = 2;
         assert!(st.should_yield(0));
         drop(b_rx); // the starved waiter is cancelled between the check and the hand-off
@@ -2713,7 +2887,11 @@ mod tests {
             waiters,
             ..PoolState::new(8, 0, load_of(total))
         };
-        let (txs, mut rxs): (VecDeque<_>, Vec<_>) = (0..6).map(|_| oneshot::channel()).unzip();
+        let queued = |n| {
+            let (tx, rx) = oneshot::channel();
+            (waiter(n, tx), rx)
+        };
+        let (txs, mut rxs): (VecDeque<_>, Vec<_>) = (0..6).map(queued).unzip();
         let books = UpstreamState::new(8);
         let mut st = lock(&books);
         st.join(pool(8, 8, VecDeque::new()));
@@ -3281,6 +3459,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn connections_opened_after_a_change_have_the_new_cache_size() {
+        let (reg, _fake) = setup(&[("a", 2)], 2);
+        let a = reg.pool(&key("a")).unwrap();
+        let open = a.checkout(W).await.unwrap();
+        apply(&reg, |c| c.node.prepared_cache_size = 7).await;
+        let new = a.checkout(W).await.unwrap();
+        assert_eq!((open.cache_size, new.cache_size), (200, 7));
+        let id = open.id;
+        open.release();
+        assert_eq!(a.checkout(W).await.unwrap().id, id, "still in use");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_invalid_configuration_changes_nothing() {
         let (reg, fake) = setup(&[("a", 2)], 2);
         let a = reg.pool(&key("a")).unwrap();
@@ -3329,6 +3520,141 @@ mod tests {
         assert!(x.is_none(), "the second does not have it");
         assert!(reg.pool(&key("y")).is_some());
         assert!(Arc::ptr_eq(&a, &reg.pool(&key("a")).unwrap()));
+    }
+
+    /// Checkouts whose connects are given up go back to where they were: in the order they came, ahead of those that
+    /// have waited all along. Each is one wait and no failed connect.
+    #[tokio::test(start_paused = true)]
+    async fn superseded_checkouts_keep_their_order() {
+        let (reg, fake) = setup(&[("a", 3)], 3);
+        let a = reg.pool(&key("a")).unwrap();
+        fake.delay_ms.store(20_000, SeqCst);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut checkouts = Vec::new();
+        for n in 0..5 {
+            let (a, order) = (a.clone(), order.clone());
+            checkouts.push(tokio::spawn(async move {
+                let c = a.checkout(W).await.unwrap();
+                order.lock().unwrap().push(n);
+                yield_now().await;
+                c.release();
+            }));
+            settle().await;
+        }
+        assert_eq!(a.stats(), stats(0, 3, 2));
+        fake.delay_ms.store(0, SeqCst);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        apply(&reg, |c| {
+            retarget(c);
+            c.pools[0].pool_size = 1;
+        })
+        .await;
+        for c in checkouts {
+            c.await.unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3, 4]);
+        let counters = a.counters();
+        let wait = counters.wait.snapshot();
+        assert_eq!((wait.count, wait.sum_seconds), (5, 5.0));
+        let connects = counters.server_connects.get();
+        assert_eq!((connects, counters.server_connect_errors.get()), (1, 0));
+        assert_books(&fake, &a);
+    }
+
+    /// A pause is over when no connection of the (database, user) is out, whichever pool of that name opened it.
+    #[tokio::test(start_paused = true)]
+    async fn pause_waits_for_the_connections_of_the_pool_it_replaced() {
+        let (reg, fake) = setup(&[("a", 2), ("b", 1)], 4);
+        let first = reg.pool(&key("a")).unwrap();
+        let old = first.checkout(W).await.unwrap();
+        let whole = reg.config();
+        let mut held = vec![old];
+        // Twice, so that there are two of them.
+        for _ in 0..2 {
+            apply(&reg, |c| c.pools.retain(|p| p.key != key("a"))).await;
+            apply(&reg, |c| *c = Config::clone(&whole)).await;
+            let again = reg.pool(&key("a")).unwrap();
+            held.push(again.checkout(W).await.unwrap());
+        }
+        let now = reg.pool(&key("a")).unwrap();
+        let pause = |pool: &Arc<Pool<Fake>>| {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.pause().await })
+        };
+        // The removed one, asked itself, waits for its own.
+        let retired = pause(&first);
+        let paused = pause(&now);
+        settle().await;
+        held.pop().unwrap().release();
+        settle().await;
+        assert_eq!(now.stats(), stats(0, 0, 0));
+        assert!(!paused.is_finished() && !retired.is_finished());
+        held.pop().unwrap().release();
+        settle().await;
+        assert!(!paused.is_finished() && !retired.is_finished());
+        held.pop().unwrap().release();
+        paused.await.unwrap();
+        retired.await.unwrap();
+        assert_eq!(fake.live(), 0);
+
+        // A resume ends that wait too.
+        now.resume();
+        let _held = now.checkout(W).await.unwrap();
+        apply(&reg, |c| c.pools.retain(|p| p.key != key("a"))).await;
+        apply(&reg, |c| *c = Config::clone(&whole)).await;
+        let now = reg.pool(&key("a")).unwrap();
+        assert!(!now.is_paused());
+        let paused = pause(&now);
+        settle().await;
+        assert!(!paused.is_finished());
+        now.resume();
+        paused.await.unwrap();
+    }
+
+    /// An apply leaves a pool that it does not change alone: not even its setup is replaced.
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_pool_is_not_touched() {
+        let (reg, fake) = setup(&[("a", 2), ("b", 2), ("full", 1)], 5);
+        let [a, b, full] = ["a", "b", "full"].map(|n| reg.pool(&key(n)).unwrap());
+        let (held, idle) = (a.checkout(W).await.unwrap(), a.checkout(W).await.unwrap());
+        let idle_id = idle.id;
+        idle.release();
+        b.checkout(W).await.unwrap().release();
+        let busy = full.checkout(W).await.unwrap();
+        let waiters = [spawn_checkout(&full), spawn_checkout(&full)];
+        settle().await;
+        let books = |pool: &Arc<Pool<Fake>>| {
+            let books = pool.with_books(|st, i, _| {
+                let p = &st.pools[i];
+                let idle: Vec<_> = p.idle.iter().map(|e| e.conn.id).collect();
+                (p.id, p.epoch, p.total, p.size, idle, p.waiters.len())
+            });
+            books.unwrap()
+        };
+        let before = [(a.setup(), books(&a)), (full.setup(), books(&full))];
+        assert_eq!(before[0].1.4, [idle_id]);
+        apply(&reg, |c| {
+            c.pools[1].password = Secret::new("new".into());
+            c.pools.push(pool_config("fresh", 1));
+        })
+        .await;
+        apply(&reg, |c| {
+            c.pools.pop();
+            c.node.query_wait_timeout = Duration::from_secs(1);
+        })
+        .await;
+        settle().await;
+        for (pool, (setup, was)) in [&a, &full].into_iter().zip(before) {
+            assert!(Arc::ptr_eq(&pool.setup(), &setup));
+            assert_eq!(books(pool), was);
+        }
+        assert_eq!(fake.closes.load(SeqCst), 1, "that of b");
+        assert!(waiters.iter().all(|w| !w.is_finished()));
+        drop((held, busy));
+        for w in waiters {
+            w.await.unwrap().unwrap().release();
+        }
+        assert_books(&fake, &a);
     }
 
     /// Everything at once, on several threads: every checkout ends, nobody gets a connection of another pool or of

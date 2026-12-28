@@ -160,6 +160,9 @@ pub struct PoolChange {
 pub struct NodeChange {
     /// The names of the settings, `upstream_max` if that of any upstream changed.
     pub settings: Vec<&'static str>,
+    /// Those that only server connections opened from now on have: `prepared_cache_size`. One that is open keeps the old
+    /// value until it is closed, at the latest at the end of its `server_lifetime`.
+    pub new_connections: Vec<&'static str>,
 }
 
 const LISTEN: &str = "node.listen";
@@ -314,7 +317,7 @@ impl Config {
         (
             &pool.upstream,
             &pool.upstream_database,
-            upstream.map(|u| (&u.host, u.port, &u.tls)),
+            upstream.map(Upstream::target),
         )
     }
 
@@ -367,10 +370,6 @@ impl Config {
             ("server_lifetime", a.server_lifetime != b.server_lifetime),
             ("connect_timeout", a.connect_timeout != b.connect_timeout),
             (
-                "prepared_cache_size",
-                a.prepared_cache_size != b.prepared_cache_size,
-            ),
-            (
                 "client_write_timeout",
                 a.client_write_timeout != b.client_write_timeout,
             ),
@@ -411,7 +410,14 @@ impl Config {
                 live(HTTP_LISTEN, status_page(self) != status_page(new)),
             ),
         ]);
-        NodeChange { settings }
+        let new_connections = names_of([(
+            "prepared_cache_size",
+            a.prepared_cache_size != b.prepared_cache_size,
+        )]);
+        NodeChange {
+            settings,
+            new_connections,
+        }
     }
 
     /// `self` with the sections of `restart` as `running` has them, each as a whole: a new password policy never meets
@@ -444,6 +450,13 @@ fn names_of<const N: usize>(items: [(&'static str, bool); N]) -> Vec<&'static st
         .into_iter()
         .filter_map(|(name, changed)| changed.then_some(name))
         .collect()
+}
+
+impl Upstream {
+    /// Everything that says where its connections go.
+    pub(crate) fn target(&self) -> (&str, u16, &UpstreamTls) {
+        (&self.host, self.port, &self.tls)
+    }
 }
 
 impl NodeConfig {
@@ -920,11 +933,13 @@ mod tests {
         let mut new = old.clone();
         new.node.query_wait_timeout = Duration::from_secs(1);
         new.node.client_idle_timeout = None;
+        new.node.prepared_cache_size = 7;
         new.upstreams.get_mut("main").unwrap().upstream_max = 11;
         assert_eq!(
             old.diff(&new).node.settings,
             ["query_wait_timeout", "client_idle_timeout", "upstream_max"]
         );
+        assert_eq!(old.diff(&new).node.new_connections, ["prepared_cache_size"]);
     }
 
     #[test]

@@ -720,15 +720,15 @@ where
         taken
     }
 
-    /// The ParameterStatus values to show a new client that sets none. If the pool has never connected, one connection
-    /// is checked out (and opened) to learn them, then released.
+    /// The ParameterStatus values to show a new client that sets none: the last ones known, which may be those of a
+    /// target the pool has left (see [`Pool::cached_params`]). If the pool has never connected, one connection is
+    /// checked out (and opened) to learn them, then released.
     async fn pool_params(&mut self) -> Result<Vec<(String, String)>, CheckoutError> {
         if let Some(p) = self.pool.cached_params() {
             return Ok(p);
         }
         let conn = self.take_connection().await?;
         note_params(&self.pool, &conn);
-        // Of this connection: what is recorded for the pool may be gone already, if its target changed.
         let params = reported(&conn);
         self.client.idle(conn.release());
         Ok(params)
@@ -3591,10 +3591,10 @@ mod tests {
         assert_eq!(new_cancels.load(Ordering::SeqCst), 0);
     }
 
-    /// Nothing the old server said is told to a client that logs in after the change, even before anyone connected to
-    /// the new one.
+    /// A login needs no connection to a new target: it is shown what the old one reported, and before anything of its
+    /// own runs, what differs.
     #[tokio::test]
-    async fn the_first_login_after_a_new_target_learns_from_the_new_server() {
+    async fn a_login_before_the_new_target_is_reached_is_corrected_at_its_first_statement() {
         let (shared, _) = named_setup("one").await;
         let (port, _) = named_server("two").await;
         login_with(&shared, "pw").await.unwrap();
@@ -3602,8 +3602,35 @@ mod tests {
             c.upstreams.get_mut("main").unwrap().port = port
         })
         .await;
+        let (mut c, messages) = login_with(&shared, "pw").await.unwrap();
+        assert_eq!(&messages[0].payload[..], b"server_version\0one\0");
+        assert_eq!(pool_now(&shared).server_connects_total, 1);
+        send(&mut c, b'Q', b"SELECT\0").await;
+        assert_eq!(&recv(&mut c).await.payload[..], b"server_version\0two\0");
+        assert_eq!(&recv(&mut c).await.payload[..], b"two\0");
+        // From then on the new server's are shown.
         let (_c, messages) = login_with(&shared, "pw").await.unwrap();
         assert_eq!(&messages[0].payload[..], b"server_version\0two\0");
+    }
+
+    /// Rotating a password, or moving a database, is what a pause is for: logins go on meanwhile.
+    #[tokio::test]
+    async fn a_paused_pool_accepts_logins_after_its_password_or_target_changed() {
+        let (shared, _) = named_setup("one").await;
+        login_with(&shared, "pw").await.unwrap();
+        let pool = shared.registry.pool(&shared.config().pools[0].key).unwrap();
+        pool.pause().await;
+        reconfigure(&shared, |c| c.pools[0].password = Secret::new("new".into())).await;
+        let within = Duration::from_secs(5);
+        let login = tokio::time::timeout(within, login_with(&shared, "new"));
+        let (mut c, _) = login.await.expect("before the resume").unwrap();
+        reconfigure(&shared, |c| c.pools[0].upstream_database = "d2".into()).await;
+        let login = tokio::time::timeout(within, login_with(&shared, "new"));
+        login.await.expect("before the resume").unwrap();
+        assert!(pool.is_paused());
+        assert_eq!(pool_now(&shared).server_connects_total, 1);
+        pool.resume();
+        assert_eq!(answer(&mut c, b"SELECT\0").await, ("one".into(), b'I'));
     }
 
     /// A client logged in before a setting changed obeys the new value at its next wait.
@@ -3665,5 +3692,28 @@ mod tests {
         .await
         .expect("the old configuration is dropped");
         assert_eq!(answer(&mut idle, b"SELECT\0").await.1, b'I');
+    }
+
+    /// Nor does a removed pool, though a client may stay in a transaction there: neither the configuration, with
+    /// everyone's passwords, nor its own password.
+    #[tokio::test]
+    async fn a_removed_pool_does_not_keep_the_configuration() {
+        let (shared, _) = named_setup("one").await;
+        let (mut busy, _) = login_with(&shared, "pw").await.unwrap();
+        assert_eq!(answer(&mut busy, b"BEGIN\0").await.1, b'T');
+        let key = shared.config().pools[0].key.clone();
+        let pool = shared.registry.pool(&key).unwrap();
+        let old = Arc::downgrade(&shared.config());
+        reconfigure(&shared, |c| c.pools.clear()).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while old.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the old configuration is dropped");
+        assert_eq!(pool.config().password.expose(), "");
+        assert_eq!(answer(&mut busy, b"COMMIT\0").await.1, b'I');
+        expect_removed(&mut busy).await;
     }
 }

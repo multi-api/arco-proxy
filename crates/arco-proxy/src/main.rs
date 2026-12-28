@@ -101,6 +101,8 @@ async fn run(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
     ];
     log::event(Level::Info, "config_loaded", &loaded);
     let listen = config.node.listen;
+    // From here on what is in force is `shared.config()`: this one would keep replaced passwords in memory.
+    drop(config);
     let listener = match TcpListener::bind(listen).await {
         Ok(listener) => listener,
         Err(e) => {
