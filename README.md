@@ -15,9 +15,10 @@ page) are built. Not there yet: AWS SSM Parameter Store as a configuration sourc
   server reports that the transaction is over; between transactions it holds nothing.
 - One pool per (database, user) pair. A server connection is opened for one pool and never serves another, so a
   client can never run a statement on another tenant's connection. This is tested by the isolation gate below.
-- `pool_size` limits each pool; `upstream_max` limits all pools of one PostgreSQL instance together, with a fair
-  queue between pools, so one busy tenant cannot starve the others. A full pool queues clients up to
-  `query_wait_timeout` (default 30 s) and then answers `53300`; it never closes or bans the pool.
+- `pool_size` limits each pool; `upstream_max` limits all pools of one PostgreSQL instance together and is shared
+  between them as connections are returned (see [Pools and limits](#pools-and-limits), which also says what one tenant
+  can still take from the others). A full pool queues clients up to `query_wait_timeout` (default 30 s) and then answers
+  `53300`; it never closes or bans the pool.
 - No server connection is kept while a pool is idle (they close after `server_idle_timeout`, default 60 s), and no
   keep-alive query is ever sent, so an Aurora cluster scaled to 0 ACU can pause.
 - Clients use the same database name, user and password they would use against PostgreSQL directly.
@@ -38,7 +39,8 @@ emulated prepares, transactions with nested savepoints, statement objects freed 
 `DEALLOCATE name` and `DEALLOCATE ALL` sent by the application, persistent connections (`ATTR_PERSISTENT`),
 reconnecting, the `SET` sequence of Laravel's PostgreSQL connector, a 100,000-row result, `COPY` in both directions,
 recovery from an error inside a transaction, a `search_path` per client, a column added while a prepared statement is
-held, and two tenants interleaved in one process.
+held, the id of an inserted row (`INSERT ... RETURNING`, and `lastInsertId()` inside a transaction), and two tenants
+interleaved in one process.
 
 `pdo_pgsql` frees a prepared statement (when a statement object is destroyed) in one of two ways, and the proxy
 handles both: it answers either one itself and never forwards it, since server-side statements are shared. Which one
@@ -57,14 +59,21 @@ Other clients are not tested as such. The Rust integration tests drive the proxy
 raw protocol client.
 
 The Rust test suites pass against PostgreSQL 14, 15, 16, 17 and 18 (on 14 one test that measures round trips through
-`pg_stat_force_next_flush()`, which 14 lacks, skips); the isolation gate and the PDO suite run against PostgreSQL 16
-and 18.
+`pg_stat_force_next_flush()`, which 14 lacks, skips). The CI workflow, which has never run, is set up to run them on
+those five, and the isolation gate and the PDO suite on 16 and 18. By hand, the gate and the PDO suite have also passed
+on 14, 15 and 17, at an earlier commit of Milestone 2.
 
 ## Quick start
 
-Build the binary (everything runs in Docker; `scripts/dev` uses a Rust toolchain image, and the binary it makes is a
-Linux one, in the Docker volume `arco-proxy-target` as `release/arco-proxy`), or with Rust 1.95 or later on the machine
-`cargo build --release -p arco-proxy`.
+Build the binary. Everything runs in Docker:
+
+```sh
+scripts/dev cargo build --release -p arco-proxy
+```
+
+`scripts/dev` uses a Rust toolchain image, and the binary it makes is a Linux one, in the Docker volume
+`arco-proxy-target` as `release/arco-proxy`. With Rust 1.95 or later on the machine, `cargo build --release -p arco-proxy`
+works too.
 
 A minimal configuration file:
 
@@ -161,6 +170,13 @@ sets the level of the log.
   wait for one: a unit is taken only from a pool that holds more than that. An idle connection keeps its pool's claim
   until `server_idle_timeout`, so a busy pool already at its share waits rather than take another pool's idle
   connection.
+- **That sharing moves only connections that are idle or being returned.** Nothing is taken from a running transaction.
+  So a pool whose `pool_size` equals `upstream_max` can hold every server connection of the upstream in long
+  transactions or statements while the other pools' clients wait and get `53300`. Keep `pool_size` well below
+  `upstream_max`: with `upstream_max = 20` and ten tenants at `pool_size = 5`, a tenant that misbehaves holds 5 at most
+  and 15 stay for the others; it takes four such tenants to hold all 20.
+- **`max_clients` is one count for the whole node**, with no limit per pool: one tenant can take every client place, and
+  the logins of all others are then refused with `53300`.
 - A client that finds no free server connection waits, in order of arrival, for at most `query_wait_timeout`, and then
   gets `53300`. A full pool never closes or bans itself.
 - **`query_wait_timeout` bounds the whole wait**, the opening of a new connection included. A client waiting for an
@@ -217,35 +233,59 @@ connection twice the longest row your applications read.
 |---|---|---|
 | `query_wait_timeout` | the wait for a server connection | `ERROR 53300`; the session goes on. At login, `FATAL 53300` |
 | `client_write_timeout` | the time a client that holds a server connection gets to accept each chunk of up to 64 KiB of its result | the connection is closed without a message, and the server connection with it |
-| `idle_in_transaction_timeout` | silence of a client that holds a server connection, a `COPY ... FROM STDIN` included | `FATAL 25P03`. With `0`, a silent client keeps its server connection for as long as its socket lasts |
+| `idle_in_transaction_timeout` | silence of a client while the proxy waits for it and it holds a server connection, a `COPY ... FROM STDIN` included. It does not count while a statement runs | `FATAL 25P03`. With `0`, a silent client keeps its server connection for as long as its socket lasts |
 | `client_idle_timeout` | silence of a client that holds no server connection, and its not reading what it is sent | `FATAL 57P05`; closed without a message if it does not read |
 | `startup_timeout` | accept to the end of authentication | the connection is closed |
-| `connect_timeout` | opening a server connection | `FATAL 08006` |
+| `connect_timeout` | opening a server connection | `FATAL 08006`. A client's wait for that connection ends at `query_wait_timeout`, with `53300`, if that comes first: at the defaults (30 s and 120 s) a client never sees `08006` for a slow connect |
 
 **The write timeout and slow readers.** Because of the way Linux wakes a writer whose send buffer is full, a client that
 reads a large result more slowly than about 40 KB/s can be cut at the default, although it never stopped. Raise the
-setting if you have such clients, over a VPN for example.
+setting if you have such clients, over a VPN for example. One case is bounded more tightly: when the server connection has
+to be reset after a transaction, the last of the reply must reach the client within 5 s, or `client_write_timeout` if that
+is shorter, and raising the setting does not help there.
 
 **Why there is no TCP keep-alive toward clients.** A suspended Lambda sandbox cannot answer probes, so keep-alive would
-close exactly the connections the proxy exists to hold. Dead clients are removed by the timeouts above:
-`idle_in_transaction_timeout` frees a server connection that a frozen client holds, and `client_idle_timeout` (30 minutes,
-longer than a sandbox is usually kept) closes connections of clients that are gone. Toward servers the proxy does use
-keep-alive (30 s idle, 10 s apart, 3 probes) and, on Linux, a user timeout of 60 s.
+close exactly the connections the proxy exists to hold. A dead client is removed when the proxy waits for it or writes to
+it: `idle_in_transaction_timeout` frees a server connection that a frozen client holds between statements, and
+`client_idle_timeout` (30 minutes, longer than a sandbox is usually kept) closes connections of clients that are gone and
+hold none.
 
-**A connection to PostgreSQL that died while idle** costs no client an error: it is found before it is used and another
-is taken or opened. A dead idle connection is found then and not earlier. There is no retry when a connection is lost
-while a client holds it: that client gets `08006` and is disconnected.
+**Nothing in the proxy bounds a statement that is running.** While the server works on it, the proxy reads only the
+server: a client that closes its connection, or is frozen or destroyed (a Lambda), goes unnoticed until the server sends
+something that the proxy has to write to it, which for many statements is when they finish. Until then the server
+connection stays taken. There is no query timeout in the proxy, and `idle_in_transaction_timeout` does not count
+meanwhile, so a few abandoned long queries can hold a whole pool. Set a limit in PostgreSQL, on the role of each pool:
+
+```sql
+ALTER ROLE shop SET statement_timeout = '30s';
+ALTER ROLE shop SET idle_in_transaction_session_timeout = '2min';
+```
+
+`statement_timeout` is what ends an abandoned query (the client of one that still listens gets `57014`); choose it above
+your longest legitimate statement, and let a migration that needs more `SET` its own. The second line does nothing for a
+running statement: it is a second guard for transactions left open, behind the proxy's own timeout, so keep it longer
+than `idle_in_transaction_timeout`. Both apply to server connections opened afterwards.
+
+**A connection to PostgreSQL that died while idle** costs no client an error **if its close or reset has reached the
+proxy**: this is looked at when the connection is taken from the pool, not earlier, and another is then taken or opened.
+A server that vanished without closing anything (a lost host, a failover, NAT or firewall state dropped) looks healthy
+until the kernel gives the connection up. Toward servers the proxy uses keep-alive (30 s idle, 10 s apart, 3 probes) and,
+on Linux, a user timeout of 60 s, so a connection that has been unreachable for about a minute is normally found at that
+look. One that was lost more recently is handed out: the client that gets it waits until the kernel gives up, about 60 s,
+and gets `08006`. What an operator can do: set `server_idle_timeout` below the idle limit of every NAT gateway, firewall
+or load balancer between the proxy and PostgreSQL, so that no connection lies idle long enough to be dropped there, and
+have applications retry. There is no retry in the proxy when a connection is lost while a client holds it.
 
 Errors the proxy itself sends (PostgreSQL's own errors are passed on unchanged, a cancelled query's `57014` among them):
 
 | SQLSTATE | When |
 |---|---|
-| `08006` | a server connection could not be opened (the server is down, refuses the pool's password, or its certificate fails), or was lost while in use. The connection is closed |
+| `08006` | a server connection could not be opened (the server is down, refuses the pool's password, or its certificate fails), or was lost while in use. The connection is closed. An opening that is merely slow ends in `53300` if `query_wait_timeout` comes first |
 | `08P01` | a message that is not valid, or larger than 64 MiB, from the client. The connection is closed |
 | `0A000` | the function call protocol; `COPY BOTH`; a `replication` startup parameter that asks for replication; an `options` parameter other than `-c name=value` and `--name=value`; a startup parameter that cannot be replayed, or that no `RESET` undoes (`role`, `seed`, `transaction_isolation`, ...) |
 | `25P02` | a command that the proxy answers itself, in a failed transaction |
 | `26000` | a statement the client did not prepare, such as `DEALLOCATE` of an unknown name outside a transaction |
-| `28000` | TLS is required and the client does not use it |
+| `28000` | TLS is required and the client does not use it; the startup packet has no user name |
 | `28P01` | wrong password, or no pool for this database and user (the two look the same) |
 | `42939` | SQL that prepares or deallocates a name of the proxy's form `ARCO_...`, or that contains `ARCO_` and has a literal or comment without end |
 | `42P05` | a `Parse` with a name the client already has |
@@ -441,7 +481,7 @@ one, which defeats the check on `Host` described below.
   Prometheus that comes through it. Let Prometheus connect directly.
 - Only `GET` and `HEAD`, one request per connection. At most 32 connections at once, 8 KiB for the request (`431`), 5 seconds to
   send it and 10 seconds to read the whole response. When all 32 are taken, 4 more are given 1 second to ask for `/healthz`, and
-  anything else gets `503`; beyond those, connections are closed at once, with `503` if that can still be sent.
+  anything else gets `503` (each of these 4 places can be held for about 3 seconds: asking, reading the answer and closing); beyond those, connections are closed at once, with `503` if that can still be sent.
 - A response is made in memory and kept until it is read. As an estimate, `/status` takes 0.7 KB per pool and 0.2 KB per client or
   server connection, and `/metrics` 3 KB per pool, more with long names. Readers that stall can hold 32 responses for 10 seconds:
   about 200 MB with 2,000 pools, 20 MB with 200. Only someone who has the password, or is on the machine if there is none, can do that.
@@ -598,6 +638,12 @@ transaction does not work. The proxy does not try to detect all of it; whatever 
 clients of the same (database, user) pool.
 
 - `LISTEN` / `NOTIFY`
+- **`lastval()` and `currval()`**, which PDO's `lastInsertId()` uses: they are state of the server connection. Outside a
+  transaction, the call after an `INSERT` can run on another connection, where it fails or **returns the id that another
+  client of the same pool was given**. Use `INSERT ... RETURNING`, or make the insert and the call in one transaction.
+  Laravel's `insertGetId()`, and so Eloquent's saving of a new model with an incrementing key, adds `returning` on
+  PostgreSQL (read in the source of `laravel/framework` 12.x, not tested here); a `lastInsertId()` of your own after a
+  `DB::insert()` is affected
 - session-level advisory locks (`pg_advisory_lock`; transaction-level ones work)
 - `WITH HOLD` cursors, and temporary tables kept across transactions
 - `SET SESSION AUTHORIZATION` and `SET ROLE` across transactions
@@ -607,7 +653,8 @@ clients of the same (database, user) pool.
   that of another client of the pool (drivers send both together)
 - replication connections (refused at login)
 - **a `SET` the proxy cannot read** (a value bound as a parameter, several statements in one query, a comment, a dollar
-  quote or non-ASCII text in it) runs, but the server connection is reset after that transaction, so the client loses
+  quote, a backslash or non-ASCII text in it, or one that would take the client's recorded settings past 256 parameters
+  or 64 KiB) runs, but the server connection is reset after that transaction, so the client loses
   the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and changed settings,
   and with a `SET` run through a cursor (portal) whose name is longer than 63 bytes
 - **more than 1,024 `SET`s, or 64 KiB of them, in one transaction**: none of what it set is kept, and the server connection
@@ -634,11 +681,27 @@ clients of the same (database, user) pool.
 - `RESET` of a parameter the client gave at login gives the server's default only up to the end of the transaction; then
   the login value is back, and the client is told so with the reply
 
+Other limits that are easy to miss, each described where the link goes:
+
+- a running statement has no time limit, and a client that has gone is not noticed while it runs; set
+  `statement_timeout` ([Timeouts](#timeouts-and-what-a-client-sees))
+- sharing of `upstream_max` takes nothing from a running transaction, and `max_clients` has no limit per pool
+  ([Pools and limits](#pools-and-limits))
+- `memory_limit` is one budget for all pools and not a ceiling on the memory of the process ([Memory](#memory))
+- a client that reads a large result slowly can be cut by the write timeout
+  ([Timeouts](#timeouts-and-what-a-client-sees))
+- a login cut after the server's first SCRAM message, by `startup_timeout` or a lost connection, counts as a failed
+  login ([Pools and limits](#pools-and-limits))
+- a server that vanished without closing its connections is found by the kernel or at the next use, not by a check of the
+  proxy's own ([Timeouts](#timeouts-and-what-a-client-sees))
+- `arco_proxy_server_connect_errors_total` also counts attempts given up at `query_wait_timeout` ([Metrics](#metrics))
+
 ## Known gaps before production
 
 - The performance targets have not been measured on real hardware. The harness is in [`bench/`](bench/README.md).
 - The CI workflow has never run.
 - A password change has no grace period: the old password stops working at the reload.
+- There is no limit on clients per pool; it is planned for a later milestone.
 - The configuration comes only from a file.
 - [SECURITY.md](SECURITY.md) has no contact for reports yet.
 
