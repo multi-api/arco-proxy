@@ -271,6 +271,22 @@ impl RawClient {
         self.until_ready().await
     }
 
+    /// Writes framed messages and reads up to and including ReadyForQuery meanwhile, as a client that waits for neither.
+    /// Returns once both are done.
+    pub async fn send_while_reading(&mut self, bytes: &[u8]) -> Vec<Message> {
+        let (mut from, mut to) = tokio::io::split(&mut self.stream);
+        let buf = &mut self.buf;
+        let read = async {
+            let mut out = Vec::new();
+            while out.last().is_none_or(|m: &Message| m.tag != b'Z') {
+                out.push(read_message(&mut from, buf).await.expect("recv"));
+            }
+            out
+        };
+        let write = async { to.write_all(bytes).await.expect("send") };
+        tokio::join!(read, write).0
+    }
+
     /// The next message, or `None` once the peer has closed the connection.
     pub async fn try_recv(&mut self) -> Option<Message> {
         read_message(&mut self.stream, &mut self.buf).await.ok()

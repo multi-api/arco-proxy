@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
+use arco_proxy_core::protocol::{Message, write_message};
+use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -506,6 +508,76 @@ async fn large_results_and_copies_arrive_unchanged() {
         .flat_map(|m| m.payload.to_vec())
         .collect();
     assert!(stored == data, "the table has other data than was sent");
+}
+
+/// A trigger says more during a COPY than the buffers between the server and the client hold. PostgreSQL then takes no
+/// more data until its notices are read. Each client gets what a direct connection gives, whether the COPY ends well or
+/// with an error while the client still sends.
+#[tokio::test]
+async fn a_copy_with_many_notices_does_not_hang() {
+    let Some(env) = setup("copynotices", 1, "").await else {
+        return;
+    };
+    let (a, pw) = (env.name(0), env.pw(0));
+    let mut c = RawClient::connect(env.proxy.port, a, a, pw).await.unwrap();
+    let direct = RawClient::connect_host(&env.pg.host, env.pg.port, a, a, pw).await;
+    let mut direct = direct.unwrap();
+    let schema = "create table noisy (n int, v text); \
+         create function noise() returns trigger language plpgsql as $$ begin \
+             if new.n < 0 then raise exception 'no'; end if; \
+             raise notice '% %', new.n, repeat('x', case new.n % 1000 when 0 then 100000 else 4000 end); \
+             return new; \
+         end $$; \
+         create trigger noise before insert on noisy for each row execute function noise()";
+    assert_eq!(tags(&c.query(schema).await), "CCCZ");
+    let copy = "copy noisy from stdin";
+    let simple = vec![query(copy)];
+    let extended = vec![
+        parse("", copy, &[]),
+        bind("", "", &[]),
+        execute("", 0),
+        sync(),
+    ];
+    // 32 MiB of data and as much of notices; in the second case none are for the second half.
+    for refused in [None, Some(4000i64)] {
+        let mut data = BytesMut::new();
+        for n in 1..=8000 {
+            let shown = if refused == Some(n) { -1 } else { n };
+            let line = format!("{shown}\t{}\n", "y".repeat(4000));
+            write_message(&mut data, b'd', line.as_bytes());
+        }
+        write_message(&mut data, b'c', b"");
+        for (start, last) in [(&simple, None), (&extended, Some(b'S'))] {
+            let mut data = data.clone();
+            if let Some(tag) = last {
+                write_message(&mut data, tag, b"");
+            }
+            let mut told = Vec::new();
+            for c in [&mut direct, &mut c] {
+                c.send_all(start).await;
+                while c.recv().await.tag != b'G' {}
+                let all =
+                    tokio::time::timeout(Duration::from_secs(30), c.send_while_reading(&data));
+                let all = all.await.expect("neither side waits for the other");
+                assert_eq!(tags(&c.query("select 1").await), "TDCZ");
+                told.push(all);
+            }
+            let (got, want) = (told.pop().unwrap(), told.pop().unwrap());
+            let notices = refused.unwrap_or(8001) - 1;
+            let end = if refused.is_some() { "EZ" } else { "CZ" };
+            assert_eq!(
+                tags(&want),
+                format!("{}{end}", "N".repeat(notices as usize))
+            );
+            let plain = |m: &Message| (m.tag, m.payload.clone());
+            // Not `assert_eq`, which would print them.
+            assert!(
+                got.iter().map(plain).eq(want.iter().map(plain)),
+                "{}",
+                tags(&got)
+            );
+        }
+    }
 }
 
 /// The reply to `frames` up to ReadyForQuery: of each message its kind, its length and a hash of its body.

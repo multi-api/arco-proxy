@@ -5,6 +5,7 @@ use crate::protocol::{Message, command_complete, error_response, ready_for_query
 use crate::server::{Outgoing, Received, ServerConn};
 
 use super::batch::is_fatal;
+use super::copy::CopyOf;
 use super::error::SessionError;
 use super::extended::{IN_FAILED_TRANSACTION, RESERVED_NAME};
 use super::large::{is_last, summary};
@@ -112,69 +113,103 @@ where
     async fn relay(&mut self, in_transaction: bool) -> Result<(), SessionError> {
         loop {
             let conn = self.checkout.as_mut().expect("relay needs a connection");
-            let (msg, sent) = match conn.receive().await {
-                Ok(Received::Whole(msg)) => (msg, false),
-                Ok(Received::Large(large)) if is_last(&large) => return self.server_lost().await,
-                Ok(Received::Large(large)) => {
-                    let msg = summary(&large);
-                    // Refused below, with nothing of it sent.
-                    if msg.tag != b'W' {
-                        self.stream(large).await?;
-                    }
-                    (msg, true)
-                }
+            let received = match conn.receive().await {
+                Ok(received) => received,
                 Err(e) => return self.server_failed(&e).await,
             };
-            debug_assert!(!self.mid_message);
-            if !sent {
-                self.make_room(msg.payload.len());
-            }
-            let conn = self.checkout.as_mut().expect("relay needs a connection");
-            if clears_statements(&msg) {
-                self.statements.clear();
-                conn.statements_mut().clear();
-            }
-            if msg.tag == b'E' && is_fatal(&msg.payload) {
-                // The server is closing this connection; its text is not passed on.
-                return self.server_lost().await;
-            }
-            self.params.on_query_reply(&msg, conn.session_mut());
-            if msg.tag == b'S' {
-                self.params.relay_status(&msg, &mut self.out);
-                // What a client is slow to read keeps the connection, and `client_write_timeout` runs.
-                if self.out.len() >= FLUSH_AT {
-                    self.flush_or_drop().await?;
-                }
-                continue;
-            }
-            if msg.tag == b'W' {
-                return self.refuse_copy_both(in_transaction).await;
-            }
-            let idle = msg.tag == b'Z' && conn.tx_status() == b'I';
-            if idle {
-                self.settle_params().await?;
-            }
-            if !sent {
-                write_message(&mut self.out, msg.tag, &msg.payload);
-            }
-            match msg.tag {
-                b'Z' => {
-                    if idle {
-                        return self.release_and_flush().await;
-                    }
-                    self.client.in_transaction();
-                    return self.flush_or_drop().await;
-                }
-                b'G' => {
-                    self.flush_or_drop().await?;
-                    self.copy_in().await?;
-                }
-                b'N' | b'A' => self.flush_or_drop().await?,
-                _ if self.out.len() >= FLUSH_AT => self.flush_or_drop().await?,
-                _ => {}
+            let over = match self.on_query_reply(received, in_transaction).await? {
+                Relayed::More => false,
+                Relayed::CopyIn => self.copy_in(CopyOf::Query { in_transaction }).await?,
+                Relayed::Ready => true,
+            };
+            if over {
+                return Ok(());
             }
         }
     }
+
+    /// Passes one message of the reply to a simple Query on, a large one to its last part.
+    pub(super) async fn on_query_reply(
+        &mut self,
+        received: Received,
+        in_transaction: bool,
+    ) -> Result<Relayed, SessionError> {
+        let (msg, sent) = match received {
+            Received::Whole(msg) => (msg, false),
+            Received::Large(large) if is_last(&large) => {
+                return self.server_lost().await.map(|()| Relayed::Ready);
+            }
+            Received::Large(large) => {
+                let msg = summary(&large);
+                // Refused below, with nothing of it sent.
+                if msg.tag != b'W' {
+                    self.stream(large).await?;
+                }
+                (msg, true)
+            }
+        };
+        debug_assert!(!self.mid_message);
+        if !sent {
+            self.make_room(msg.payload.len());
+        }
+        let conn = self.checkout.as_mut().expect("a reply needs a connection");
+        if clears_statements(&msg) {
+            self.statements.clear();
+            conn.statements_mut().clear();
+        }
+        if msg.tag == b'E' && is_fatal(&msg.payload) {
+            // The server is closing this connection; its text is not passed on.
+            return self.server_lost().await.map(|()| Relayed::Ready);
+        }
+        self.params.on_query_reply(&msg, conn.session_mut());
+        if msg.tag == b'S' {
+            self.params.relay_status(&msg, &mut self.out);
+            // What a client is slow to read keeps the connection, and `client_write_timeout` runs.
+            if self.out.len() >= FLUSH_AT {
+                self.flush_or_drop().await?;
+            }
+            return Ok(Relayed::More);
+        }
+        if msg.tag == b'W' {
+            let refused = self.refuse_copy_both(in_transaction).await;
+            return refused.map(|()| Relayed::Ready);
+        }
+        let idle = msg.tag == b'Z' && conn.tx_status() == b'I';
+        if idle {
+            self.settle_params().await?;
+        }
+        if !sent {
+            write_message(&mut self.out, msg.tag, &msg.payload);
+        }
+        match msg.tag {
+            b'Z' => {
+                if idle {
+                    self.release_and_flush().await?;
+                } else {
+                    self.client.in_transaction();
+                    self.flush_or_drop().await?;
+                }
+                return Ok(Relayed::Ready);
+            }
+            b'G' => {
+                self.flush_or_drop().await?;
+                return Ok(Relayed::CopyIn);
+            }
+            b'N' | b'A' => self.flush_or_drop().await?,
+            _ if self.out.len() >= FLUSH_AT => self.flush_or_drop().await?,
+            _ => {}
+        }
+        Ok(Relayed::More)
+    }
+}
+
+/// What follows a message of the reply to a simple Query.
+pub(super) enum Relayed {
+    More,
+    /// The data of a COPY must now come from the client.
+    CopyIn,
+    /// Nothing: the query is answered.
+    Ready,
 }
 
 /// CommandComplete of a statement after which the server has no prepared statements left.

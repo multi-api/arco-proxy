@@ -9,6 +9,7 @@ use crate::pool::Connector;
 use crate::protocol::{Message, error_response, ready_for_query, write_message};
 use crate::server::{LargeReply, Outgoing, Received, ServerConn, ServerError, WritePos};
 
+use super::copy::CopyOf;
 use super::error::SessionError;
 use super::extended::{Event, Plan, Request, Start, memory_cost};
 use super::large::{is_last, summary};
@@ -462,7 +463,7 @@ where
         loop {
             if client_copy {
                 client_copy = false;
-                self.copy_in().await?;
+                self.copy_in(CopyOf::Batch).await?;
             }
             if let Some(Retry {
                 stale: Some(Stale { ready: Some(_), .. }),
@@ -490,7 +491,7 @@ where
     }
 
     /// Takes one server message, a large one to its last part. Returns what [`Self::on_server`] does.
-    async fn on_received(&mut self, received: Received) -> Result<bool, SessionError> {
+    pub(super) async fn on_received(&mut self, received: Received) -> Result<bool, SessionError> {
         match received {
             Received::Whole(msg) => self.on_server(msg).await,
             Received::Large(large) => self.on_large(large).await,
@@ -660,7 +661,7 @@ where
     }
 
     /// The server sent a reply the batch does not allow: the connection is out of step and is closed.
-    async fn desync(&mut self) -> Result<(), SessionError> {
+    pub(super) async fn desync(&mut self) -> Result<(), SessionError> {
         self.lose_server("unexpected_reply", SERVER_LOST).await
     }
 }

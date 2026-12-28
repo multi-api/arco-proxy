@@ -54,14 +54,15 @@
 //!
 //! # Reading both sides
 //!
-//! The codec's `read_message` is not cancel-safe, and the session never races a read from the server either. It
-//! relays in the direction the protocol dictates, one side at a time: after a `Query` it reads the server until
-//! ReadyForQuery, except during COPY FROM STDIN (after CopyInResponse), when it reads the client until CopyDone or
-//! CopyFail. During copy-out the client has nothing to send. The client side is read with [`FrontendReader`], whose
-//! buffer survives a cancelled read, so the race of an idle client's next message against the shutdown signal is
-//! cancel-safe by construction; so is that of a wait for a connection. The end of a shutdown stops a session anywhere, and
-//! then its server connection is closed. A batch is written with `ServerConn::send_or_recv`, which reads the server's
-//! replies while the write is blocked, so a long pipeline cannot deadlock against the server.
+//! The codec's `read_message` is not cancel-safe, and the session does not use it. It relays in the direction the protocol
+//! dictates, one side at a time: after a `Query` it reads the server until ReadyForQuery. During copy-out the client has
+//! nothing to send. Only during COPY FROM STDIN (after CopyInResponse) does it wait for both sides: for the client until
+//! CopyDone or CopyFail, and for the server, which can send notices or give the COPY up. The client side is read with
+//! [`FrontendReader`] and the server with `ServerConn::receive`, whose buffers survive a cancelled read, so that race, and
+//! the one of an idle client's next message against the shutdown signal, are cancel-safe by construction; so is that of a
+//! wait for a connection. The end of a shutdown stops a session anywhere, and then its server connection is closed. A batch,
+//! and the data of a COPY, are written with `ServerConn::send_or_recv`, which reads what the server sends while the write is
+//! blocked, so neither can deadlock against the server.
 
 mod batch;
 mod checkout;

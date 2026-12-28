@@ -1,6 +1,6 @@
 use super::*;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 const LONG: usize = 1 << 20;
 
 /// A proxy with one pool of size 1 whose server lets anyone in and is then `script`, for each connection anew.
-async fn scripted<F>(
+pub(super) async fn scripted<F>(
     change: impl FnOnce(&mut NodeConfig),
     script: impl Fn(TcpStream) -> F + Send + 'static,
 ) -> (Arc<Shared<UpstreamConnector>>, Arc<Pool<UpstreamConnector>>)
@@ -89,14 +89,14 @@ async fn reads_half(c: &mut DuplexStream) {
 }
 
 /// Nothing follows, the end of the stream apart.
-async fn ends_in_silence(c: &mut DuplexStream) {
+pub(super) async fn ends_in_silence(c: &mut (impl AsyncRead + Unpin)) {
     let mut rest = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut rest));
     read.await.expect("closed").unwrap();
     assert!(rest.is_empty(), "{} bytes more", rest.len());
 }
 
-async fn ended(
+pub(super) async fn ended(
     session: tokio::task::JoinHandle<Result<(), SessionError>>,
 ) -> Result<(), SessionError> {
     let ended = tokio::time::timeout(Duration::from_secs(5), session).await;

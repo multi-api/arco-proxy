@@ -277,7 +277,7 @@ already has can still run and be committed after the client gets the error.
 | Setting | What it bounds | When it runs out |
 |---|---|---|
 | `query_wait_timeout` | the wait for a server connection | `ERROR 53300`; the session goes on. At login, `FATAL 53300` |
-| `client_write_timeout` | the time a client that holds a server connection gets to accept each chunk of up to 64 KiB of its result | the connection is closed without a message, and the server connection with it |
+| `client_write_timeout` | the time a client that holds a server connection gets to accept each chunk of up to 64 KiB of its result, or of the notices that come while it sends the data of a `COPY` | the connection is closed without a message, and the server connection with it |
 | `idle_in_transaction_timeout` | silence of a client while the proxy waits for it and it holds a server connection, a `COPY ... FROM STDIN` included. It does not count while a statement runs | `FATAL 25P03`. With `0`, a silent client keeps its server connection for as long as its socket lasts |
 | `client_idle_timeout` | silence of a client that holds no server connection, and its not reading what it is sent | `FATAL 57P05`; closed without a message if it does not read |
 | no setting | the arrival of a message longer than 64 KiB: 30 s and 1 s for each 256 KiB ([Memory](#memory)) | `FATAL 57P05`, or `25P03` if the client holds a server connection |

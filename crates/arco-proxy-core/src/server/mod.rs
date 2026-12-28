@@ -60,6 +60,15 @@ pub(crate) enum Received {
     Large(LargeReply),
 }
 
+impl Received {
+    pub(crate) fn tag(&self) -> u8 {
+        match self {
+            Self::Whole(msg) => msg.tag,
+            Self::Large(large) => large.tag,
+        }
+    }
+}
+
 /// The header of a message longer than [`READ_CHUNK`] (64 KiB), and its first part.
 pub(crate) struct LargeReply {
     pub tag: u8,
@@ -410,9 +419,17 @@ impl ServerConn {
 
     /// Writes `out` to the server and flushes.
     pub(crate) async fn send_out(&mut self, out: &Outgoing) -> Result<(), ServerError> {
+        self.send_rest(out, &mut WritePos::default()).await
+    }
+
+    /// Writes what is left of `out` (from `pos`) and flushes, without reading: for a server that has nothing to say.
+    pub(crate) async fn send_rest(
+        &mut self,
+        out: &Outgoing,
+        pos: &mut WritePos,
+    ) -> Result<(), ServerError> {
         self.writing = true;
-        let mut pos = WritePos::default();
-        poll_fn(|cx| self.poll_write(cx, out.parts(), &mut pos)).await?;
+        poll_fn(|cx| self.poll_write(cx, out.parts(), pos)).await?;
         self.writing = false;
         Ok(())
     }
@@ -834,6 +851,8 @@ fn large_row(large: &LargeReply) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::io::{DuplexStream, duplex};
 
@@ -1363,6 +1382,76 @@ mod tests {
         got.clear();
         server.read_to_end(&mut got).await.unwrap();
         assert!(got.iter().all(|b| *b == 0));
+    }
+
+    /// Counts the calls made of a stream that takes all it is given.
+    #[derive(Default)]
+    struct Calls {
+        writes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for Calls {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Calls {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Io for Calls {
+        fn has_pending(&mut self) -> bool {
+            false
+        }
+
+        fn try_terminate(&mut self) {}
+    }
+
+    /// Reading at the same time costs nothing as long as the server takes what it is sent: as many calls as `send`.
+    #[tokio::test]
+    async fn a_write_that_does_not_wait_reads_nothing() {
+        for reading in [false, true] {
+            let (mut conn, _server) = connected().await;
+            let calls = Calls::default();
+            let (writes, flushes) = (calls.writes.clone(), calls.flushes.clone());
+            let reads = calls.reads.clone();
+            conn.stream = Box::new(calls);
+            let data = framed(b'd', &pattern(100_000));
+            if reading {
+                let mut out = Outgoing::new();
+                out.bytes(data.into());
+                let (out, mut pos) = (out.finish(), WritePos::default());
+                assert!(conn.send_or_recv(&out, &mut pos).await.unwrap().is_none());
+            } else {
+                conn.send(&data).await.unwrap();
+            }
+            let calls = [writes, flushes, reads].map(|n| n.load(Ordering::SeqCst));
+            assert_eq!(calls, [1, 1, 0]);
+        }
     }
 
     #[tokio::test]
