@@ -2,8 +2,6 @@
 //! connection, so all clients of a test share one backend. They need the throwaway PostgreSQL
 //! (`scripts/test-pg.sh up`) and skip when `ARCO_TEST_PG` is unset.
 
-mod raw;
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -13,7 +11,7 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use arco_proxy_core::protocol::Message;
-use raw::{RawClient, bind, execute, parse, sync, tags, values};
+use test_support::raw::{RawClient, bind, execute, parse, sync, tags, values};
 use test_support::{TestPg, TestProxy, admin_client, create_tenant, spawn_proxy, test_pg};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");

@@ -8,8 +8,6 @@
 //! The run prints its seed. `ARCO_ISOLATION_SEED=<seed>` repeats every client's decisions (which key, when to cancel,
 //! disconnect or `SET`); the interleaving of the clients is up to the scheduler and is never exactly repeated.
 
-mod raw;
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,7 +21,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, Row, SimpleQueryMessage, Statement};
 
-use raw::{RawClient, bind, error_fields, execute, flush, parse, sync, tags};
+use test_support::raw::{RawClient, bind, error_fields, execute, flush, parse, sync, tags};
 use test_support::{admin_client, create_tenant, spawn_proxy, test_pg};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");

@@ -2,12 +2,16 @@
 //! binary.
 #![forbid(unsafe_code)]
 
+pub mod raw;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
+
+pub use raw::FrozenClient;
 
 const SUPERUSER: &str = "postgres";
 const SUPERUSER_PASSWORD: &str = "adminpw";

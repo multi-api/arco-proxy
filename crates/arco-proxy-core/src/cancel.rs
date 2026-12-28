@@ -288,6 +288,7 @@ async fn send_cancel(target: &ServerTarget) -> io::Result<()> {
     let packet = cancel_request(target.backend_pid, &target.backend_key);
     let tcp = TcpStream::connect(target.addr).await?;
     let _ = tcp.set_nodelay(true);
+    crate::sockopt::server(&tcp);
     match &target.tls {
         UpstreamTls::Disable => deliver(tcp, &packet).await,
         tls => {

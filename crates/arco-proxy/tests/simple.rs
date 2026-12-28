@@ -1,8 +1,6 @@
 //! Client sessions and transaction pooling with the simple query protocol, through the real binary. They need the
 //! throwaway PostgreSQL (`scripts/test-pg.sh up`) and skip when `ARCO_TEST_PG` is unset.
 
-mod raw;
-
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
@@ -15,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
-use raw::{RawClient, error_fields};
+use test_support::raw::{RawClient, error_fields};
 use test_support::{TempDir, TestPg, TestProxy, admin_client, create_tenant, spawn_proxy, test_pg};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");

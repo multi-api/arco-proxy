@@ -3,9 +3,11 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::time::error::Elapsed;
 use tokio_rustls::server::TlsStream;
 
 use crate::protocol::{CodecError, Message};
@@ -69,9 +71,9 @@ const BODY_READ: usize = 64 * 1024;
 
 /// Reads frontend messages into a buffer it owns and only ever consumes complete messages.
 ///
-/// [`FrontendReader::read`] is cancel-safe: its only await point is `read_buf`, which either reads bytes into the
-/// buffer or reads nothing, so dropping the future (in `tokio::select!` or on a timeout) loses no data and a later
-/// call continues where it stopped. The codec's `read_message` is not, which is why the session uses this instead.
+/// [`FrontendReader::read`] and [`FrontendReader::read_within`] are cancel-safe: their only await point is
+/// `read_buf`, which either reads bytes into the buffer or reads nothing, so dropping the future (in
+/// `tokio::select!` or on a timeout) loses no data and a later call continues where it stopped. The codec's `read_message` is not, which is why the session uses this instead.
 pub(crate) struct FrontendReader {
     buf: BytesMut,
 }
@@ -94,18 +96,50 @@ impl FrontendReader {
             if let Some(m) = self.try_next(max)? {
                 return Ok(Some(m));
             }
-            let want = match self.announced_len() {
-                Some(len) => (1 + len - self.buf.len()).min(BODY_READ),
-                None => HEADER_READ,
-            };
-            self.buf.reserve(want);
-            if r.read_buf(&mut self.buf).await? == 0 {
-                return if self.buf.is_empty() {
-                    Ok(None)
-                } else {
-                    Err(CodecError::Io(io::ErrorKind::UnexpectedEof.into()))
-                };
+            if !self.fill(r).await? {
+                return Ok(None);
             }
+        }
+    }
+
+    /// As [`Self::read`], but `Err(Elapsed)` once the peer has sent no byte at all for `silence` (`None`: no limit).
+    /// A long message that keeps arriving is not silence.
+    pub(crate) async fn read_within<R: AsyncRead + Unpin>(
+        &mut self,
+        r: &mut R,
+        max: usize,
+        silence: Option<Duration>,
+    ) -> Result<Result<Option<Message>, CodecError>, Elapsed> {
+        let Some(silence) = silence else {
+            return Ok(self.read(r, max).await);
+        };
+        loop {
+            match self.try_next(max) {
+                Ok(None) => {}
+                done => return Ok(done),
+            }
+            match tokio::time::timeout(silence, self.fill(r)).await? {
+                Ok(true) => {}
+                Ok(false) => return Ok(Ok(None)),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+    }
+
+    /// Reads some bytes into the buffer. `false`: a clean end of stream.
+    async fn fill<R: AsyncRead + Unpin>(&mut self, r: &mut R) -> Result<bool, CodecError> {
+        let want = match self.announced_len() {
+            Some(len) => (1 + len - self.buf.len()).min(BODY_READ),
+            None => HEADER_READ,
+        };
+        self.buf.reserve(want);
+        if r.read_buf(&mut self.buf).await? > 0 {
+            return Ok(true);
+        }
+        if self.buf.is_empty() {
+            Ok(false)
+        } else {
+            Err(CodecError::Io(io::ErrorKind::UnexpectedEof.into()))
         }
     }
 
@@ -220,6 +254,27 @@ mod tests {
         tx.write_all(&bytes[7..]).await.unwrap();
         let m = r.read(&mut rx, 1024).await.unwrap().unwrap();
         assert_eq!(&m.payload[..], b"select 42\0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_is_measured_between_bytes() {
+        let limit = Some(Duration::from_secs(1));
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        let mut r = FrontendReader::new();
+        let sender = tokio::spawn(async move {
+            // One message in pieces 600 ms apart: longer than the limit in all, never silent for that long.
+            for piece in frame(b'Q', b"select 42\0").chunks(3) {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                tx.write_all(piece).await.unwrap();
+            }
+            tx
+        });
+        let m = r.read_within(&mut rx, 1024, limit).await.unwrap();
+        assert_eq!(&m.unwrap().unwrap().payload[..], b"select 42\0");
+        let _tx = sender.await.unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(r.read_within(&mut rx, 1024, limit).await.is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test]

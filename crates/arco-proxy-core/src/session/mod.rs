@@ -12,6 +12,11 @@
 //! prepared statements ([`extended`]), sent, and the replies are put back in the order PostgreSQL would have sent
 //! them. A batch that ends with `Flush` keeps the connection until a later `Sync` is answered.
 //!
+//! # Bounds on the client
+//!
+//! While a connection is held, a client that accepts no output for `client_write_timeout` or sends nothing for
+//! `idle_in_transaction_timeout` is closed; without one, `client_idle_timeout` bounds both.
+//!
 //! # Reading both sides
 //!
 //! Neither the codec's `read_message` nor `ServerConn::recv` is cancel-safe, so the session never races them. It
@@ -73,7 +78,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on writing a final error to a client that is going away.
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(5);
-/// Bound on flushing a reply to the client before its dirty connection is reset; past it the client is closed.
+/// Bound on flushing a reply to the client before its dirty connection is reset, unless `client_write_timeout` is
+/// shorter; past it the client is closed.
 const RESET_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Relay output is flushed to the client at this size (and at ReadyForQuery, COPY starts, notices).
 const FLUSH_AT: usize = 64 * 1024;
@@ -88,6 +94,12 @@ const UPSTREAM_UNAVAILABLE: &str = "could not open a server connection";
 const SERVER_LOST: &str = "the server connection was lost";
 const NO_CONNECTION: &str = "no server connection available";
 const SHUTTING_DOWN: &str = "terminating connection because the proxy is shutting down";
+const IDLE_IN_TRANSACTION: &str = "terminating connection due to idle-in-transaction timeout";
+const IDLE_SESSION: &str = "terminating connection due to idle-session timeout";
+/// The settings named by [`SessionError::ClientTimeout`].
+const CLIENT_WRITE_TIMEOUT: &str = "client_write_timeout";
+const IDLE_IN_TRANSACTION_TIMEOUT: &str = "idle_in_transaction_timeout";
+const CLIENT_IDLE_TIMEOUT: &str = "client_idle_timeout";
 const BATCH_TOO_LARGE: &str = "extended query batch exceeds 64 MiB before Sync or Flush";
 const COPY_BOTH_UNSUPPORTED: &str = "COPY BOTH mode (replication) is not supported";
 const FUNCTION_CALL_UNSUPPORTED: &str = "function call protocol is not supported";
@@ -103,6 +115,8 @@ pub enum SessionError {
     Protocol(&'static str),
     /// Startup and authentication took longer than 30 s.
     StartupTimeout,
+    /// The client accepted no output, or sent nothing, for as long as the named setting allows.
+    ClientTimeout(&'static str),
     /// The TLS handshake with the client failed.
     Tls,
     /// The client failed SCRAM authentication (wrong password or unknown database/user).
@@ -119,6 +133,7 @@ impl fmt::Display for SessionError {
             Self::Client(kind) => write!(f, "client connection error: {kind}"),
             Self::Protocol(m) => write!(f, "client protocol violation: {m}"),
             Self::StartupTimeout => f.write_str("client did not finish startup within 30 s"),
+            Self::ClientTimeout(setting) => write!(f, "client closed after {setting}"),
             Self::Tls => f.write_str("TLS handshake with the client failed"),
             Self::AuthFailed => f.write_str("client authentication failed"),
             Self::Refused(m) => write!(f, "client refused: {m}"),
@@ -438,16 +453,27 @@ where
 
     async fn serve(&mut self) -> Result<(), SessionError> {
         let mut shutdown = self.shared.shutdown.subscribe();
+        let shared = self.shared.clone();
+        let node = &shared.config.node;
         loop {
-            let next = if self.checkout.is_none() {
+            // Each read has its own clock: time in the pool's queue or waiting for the server is not client silence.
+            let read = if self.checkout.is_none() {
+                let limit = node.client_idle_timeout;
                 tokio::select! {
                     biased;
-                    _ = shutdown.wait_for(|stop| *stop) => Next::Shutdown,
-                    m = self.reader.read(&mut self.stream, MAX_MESSAGE_LEN) => Next::Message(m),
+                    _ = shutdown.wait_for(|stop| *stop) => Ok(Next::Shutdown),
+                    m = self.reader.read_within(&mut self.stream, MAX_MESSAGE_LEN, limit) => m.map(Next::Message),
                 }
             } else {
                 // Inside a transaction: let it finish even during shutdown.
-                Next::Message(self.reader.read(&mut self.stream, MAX_MESSAGE_LEN).await)
+                let limit = node.idle_in_transaction_timeout;
+                self.reader
+                    .read_within(&mut self.stream, MAX_MESSAGE_LEN, limit)
+                    .await
+                    .map(Next::Message)
+            };
+            let Ok(next) = read else {
+                return self.client_silent().await;
             };
             let msg = match next {
                 Next::Shutdown => {
@@ -511,16 +537,51 @@ where
         self.batch.is_empty() && !self.unsynced && !self.replies.discarding()
     }
 
+    /// Writes what waits for the client. With a connection held, a client that accepts nothing for
+    /// `client_write_timeout` loses it: the connection is closed, as the rest of its reply is unread. Without one,
+    /// the client only occupies its slot and `client_idle_timeout` applies. After either the client must not be
+    /// written to again, since it may have got half a message.
     async fn flush(&mut self) -> Result<(), SessionError> {
-        if !self.out.is_empty() {
-            self.stream.write_all(&self.out).await?;
-            self.out.clear();
+        let node = &self.shared.config.node;
+        let (limit, setting) = if self.checkout.is_some() {
+            (Some(node.client_write_timeout), CLIENT_WRITE_TIMEOUT)
+        } else {
+            (node.client_idle_timeout, CLIENT_IDLE_TIMEOUT)
+        };
+        let written = self.write_out(limit, setting).await;
+        if matches!(written, Err(SessionError::ClientTimeout(_))) {
+            self.drop_connection();
         }
-        self.stream.flush().await?;
+        written
+    }
+
+    /// The write behind [`Self::flush`]. `limit` bounds the wait for each [`FLUSH_AT`] bytes, so a very large message
+    /// is not cut short for a client that keeps reading it.
+    async fn write_out(
+        &mut self,
+        limit: Option<Duration>,
+        setting: &'static str,
+    ) -> Result<(), SessionError> {
+        for chunk in self.out.chunks(FLUSH_AT) {
+            within(limit, setting, self.stream.write_all(chunk)).await?;
+        }
+        self.out.clear();
+        within(limit, setting, self.stream.flush()).await?;
         if self.out.capacity() > 4 * FLUSH_AT {
             self.out = BytesMut::new();
         }
         Ok(())
+    }
+
+    /// The client sent nothing for as long as it may: FATAL, then the session ends.
+    async fn client_silent(&mut self) -> Result<(), SessionError> {
+        let (sqlstate, message, setting) = if self.checkout.is_some() {
+            ("25P03", IDLE_IN_TRANSACTION, IDLE_IN_TRANSACTION_TIMEOUT)
+        } else {
+            ("57P05", IDLE_SESSION, CLIENT_IDLE_TIMEOUT)
+        };
+        self.farewell(sqlstate, message).await;
+        Err(SessionError::ClientTimeout(setting))
     }
 
     /// Sends a FATAL error and closes the client side, best effort and bounded in time.
@@ -528,7 +589,7 @@ where
         self.out
             .extend_from_slice(&error_response("FATAL", sqlstate, message));
         let _ = tokio::time::timeout(FAREWELL_TIMEOUT, async {
-            let _ = self.flush().await;
+            let _ = self.write_out(None, "").await;
             let _ = self.stream.shutdown().await;
         })
         .await;
@@ -938,8 +999,19 @@ where
 
     /// COPY FROM STDIN: forwards CopyData until CopyDone or CopyFail. The server sends nothing in between.
     async fn copy_in(&mut self) -> Result<(), SessionError> {
+        let silence = self.shared.config.node.idle_in_transaction_timeout;
         loop {
-            let first = match self.reader.read(&mut self.stream, MAX_MESSAGE_LEN).await {
+            let read = self
+                .reader
+                .read_within(&mut self.stream, MAX_MESSAGE_LEN, silence)
+                .await;
+            let Ok(read) = read else {
+                // In the middle of a COPY the connection cannot be reused: closed, which also aborts the COPY.
+                self.drop_connection();
+                self.farewell("25P03", IDLE_IN_TRANSACTION).await;
+                return Err(SessionError::ClientTimeout(IDLE_IN_TRANSACTION_TIMEOUT));
+            };
+            let first = match read {
                 Ok(Some(m)) => m,
                 Ok(None) => {
                     self.drop_connection();
@@ -1019,9 +1091,10 @@ where
 
     /// Ends a cycle that left the connection idle. A connection that needs no reset goes back to its pool before the
     /// reply is flushed, so a client that does not read never holds it. A dirty one is reset only once the client has
-    /// its reply (ParameterStatus included), and that flush is bounded by [`RESET_FLUSH_TIMEOUT`]: if it fails or
-    /// expires the client is closed, and the connection is still reset and returned. Either way the reply, with the
-    /// ParameterStatus values told, is already in the client's output buffer.
+    /// its reply (ParameterStatus included), and that flush is bounded by [`RESET_FLUSH_TIMEOUT`], or by
+    /// `client_write_timeout` if that is shorter: if it fails or expires the client is closed, and the connection is
+    /// still reset and returned. Either way the reply, with the ParameterStatus values told, is already in the
+    /// client's output buffer.
     async fn release_and_flush(&mut self) -> Result<(), SessionError> {
         let dirty = self
             .checkout
@@ -1031,9 +1104,11 @@ where
             self.release().await;
             return self.flush().await;
         }
-        let flushed = match tokio::time::timeout(RESET_FLUSH_TIMEOUT, self.flush()).await {
+        // Not `flush`: its timeout would close the connection, whose reply is read to the end here.
+        let limit = RESET_FLUSH_TIMEOUT.min(self.shared.config.node.client_write_timeout);
+        let flushed = match tokio::time::timeout(limit, self.write_out(None, "")).await {
             Ok(r) => r,
-            Err(_) => Err(SessionError::Client(std::io::ErrorKind::TimedOut)),
+            Err(_) => Err(SessionError::ClientTimeout(CLIENT_WRITE_TIMEOUT)),
         };
         self.release().await;
         flushed
@@ -1107,6 +1182,21 @@ where
             Ok(Ok(())) if conn.tx_status() == b'I' => put_back(conn).await,
             _ => conn.discard(),
         }
+    }
+}
+
+/// Runs a write to the client for at most `limit` (`None`: no limit), which `setting` configures.
+async fn within(
+    limit: Option<Duration>,
+    setting: &'static str,
+    write: impl Future<Output = std::io::Result<()>>,
+) -> Result<(), SessionError> {
+    match limit {
+        None => Ok(write.await?),
+        Some(limit) => match tokio::time::timeout(limit, write).await {
+            Ok(r) => Ok(r?),
+            Err(_) => Err(SessionError::ClientTimeout(setting)),
+        },
     }
 }
 
@@ -1424,16 +1514,29 @@ mod tests {
         Arc<Pool<UpstreamConnector>>,
         Arc<Mutex<Vec<String>>>,
     ) {
+        stall_setup_with(|_| {}).await
+    }
+
+    /// As [`stall_setup`] with `node` changed after validation, so that a timeout may be below its lower bound.
+    async fn stall_setup_with(
+        change: impl FnOnce(&mut NodeConfig),
+    ) -> (
+        Arc<Shared<UpstreamConnector>>,
+        Arc<Pool<UpstreamConnector>>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let log = Arc::new(Mutex::new(Vec::new()));
         tokio::spawn(stall_server(listener, log.clone()));
         let cfg = Arc::new(config(port));
-        let shared = Arc::new(
-            Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
-                .await
-                .unwrap(),
-        );
+        let mut shared = Shared::new(cfg.clone(), UpstreamConnector::new(cfg.clone()))
+            .await
+            .unwrap();
+        let mut changed = config(port);
+        change(&mut changed.node);
+        shared.config = Arc::new(changed);
+        let shared = Arc::new(shared);
         let pool = shared
             .registry
             .pool(&PoolKey {
@@ -1539,6 +1642,89 @@ mod tests {
         .await
         .expect("EOF after the buffered bytes")
         .unwrap();
+    }
+
+    /// Waits for the session of a client that does not read to end; the client must find the few bytes its stream
+    /// holds, all from the reply it was being sent, and then the end of the stream.
+    async fn assert_cut(
+        mut stalled: DuplexStream,
+        session: tokio::task::JoinHandle<Result<(), SessionError>>,
+        timeout: &'static str,
+    ) {
+        let ended = tokio::time::timeout(Duration::from_secs(3), session)
+            .await
+            .expect("the session of a client that does not read must end")
+            .unwrap();
+        assert!(
+            matches!(ended, Err(SessionError::ClientTimeout(t)) if t == timeout),
+            "{ended:?}"
+        );
+        let mut got = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stalled, &mut got)
+            .await
+            .unwrap();
+        assert!(got.len() <= 512, "written to after the timeout");
+        assert!(got.starts_with(b"D"), "the start of the first row");
+        assert!(got[20..].iter().all(|b| *b == b'x'), "only the first row");
+    }
+
+    /// A client that stops reading in the middle of a result, with the rest of the reply still to come from the
+    /// server: the connection is closed, not returned nor used again, and the client is sent nothing more.
+    #[tokio::test]
+    async fn write_timeout_discards_the_connection_and_closes_the_session() {
+        let limit = Duration::from_millis(300);
+        let (shared, pool, log) = stall_setup_with(|n| n.client_write_timeout = limit).await;
+        let start = tokio::time::Instant::now();
+        // More than FLUSH_AT, so the relay writes to the client before it has read the whole reply.
+        let query = format!("{}SELECT big\0", "SELECT big;".repeat(5));
+        let (stalled, session) = stalled_client(&shared, query.as_bytes()).await;
+        assert_cut(stalled, session, CLIENT_WRITE_TIMEOUT).await;
+        assert!(start.elapsed() >= limit);
+        let stats = pool.stats();
+        assert_eq!((stats.active, stats.idle), (0, 0), "never returned");
+        assert_eq!(shared.clients(), 0);
+        second_client_query(&shared).await;
+        let queries = log.lock().unwrap().clone();
+        assert_eq!(
+            queries,
+            [query.trim_end_matches('\0'), "SELECT 1"],
+            "nothing ran on the connection after the timeout"
+        );
+    }
+
+    /// Once its connection is released, a client that never reads the reply keeps its slot no longer than an idle one.
+    #[tokio::test]
+    async fn unread_reply_after_release_keeps_the_slot_for_the_idle_timeout_only() {
+        let (shared, pool, _log) = stall_setup_with(|n| {
+            n.client_write_timeout = Duration::from_millis(100);
+            n.client_idle_timeout = Some(Duration::from_millis(600));
+        })
+        .await;
+        let start = tokio::time::Instant::now();
+        let (stalled, session) = stalled_client(&shared, b"SELECT big\0").await;
+        assert_cut(stalled, session, CLIENT_IDLE_TIMEOUT).await;
+        assert!(start.elapsed() >= Duration::from_millis(600));
+        assert_eq!(pool.stats().idle, 1, "the connection went back at once");
+        assert_eq!(shared.clients(), 0);
+    }
+
+    /// The flush before the reset of a dirty connection waits for the shorter of 5 s and the write timeout.
+    #[tokio::test]
+    async fn dirty_reset_flush_obeys_a_shorter_write_timeout() {
+        let limit = Duration::from_millis(300);
+        let (shared, pool, log) = stall_setup_with(|n| n.client_write_timeout = limit).await;
+        let (stalled, session) = stalled_client(&shared, b"SET TIME ZONE -8; SELECT big\0").await;
+        let ended = tokio::time::timeout(Duration::from_secs(3), session)
+            .await
+            .expect("bounded by the write timeout")
+            .unwrap();
+        assert!(matches!(
+            ended,
+            Err(SessionError::ClientTimeout(CLIENT_WRITE_TIMEOUT))
+        ));
+        assert_eq!(pool.stats().idle, 1, "reset and returned");
+        assert!(log.lock().unwrap().last().unwrap().starts_with("RESET"));
+        drop(stalled);
     }
 
     #[test]

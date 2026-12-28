@@ -1,14 +1,13 @@
 //! A small raw-protocol client for the tests that need exact control over the messages (COPY, the extended
 //! protocol). It speaks protocol 3.0 and authenticates with SCRAM-SHA-256 only.
-// Each test binary uses a different part of this module.
-#![allow(dead_code)]
 
 use arco_proxy_core::Secret;
 use arco_proxy_core::protocol::{Message, read_message, write_message};
 use arco_proxy_core::{ScramClient, protocol::MAX_STARTUP_LEN};
 use bytes::BytesMut;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Duration;
 
 pub struct RawClient {
     stream: TcpStream,
@@ -272,6 +271,56 @@ impl RawClient {
     pub async fn query(&mut self, sql: &str) -> Vec<Message> {
         self.send_query(sql).await;
         self.until_ready().await
+    }
+}
+
+/// A logged-in client that can stop reading, as a suspended Lambda does.
+pub struct FrozenClient {
+    raw: RawClient,
+}
+
+/// What a [`FrozenClient`] found when it read again.
+pub struct Thawed {
+    /// The peer had closed the connection.
+    pub closed: bool,
+    /// The complete messages that had arrived before; a message cut short by the close is left out.
+    pub received: Vec<Message>,
+}
+
+impl FrozenClient {
+    /// Once a frozen client reads again, this long without a byte means nothing more is on its way.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    /// Logs in with protocol 3.0.
+    pub async fn connect(port: u16, user: &str, database: &str, password: &str) -> Self {
+        let raw = RawClient::connect(port, user, database, password)
+            .await
+            .expect("log in");
+        Self { raw }
+    }
+
+    /// The client underneath, to send any message and, while not frozen, to read the replies.
+    pub fn raw(&mut self) -> &mut RawClient {
+        &mut self.raw
+    }
+
+    /// Reads nothing for `time`, then reads whatever arrived, up to the end of the stream if the peer closed it.
+    pub async fn freeze(mut self, time: Duration) -> Thawed {
+        tokio::time::sleep(time).await;
+        let mut bytes = BytesMut::new();
+        let closed = loop {
+            match tokio::time::timeout(Self::QUIET, self.raw.stream.read_buf(&mut bytes)).await {
+                Ok(Ok(0) | Err(_)) => break true,
+                Ok(Ok(_)) => {}
+                Err(_) => break false,
+            }
+        };
+        let mut rest = &bytes[..];
+        let mut received = Vec::new();
+        while let Ok(m) = read_message(&mut rest, &mut BytesMut::new()).await {
+            received.push(m);
+        }
+        Thawed { closed, received }
     }
 }
 

@@ -229,6 +229,7 @@ impl ServerConn {
             .await
             .map_err(ServerError::Connect)?;
         let _ = tcp.set_nodelay(true);
+        crate::sockopt::server(&tcp);
         let addr = tcp.peer_addr().map_err(ServerError::Connect)?;
         let mut stream: Box<dyn Io> = match &upstream.tls {
             UpstreamTls::Disable => Box::new(tcp),

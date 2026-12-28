@@ -1,8 +1,6 @@
 //! The extended query protocol and prepared statements in transaction pooling, through the real binary. They need
 //! the throwaway PostgreSQL (`scripts/test-pg.sh up`) and skip when `ARCO_TEST_PG` is unset.
 
-mod raw;
-
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,7 +12,7 @@ use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
-use raw::{
+use test_support::raw::{
     Frame, RawClient, bind, close, describe, error_fields, execute, flush, parse, query, sync,
     tags, values,
 };

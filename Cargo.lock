@@ -29,6 +29,7 @@ dependencies = [
  "pbkdf2",
  "rand 0.9.5",
  "sha2 0.10.9",
+ "socket2",
  "stringprep",
  "subtle",
  "test-support",
@@ -962,6 +963,8 @@ dependencies = [
 name = "test-support"
 version = "0.1.0"
 dependencies = [
+ "arco-proxy-core",
+ "bytes",
  "rand 0.9.5",
  "tokio",
  "tokio-postgres",

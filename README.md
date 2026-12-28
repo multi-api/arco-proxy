@@ -9,16 +9,11 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
 console, metrics, configuration reload, AWS SSM Parameter Store as a configuration source, and Arco Cloud mode. Do
 not run it in production yet.
 
-> **Not yet safe to deploy.** Milestone 1 lacks protections that production needs:
+> **Not yet safe to deploy.** The proxy still lacks a protection that production needs:
 >
-> - **No timeout for a stuck client inside a transaction.** A client that freezes inside a transaction, or stops
->   reading in the middle of a result, keeps its server connection. Enough of them can take a whole upstream's
->   `upstream_max` away from the other tenants.
-> - **No client idle timeout and no TCP keep-alive.** A client that vanishes without closing its connection keeps its
->   client slot.
 > - **No cap on connections that have not logged in yet**, beyond `max_clients` and the 30 s startup timeout.
 >
-> These are the first work of the next milestone.
+> This is being worked on in the current milestone.
 
 ## What it is
 

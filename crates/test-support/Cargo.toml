@@ -10,6 +10,8 @@ publish = false
 workspace = true
 
 [dependencies]
+arco-proxy-core = { path = "../arco-proxy-core" }
+bytes = "1"
 rand = "0.9"
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "time"] }
 tokio-postgres = "0.7"
