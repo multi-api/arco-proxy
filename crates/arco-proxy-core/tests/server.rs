@@ -675,7 +675,7 @@ async fn an_empty_custom_value_hides_a_default() {
     }
 }
 
-/// The proxy would have to hold all of it before it could refuse it.
+/// One whose row would not be received whole.
 #[tokio::test]
 async fn a_huge_value_is_not_sent() {
     let Some(pg) = test_pg() else {
@@ -686,7 +686,7 @@ async fn a_huge_value_is_not_sent() {
     let asked = names(&["app.tenant"]);
     let question = settings_question(&asked).expect("a question");
     let none = ParamState::default();
-    for (len, sent) in [(65_536, true), (65_537, false), (5_000_000, false)] {
+    for (len, sent) in [(32_713, true), (32_714, false), (5_000_000, false)] {
         conn.simple(&format!(
             "SELECT count(set_config('app.tenant', repeat('x', {len}), false))"
         ))
@@ -694,10 +694,13 @@ async fn a_huge_value_is_not_sent() {
         .expect("set");
         let rows = conn.rows(&question, 1_000_000).await.expect("rows");
         let bytes: usize = rows.iter().flatten().flatten().map(Bytes::len).sum();
-        assert_eq!(bytes > 2 * 65_536, sent, "{len}: {bytes}");
+        assert_eq!(bytes > 2 * 32_713, sent, "{len}: {bytes}");
         assert!(sent || bytes < 100, "{len}: {bytes}");
-        // With its name, the first is too long for a record too.
-        assert!(settings_answer(&asked, rows, &none).is_none(), "{len}");
+        assert_eq!(
+            settings_answer(&asked, rows, &none).is_some(),
+            sent,
+            "{len}"
+        );
     }
 }
 

@@ -304,6 +304,17 @@ impl Env {
         }
     }
 
+    /// Waits until the server process `pid` is gone, and with it whatever it had still to run.
+    async fn ended(&self, pid: &str) {
+        let deadline = Instant::now() + SOON;
+        let sql = "select 1 from pg_stat_activity where pid = $1";
+        let pid: i32 = pid.parse().unwrap();
+        while !self.admin.query(sql, &[&pid]).await.unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "process {pid} is still there");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// The line `server_lost` of the pool, and nothing else that counts as one.
     async fn expect_lost(&self) {
         self.expect_lost_for("connection_failed").await;
@@ -464,6 +475,7 @@ async fn a_reply_over_max_server_message_is_a_lost_server() {
     for in_transaction in [false, true] {
         for sent in &over {
             let mut c = env.login().await;
+            let pid = backend_pid(&mut c).await;
             let passed = c.query(&row(longest_row)).await;
             assert_eq!(values(&passed)[0].len(), longest_row);
             assert_eq!(tags(&c.query(&copy(longest_line)).await), "HdcCZ");
@@ -484,6 +496,9 @@ async fn a_reply_over_max_server_message_is_a_lost_server() {
             if in_transaction {
                 assert_eq!(values(&left), ["0"]);
             }
+            // The server has the whole batch, and runs it to its end although the connection is closed. The proxy waits a
+            // second for that and no longer: what is committed later would be counted for the next case.
+            env.ended(&pid).await;
             other.query("delete from t where n = -1").await;
             let after = env.at_rest().await;
             assert_eq!(after["server_lost_total"], lost);

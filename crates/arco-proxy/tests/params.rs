@@ -1695,13 +1695,22 @@ async fn without_an_answer_the_client_has_what_it_had_before() {
     }
 }
 
-/// Two digits for each byte of the value do not fit in a message, which would cost the connection. So it is not sent, and
-/// cannot be told from another client's: it is lost, but nothing else is.
+/// Two digits for each byte of the value do not fit in a message that the proxy holds whole, however long a message may
+/// be. So it is not sent, and cannot be told from another client's: it is lost, but nothing else is.
 #[tokio::test]
 async fn a_value_too_long_for_the_answer_is_lost_alone() {
-    let Some(env) = setup_with("setbig", "max_server_message = \"64KiB\"").await else {
-        return;
-    };
+    for (test, node) in [
+        ("setbig", "max_server_message = \"64KiB\""),
+        ("setbig_most", ""),
+    ] {
+        let Some(env) = setup_with(test, node).await else {
+            return;
+        };
+        lost_alone(&env).await;
+    }
+}
+
+async fn lost_alone(env: &Env) {
     let mut a = env.raw().await;
     let backend = pid(&mut a).await;
     let big = format!("set app.big = '{}'", "x".repeat(40_000));

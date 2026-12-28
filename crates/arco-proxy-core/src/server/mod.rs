@@ -3,6 +3,8 @@
 //! Neither [`ServerConn::send`] nor [`ServerConn::recv`] is cancel-safe (a partly read or written message would corrupt
 //! the stream): never race them in `tokio::select!` and drop the connection if one of them is cancelled. To write a
 //! long batch without deadlocking against a server that blocks on its own output, use [`ServerConn::send_or_recv`].
+//!
+//! [`ServerConn::receive`] never holds a long message whole: it gives one in parts ([`LargeReply`]).
 
 mod auth;
 mod outgoing;
@@ -19,7 +21,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
@@ -44,8 +46,39 @@ pub(crate) const SHARED_TEXT: usize = 128;
 /// Buffers written with one call to the operating system or to TLS.
 const SLICES: usize = 32;
 
-/// Room made in the receive buffer when it is not known what comes.
-const READ_CHUNK: usize = 64 * 1024;
+/// Room made in the receive buffer when it is not known what comes. A message that announces more is received in parts
+/// of at most this size.
+pub(crate) const READ_CHUNK: usize = 64 * 1024;
+
+/// Longest message of a kind the proxy reads whole (ParameterStatus, CommandComplete, ReadyForQuery, BackendKeyData).
+const MAX_WHOLE: usize = 1024 * 1024;
+
+/// What [`ServerConn::receive`] gives.
+#[derive(Debug)]
+pub(crate) enum Received {
+    Whole(Message),
+    Large(LargeReply),
+}
+
+/// The header of a message longer than [`READ_CHUNK`] (64 KiB), and its first part.
+pub(crate) struct LargeReply {
+    pub tag: u8,
+    /// The length the header announces: that of the body, and 4.
+    pub len: usize,
+    /// The body up to where the message has filled a chunk. Of an error it has the severity and the SQLSTATE, which
+    /// PostgreSQL sends first.
+    pub first: Bytes,
+}
+
+/// Without the content, as for a [`Message`].
+impl fmt::Debug for LargeReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LargeReply")
+            .field("tag", &(self.tag as char))
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Why talking to an upstream server failed. Never carries a password or query text.
 #[derive(Debug)]
@@ -59,10 +92,11 @@ pub enum ServerError {
     /// Authentication failed. The text is built here, or is the SQLSTATE and message the server gave.
     Auth(String),
     Protocol(&'static str),
-    /// A message of a reply announced more than `max_server_message`. Its body was not read.
+    /// A message of a reply announced more than `max_server_message`, or than [`MAX_WHOLE`] if it is of a kind that is
+    /// read whole. Its body was not read.
     ReplyTooLarge,
-    /// The rows of a query of the proxy's own ([`ServerConn::rows`]) would take more memory than it allows. The
-    /// reply was read to its end: the connection stays usable.
+    /// The rows of a query of the proxy's own ([`ServerConn::rows`]) would take more memory than it allows, or one of
+    /// them is longer than 64 KiB. The reply was read to its end: the connection stays usable.
     QueryReplyTooLarge {
         bytes: usize,
         max_bytes: usize,
@@ -82,9 +116,9 @@ impl fmt::Display for ServerError {
             Self::Tls(m) => write!(f, "upstream TLS error: {m}"),
             Self::Auth(m) => write!(f, "upstream authentication failed: {m}"),
             Self::Protocol(m) => write!(f, "upstream protocol error: {m}"),
-            Self::ReplyTooLarge => {
-                f.write_str("a message of the upstream exceeds max_server_message")
-            }
+            Self::ReplyTooLarge => f.write_str(
+                "a message of the upstream exceeds max_server_message or the limit of its kind",
+            ),
             Self::QueryReplyTooLarge { bytes, max_bytes } => write!(
                 f,
                 "the reply of an internal query was larger than allowed: {bytes} bytes, at most {max_bytes}"
@@ -192,6 +226,8 @@ pub struct ServerConn {
     stream: Box<dyn Io>,
     /// Bytes read from the server that are not yet returned as messages.
     buf: BytesMut,
+    /// How much of the body of a large message [`Self::receive`] and [`Self::next_part`] have not returned yet.
+    large_left: usize,
     /// Set at creation, never changed: private so that nothing can move the connection to another pool.
     pool: PoolKey,
     pub backend_pid: i32,
@@ -287,6 +323,7 @@ impl ServerConn {
             standby_reported: None,
             stream,
             buf,
+            large_left: 0,
             pool: pool.key.clone(),
             backend_pid: conn_info.pid,
             backend_key: conn_info.key,
@@ -405,6 +442,86 @@ impl ServerConn {
         }
     }
 
+    /// Reads the next message, one that announces more than 64 KiB only up to its first part: [`Self::next_part`] gives the
+    /// rest, all of which has to be read before the next message. Keeps `params` and `tx_status` current as
+    /// [`Self::recv`] does; the messages that takes are always whole.
+    ///
+    /// A message that is too long is refused by its header, before anything of it is returned. Cancel-safe.
+    pub(crate) async fn receive(&mut self) -> Result<Received, ServerError> {
+        let len = loop {
+            match self.next_len()? {
+                Some(len) => break len,
+                None => self.fill(5).await?,
+            }
+        };
+        let tag = self.buf[0];
+        let read_whole = matches!(tag, b'S' | b'C' | b'Z' | b'K');
+        if read_whole && len > MAX_WHOLE {
+            return Err(ServerError::ReplyTooLarge);
+        }
+        if len > READ_CHUNK && !read_whole {
+            self.fill(READ_CHUNK).await?;
+            let mut first = self.buf.split_to(READ_CHUNK);
+            first.advance(5);
+            self.large_left = len - 4 - first.len();
+            return Ok(Received::Large(LargeReply {
+                tag,
+                len,
+                first: first.freeze(),
+            }));
+        }
+        self.fill(1 + len).await?;
+        let msg = self
+            .take_message()?
+            .ok_or(ServerError::Protocol("incomplete message"))?;
+        if len > READ_CHUNK {
+            // Not a byte of the room this one took is kept.
+            self.buf = BytesMut::from(&self.buf[..]);
+        }
+        Ok(Received::Whole(msg))
+    }
+
+    /// The next part of the large message, at most 64 KiB; None after its last. Cancel-safe.
+    pub(crate) async fn next_part(&mut self) -> Result<Option<Bytes>, ServerError> {
+        if self.large_left == 0 {
+            return Ok(None);
+        }
+        self.fill(1).await?;
+        let len = self.large_left.min(self.buf.len()).min(READ_CHUNK);
+        self.large_left -= len;
+        Ok(Some(self.buf.split_to(len).freeze()))
+    }
+
+    /// Reads the parts of the large message that are left, if any, and throws them away.
+    pub(crate) async fn skip_parts(&mut self) -> Result<(), ServerError> {
+        while self.next_part().await?.is_some() {}
+        Ok(())
+    }
+
+    /// Reads until `need` bytes are in the buffer: never more than that or a chunk in all, and the buffer has room for no
+    /// more than two chunks unless `need` is more. Cancel-safe: what was read stays in the buffer.
+    async fn fill(&mut self, need: usize) -> Result<(), ServerError> {
+        let room = need.max(READ_CHUNK);
+        while self.buf.len() < need {
+            if self.buf.capacity() < room {
+                self.buf.reserve(room - self.buf.len());
+            }
+            if self.buf.capacity() > room.max(2 * READ_CHUNK) {
+                // What a longer message left.
+                let mut smaller = BytesMut::with_capacity(room);
+                smaller.extend_from_slice(&self.buf);
+                self.buf = smaller;
+            }
+            let free = room - self.buf.len();
+            let mut free = (&mut self.buf).limit(free);
+            let read = self.stream.read_buf(&mut free).await;
+            if read.map_err(ServerError::Connect)? == 0 {
+                return Err(ServerError::Connect(io::ErrorKind::UnexpectedEof.into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Writes what is left of `out` (from `pos`) and flushes, reading what the server sends meanwhile, so that a long
     /// batch cannot deadlock against a server that has stopped reading because its own output is not being read.
     /// Returns a message as soon as one is complete (call again to go on writing; `pos` keeps the progress) and `None`
@@ -488,6 +605,20 @@ impl ServerConn {
         Some(u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize)
     }
 
+    /// [`Self::announced_len`] of the next message, refused if it is not one the proxy takes.
+    fn next_len(&self) -> Result<Option<usize>, ServerError> {
+        if self.large_left > 0 {
+            return Err(ServerError::Protocol(
+                "the large message before was not read to its end",
+            ));
+        }
+        match self.announced_len() {
+            Some(len) if len < 4 => Err(ServerError::Protocol("message length is below 4")),
+            Some(len) if len > self.max_message => Err(ServerError::ReplyTooLarge),
+            len => Ok(len),
+        }
+    }
+
     /// How much room to make before the next read: for the rest of the current message, which [`Self::take_message`] has
     /// found to be no longer than allowed. All at once: a buffer that grew by steps would be copied to a larger one, and
     /// both be held. What the server has not sent yet is address space, not memory.
@@ -501,15 +632,9 @@ impl ServerConn {
     /// A complete message from the buffer, without reading. One that is too long is refused by its header, with no more
     /// of it read than came along.
     fn take_message(&mut self) -> Result<Option<Message>, ServerError> {
-        let Some(len) = self.announced_len() else {
+        let Some(len) = self.next_len()? else {
             return Ok(None);
         };
-        if len < 4 {
-            return Err(ServerError::Protocol("message length is below 4"));
-        }
-        if len > self.max_message {
-            return Err(ServerError::ReplyTooLarge);
-        }
         if self.buf.len() < 1 + len {
             return Ok(None);
         }
@@ -553,7 +678,7 @@ impl ServerConn {
     /// end of the stream or an error waiting to be read means it cannot. Costs one system call, sends nothing and
     /// never waits. For a connection between transactions, before it is used again.
     pub fn is_usable(&mut self) -> bool {
-        self.buf.is_empty() && !self.stream.has_pending()
+        self.buf.is_empty() && self.large_left == 0 && !self.stream.has_pending()
     }
 
     /// Closes the connection, with `goodbye` telling the server so with `Terminate` if the socket takes it at once. Does
@@ -599,7 +724,8 @@ impl ServerConn {
     }
 
     /// Runs `sql` as a simple query up to ReadyForQuery. If the server reports an error the connection is still read to
-    /// ReadyForQuery (so it stays usable) and `Fatal { sqlstate }` is returned afterwards.
+    /// ReadyForQuery (so it stays usable) and `Fatal { sqlstate }` is returned afterwards. Nothing of the reply is kept, and
+    /// what is long is thrown away as it comes.
     pub async fn simple(&mut self, sql: &str) -> Result<(), ServerError> {
         self.query(sql, |_| {}).await
     }
@@ -623,7 +749,8 @@ impl ServerConn {
     ///
     /// `max_bytes` bounds what is kept: the bytes of all values, plus the size of a row for each row and of a value for
     /// each column, NULL or not. With more, as with an error of the server, what remains of the reply is read and
-    /// discarded and the error returned after ReadyForQuery. A single message over `max_server_message` is different:
+    /// discarded and the error returned after ReadyForQuery. A row longer than 64 KiB is always more: it is thrown away as
+    /// it comes, and the rest is not returned without it. A single message over `max_server_message` is different:
     /// it yields [`ServerError::ReplyTooLarge`] at once and leaves the connection unusable.
     pub async fn rows(
         &mut self,
@@ -632,39 +759,56 @@ impl ServerConn {
     ) -> Result<Vec<Vec<Option<Bytes>>>, ServerError> {
         let mut rows = Vec::new();
         let mut bytes = 0usize;
+        let mut limit = max_bytes;
         let mut malformed = false;
-        self.query(sql, |payload| match data_row(payload) {
-            Some(row) => {
-                let values: usize = row.iter().flatten().map(Bytes::len).sum();
-                let size = size_of::<Vec<Option<Bytes>>>()
-                    .saturating_add(row.len().saturating_mul(size_of::<Option<Bytes>>()))
-                    .saturating_add(values);
-                bytes = bytes.saturating_add(size);
-                if bytes <= max_bytes {
+        self.query(sql, |reply| {
+            let (columns, values, row) = match reply {
+                Received::Whole(msg) => match data_row(msg.payload) {
+                    Some(row) => {
+                        let values = row.iter().flatten().map(Bytes::len).sum();
+                        (row.len(), values, Some(row))
+                    }
+                    None => return malformed = true,
+                },
+                Received::Large(large) => match large_row(&large) {
+                    Some((columns, values)) => {
+                        limit = limit.min(READ_CHUNK);
+                        (columns, values, None)
+                    }
+                    None => return malformed = true,
+                },
+            };
+            let size = size_of::<Vec<Option<Bytes>>>()
+                .saturating_add(columns.saturating_mul(size_of::<Option<Bytes>>()))
+                .saturating_add(values);
+            bytes = bytes.saturating_add(size);
+            match row {
+                Some(row) if bytes <= limit => {
                     // Copies: a slice of the read buffer would keep all of its allocation.
                     let copy = |v: Bytes| Bytes::copy_from_slice(&v);
                     rows.push(row.into_iter().map(|v| v.map(copy)).collect());
-                } else {
-                    rows = Vec::new();
                 }
+                _ => rows = Vec::new(),
             }
-            None => malformed = true,
         })
         .await?;
         if malformed {
             return Err(ServerError::Protocol("malformed DataRow"));
         }
-        if bytes > max_bytes {
-            return Err(ServerError::QueryReplyTooLarge { bytes, max_bytes });
+        if bytes > limit {
+            return Err(ServerError::QueryReplyTooLarge {
+                bytes,
+                max_bytes: limit,
+            });
         }
         Ok(rows)
     }
 
-    /// What [`Self::simple`] and [`Self::rows`] share. `data_row` is given the payload of every DataRow.
+    /// What [`Self::simple`] and [`Self::rows`] share. `data_row` is given every DataRow, a large one by its first part.
     async fn query(
         &mut self,
         sql: &str,
-        mut data_row: impl FnMut(Bytes),
+        mut data_row: impl FnMut(Received),
     ) -> Result<(), ServerError> {
         if sql.as_bytes().contains(&0) {
             return Err(ServerError::Protocol("query contains a NUL byte"));
@@ -678,13 +822,18 @@ impl ServerConn {
         self.send(&out).await?;
         let mut failure = None;
         loop {
-            let msg = self.recv().await?;
-            match msg.tag {
+            let reply = self.receive().await?;
+            let (tag, start) = match &reply {
+                Received::Whole(msg) => (msg.tag, &msg.payload),
+                Received::Large(large) => (large.tag, &large.first),
+            };
+            match tag {
                 b'Z' => break,
-                b'D' => data_row(msg.payload),
-                b'E' if failure.is_none() => failure = Some(parse_error(&msg.payload).0),
+                b'D' => data_row(reply),
+                b'E' if failure.is_none() => failure = Some(parse_error(start).0),
                 _ => {}
             }
+            self.skip_parts().await?;
         }
         match failure {
             Some(sqlstate) => Err(ServerError::Fatal { sqlstate }),
@@ -710,11 +859,29 @@ fn data_row(mut payload: Bytes) -> Option<Vec<Option<Bytes>>> {
     payload.is_empty().then_some(row)
 }
 
+/// The number of columns of a large DataRow and the bytes of its values, which follow from its length: before each value
+/// stands a word, NULL or not. `None` if it is not one.
+fn large_row(large: &LargeReply) -> Option<(usize, usize)> {
+    let columns = usize::from(large.first.clone().try_get_u16().ok()?);
+    let values = large.len.checked_sub(4 + 2 + 4 * columns)?;
+    Some((columns, values))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use tokio::io::{DuplexStream, duplex};
+
     use crate::Secret;
+
+    impl Io for DuplexStream {
+        fn has_pending(&mut self) -> bool {
+            false
+        }
+
+        fn try_terminate(&mut self) {}
+    }
 
     pub(super) fn pool() -> PoolConfig {
         PoolConfig {
@@ -833,6 +1000,262 @@ mod tests {
         let (out, mut pos) = (out.finish(), WritePos::default());
         let refused = conn.send_or_recv(&out, &mut pos).await;
         assert!(matches!(refused, Err(ServerError::ReplyTooLarge)));
+    }
+
+    /// The most room the receive buffer may have, however long the messages.
+    const MOST: usize = 128 * 1024;
+
+    /// A logged-in connection, from here on over a pipe that holds `size` bytes, and the server's end of it.
+    async fn piped(size: usize) -> (ServerConn, DuplexStream) {
+        let (mut conn, _) = connected().await;
+        let (near, far) = duplex(size);
+        conn.stream = Box::new(near);
+        (conn, far)
+    }
+
+    /// `len` bytes that show where in the message each was.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    async fn large(conn: &mut ServerConn) -> LargeReply {
+        match conn.receive().await {
+            Ok(Received::Large(large)) => large,
+            Ok(Received::Whole(msg)) => panic!("whole: {msg:?}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    async fn whole(conn: &mut ServerConn) -> Message {
+        match conn.receive().await {
+            Ok(Received::Whole(msg)) => msg,
+            Ok(Received::Large(large)) => panic!("in parts: {}", large.len),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// The body of a large message, its parts put together.
+    async fn body(conn: &mut ServerConn, large: LargeReply) -> Vec<u8> {
+        let mut all = large.first.to_vec();
+        assert!(all.len() <= READ_CHUNK);
+        while let Some(part) = conn.next_part().await.unwrap() {
+            assert!((1..=READ_CHUNK).contains(&part.len()), "{}", part.len());
+            assert!(conn.buf.capacity() <= MOST, "{}", conn.buf.capacity());
+            all.extend_from_slice(&part);
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn a_large_message_comes_in_parts() {
+        let row = pattern(10 << 20);
+        // The server's bytes come in little pieces, in chunks, or more at a time than is read at once.
+        for size in [1000, READ_CHUNK, 1 << 20] {
+            let (mut conn, mut server) = piped(size).await;
+            let sent = [framed(b'D', &row), framed(b'D', &row), framed(b'Z', b"T")].concat();
+            let writer = tokio::spawn(async move {
+                server.write_all(&sent).await.unwrap();
+                server
+            });
+            for _ in 0..2 {
+                let first = large(&mut conn).await;
+                assert_eq!((first.tag, first.len), (b'D', row.len() + 4));
+                // Enough to look into, however little has come at once.
+                assert_eq!(first.first.len(), READ_CHUNK - 5);
+                assert!(conn.buf.capacity() <= MOST);
+                assert!(body(&mut conn, first).await == row, "{size}");
+                assert!(conn.next_part().await.unwrap().is_none());
+            }
+            // What follows is read from the right place.
+            assert_eq!(whole(&mut conn).await.tag, b'Z');
+            assert_eq!(conn.tx_status(), b'T');
+            assert!(conn.buf.is_empty());
+            writer.await.unwrap();
+        }
+    }
+
+    /// The length is the one the message announces, as for `max_server_message`.
+    #[tokio::test]
+    async fn one_byte_around_the_limit() {
+        let (mut conn, mut server) = piped(1 << 20).await;
+        let row = pattern(READ_CHUNK - 3);
+        let sent = [framed(b'D', &row[1..]), framed(b'D', &row)].concat();
+        server.write_all(&sent).await.unwrap();
+        let msg = whole(&mut conn).await;
+        assert!(msg.tag == b'D' && msg.payload == row[1..]);
+        let first = large(&mut conn).await;
+        assert_eq!(first.len, READ_CHUNK + 1);
+        assert!(body(&mut conn, first).await == row);
+        assert!(conn.buf.capacity() <= MOST);
+    }
+
+    #[tokio::test]
+    async fn a_part_dropped_halfway_is_not_lost() {
+        let row = pattern(300_000);
+        let sent = [framed(b'D', &row), framed(b'Z', b"I")].concat();
+        let (mut conn, mut server) = piped(1 << 20).await;
+        let soon = Duration::from_millis(20);
+        // Within the header, the first part, a later one and the last, and right after it.
+        let mut from = 0;
+        for to in [3, 40_000] {
+            server.write_all(&sent[from..to]).await.unwrap();
+            from = to;
+            let cut = tokio::time::timeout(soon, conn.receive()).await;
+            assert!(cut.is_err(), "{to}");
+        }
+        server.write_all(&sent[from..150_000]).await.unwrap();
+        from = 150_000;
+        let mut got = large(&mut conn).await.first.to_vec();
+        for to in [150_001, 299_000, 300_005] {
+            while let Ok(part) = tokio::time::timeout(soon, conn.next_part()).await {
+                match part.unwrap() {
+                    Some(part) => got.extend_from_slice(&part),
+                    None => panic!("ended after {}", got.len()),
+                }
+            }
+            assert_eq!(got.len(), from - 5);
+            server.write_all(&sent[from..to]).await.unwrap();
+            from = to;
+        }
+        while let Some(part) = conn.next_part().await.unwrap() {
+            got.extend_from_slice(&part);
+        }
+        assert!(got == row);
+        let cut = tokio::time::timeout(soon, conn.receive()).await;
+        assert!(cut.is_err());
+        server.write_all(&sent[from..]).await.unwrap();
+        assert_eq!(whole(&mut conn).await.tag, b'Z');
+    }
+
+    #[tokio::test]
+    async fn too_long_is_refused_from_the_header() {
+        const MAX: usize = 100_000;
+        for &tag in b"DdENASTtGCKZ" {
+            let (mut conn, mut server) = piped(1 << 20).await;
+            conn.set_max_message(MAX);
+            // Nothing of the body comes.
+            let header = [&[tag][..], &(MAX as u32 + 1).to_be_bytes()].concat();
+            server.write_all(&header).await.unwrap();
+            let refused = tokio::time::timeout(Duration::from_secs(5), conn.receive()).await;
+            assert!(matches!(refused, Ok(Err(ServerError::ReplyTooLarge))));
+            assert!(conn.buf[..] == header && conn.buf.capacity() <= MOST);
+            assert!(conn.next_part().await.unwrap().is_none());
+        }
+        let (mut conn, mut server) = piped(1 << 20).await;
+        conn.set_max_message(MAX);
+        server
+            .write_all(&framed(b'D', &pattern(MAX - 4)))
+            .await
+            .unwrap();
+        assert_eq!(large(&mut conn).await.len, MAX);
+    }
+
+    #[tokio::test]
+    async fn a_long_parameter_report_is_whole() {
+        let (mut conn, mut server) = piped(4 << 20).await;
+        let value = "v".repeat(900 * 1024);
+        let report = framed(b'S', format!("app.long\0{value}\0").as_bytes());
+        let sent = [report, framed(b'C', b"SET\0"), framed(b'Z', b"I")].concat();
+        server.write_all(&sent).await.unwrap();
+        assert_eq!(whole(&mut conn).await.tag, b'S');
+        assert!(conn.params["app.long"] == value);
+        // The room it took is given back.
+        assert!(conn.buf.capacity() <= MOST, "{}", conn.buf.capacity());
+        assert_eq!(whole(&mut conn).await.tag, b'C');
+        assert_eq!(whole(&mut conn).await.tag, b'Z');
+        assert!(conn.buf.is_empty() && conn.buf.capacity() <= MOST);
+    }
+
+    #[tokio::test]
+    async fn one_past_the_fixed_limit_is_refused() {
+        for &tag in b"SCZK" {
+            let (mut conn, mut server) = piped(4 << 20).await;
+            let longest = framed(tag, &vec![b'I'; MAX_WHOLE - 4]);
+            server.write_all(&longest).await.unwrap();
+            assert_eq!(whole(&mut conn).await.payload.len(), MAX_WHOLE - 4);
+            let header = [&[tag][..], &(MAX_WHOLE as u32 + 1).to_be_bytes()].concat();
+            server.write_all(&header).await.unwrap();
+            let refused = tokio::time::timeout(Duration::from_secs(5), conn.receive()).await;
+            assert!(matches!(refused, Ok(Err(ServerError::ReplyTooLarge))));
+            assert!(conn.buf.capacity() <= MOST);
+        }
+    }
+
+    /// Whatever else is read would be taken from the middle of the message.
+    #[tokio::test]
+    async fn nothing_else_is_read_before_the_last_part() {
+        let (mut conn, mut server) = piped(1 << 20).await;
+        server
+            .write_all(&framed(b'D', &pattern(200_000)))
+            .await
+            .unwrap();
+        let first = large(&mut conn).await;
+        assert!(matches!(
+            conn.receive().await,
+            Err(ServerError::Protocol(_))
+        ));
+        assert!(matches!(conn.recv().await, Err(ServerError::Protocol(_))));
+        assert!(!conn.is_usable());
+        assert!(body(&mut conn, first).await == pattern(200_000));
+        assert!(conn.is_usable());
+    }
+
+    /// Answers the next query with `reply`.
+    async fn answers(mut server: DuplexStream, reply: Vec<u8>) -> DuplexStream {
+        let query = crate::protocol::read_message(&mut server, &mut BytesMut::new()).await;
+        assert_eq!(query.unwrap().tag, b'Q');
+        server.write_all(&reply).await.unwrap();
+        server
+    }
+
+    #[tokio::test]
+    async fn own_queries_throw_large_rows_away() {
+        let (mut conn, mut server) = piped(READ_CHUNK).await;
+        let end = [framed(b'C', b"SELECT 1\0"), framed(b'Z', b"I")].concat();
+        let value = pattern(10 << 20);
+        let columns = [&2u16.to_be_bytes()[..], &(value.len() as i32).to_be_bytes()].concat();
+        let null = (-1i32).to_be_bytes();
+        let row = framed(b'D', &[&columns[..], &value, &null].concat());
+
+        let reply = [row.clone(), end.clone()].concat();
+        let answered = tokio::spawn(answers(server, reply));
+        conn.simple("select").await.unwrap();
+        assert!(conn.buf.is_empty() && conn.buf.capacity() <= MOST);
+        server = answered.await.unwrap();
+
+        // Rows are refused rather than returned without it, however much is allowed.
+        let small = framed(
+            b'D',
+            &[&1u16.to_be_bytes()[..], &1i32.to_be_bytes(), b"1"].concat(),
+        );
+        let reply = [small.clone(), row, small.clone(), end.clone()].concat();
+        let answered = tokio::spawn(answers(server, reply));
+        let refused = conn.rows("select", usize::MAX).await;
+        let (a_row, a_value) = (size_of::<Vec<Option<Bytes>>>(), size_of::<Option<Bytes>>());
+        let size = value.len() + 2 + 3 * a_row + 4 * a_value;
+        assert!(
+            matches!(
+                refused,
+                Err(ServerError::QueryReplyTooLarge { bytes, max_bytes: READ_CHUNK }) if bytes == size
+            ),
+            "{refused:?}"
+        );
+        assert!(conn.buf.is_empty() && conn.buf.capacity() <= MOST);
+        server = answered.await.unwrap();
+
+        // Of an error the code is all that is told; a notice changes nothing.
+        let long = |head: &[u8]| [head, &vec![b'x'; 10 << 20], b"\0\0"].concat();
+        let error = framed(b'E', &long(b"SERROR\0VERROR\0C22012\0M"));
+        let notice = framed(b'N', &long(b"SNOTICE\0VNOTICE\0C00000\0M"));
+        let reply = [notice, small, end.clone()].concat();
+        let answered = tokio::spawn(answers(server, reply));
+        assert_eq!(conn.rows("select", 1000).await.unwrap().len(), 1);
+        let reply = [error, framed(b'Z', b"I")].concat();
+        let answered = tokio::spawn(answers(answered.await.unwrap(), reply));
+        let failed = conn.simple("select").await;
+        assert!(matches!(failed, Err(ServerError::Fatal { sqlstate }) if sqlstate == "22012"));
+        assert!(conn.is_usable() && conn.buf.capacity() <= MOST);
+        answered.await.unwrap();
     }
 
     #[tokio::test]

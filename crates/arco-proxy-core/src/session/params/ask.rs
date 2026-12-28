@@ -10,6 +10,7 @@ use super::own::Said;
 use super::startup::startup_literal;
 use super::state::Touched;
 use super::{MAX_PARAM_BYTES, MAX_PARAMS, ParamState};
+use crate::server::READ_CHUNK;
 
 /// PostgreSQL cuts every identifier in the text of a statement to this length.
 const MAX_IDENTIFIER: usize = 63;
@@ -74,9 +75,9 @@ impl fmt::Display for Unanswered {
 /// The value comes as hex of its UTF-8, so that `client_encoding` does not change it. The collation is given because
 /// names are folded as in English, whatever the language of the database (`IntervalStyle` in Turkish).
 ///
-/// The third column is the length of the value, and one too long for a record is not sent: the proxy would have to hold it
-/// all before it could refuse it. Neither is one whose row would be longer than `max_message`, the longest message the
-/// proxy takes from the server: that would cost the connection.
+/// The third column is the length of the value, and one whose row would be longer than [`READ_CHUNK`] is not sent: the
+/// proxy holds no such row, and would have no answer for the other names either. Neither is one whose row would be longer
+/// than `max_message`, the longest message the proxy takes from the server: that would cost the connection.
 ///
 /// The last four are what it takes to recognise a value of the client's in the server's spelling ([`Said::is`]) and the
 /// one that `RESET` gives. After a `SET LOCAL` the server calls that one a value of the session.
@@ -93,7 +94,7 @@ pub(crate) fn question(names: &BTreeSet<String>, max_message: usize) -> Option<S
         .map(|(i, name)| format!("({i}, '{name}')"))
         .collect();
     const VALUE: &str = "pg_catalog.current_setting(v.n, true)";
-    let longest = MAX_PARAM_BYTES.min(max_message.saturating_sub(ROW_REST) / 2);
+    let longest = max_message.min(READ_CHUNK).saturating_sub(ROW_REST) / 2;
     Some(format!(
         "SELECT v.i, s.source, pg_catalog.octet_length({VALUE}), \
          CASE WHEN pg_catalog.octet_length({VALUE}) OPERATOR(pg_catalog.>) {longest} THEN NULL \
@@ -390,10 +391,11 @@ mod tests {
         let app = names(&["app.a"]);
         let of = |max| super::question(&app, max).unwrap();
         let limit = |n: usize| format!("OPERATOR(pg_catalog.>) {n} THEN NULL");
-        // The least that `max_server_message` can be: 110 + 2 * 32,713 = 65,536.
+        // 110 + 2 * 32,713 = 65,536: the longest message that is received whole, and the least that `max_server_message`
+        // can be.
         assert!(of(65_536).contains(&limit(32_713)));
-        assert!(of(131_182).contains(&limit(MAX_PARAM_BYTES)));
-        assert!(of(131_181).contains(&limit(MAX_PARAM_BYTES - 1)));
+        assert!(of(65_535).contains(&limit(32_712)));
+        assert!(of(usize::MAX).contains(&limit(32_713)));
     }
 
     #[test]
@@ -404,7 +406,7 @@ mod tests {
                 "SELECT v.i, s.source, \
                  pg_catalog.octet_length(pg_catalog.current_setting(v.n, true)), \
                  CASE WHEN pg_catalog.octet_length(pg_catalog.current_setting(v.n, true)) \
-                 OPERATOR(pg_catalog.>) 65536 THEN NULL \
+                 OPERATOR(pg_catalog.>) 32713 THEN NULL \
                  ELSE pg_catalog.encode(pg_catalog.convert_to(\
                  pg_catalog.current_setting(v.n, true), 'UTF8'), 'hex') END, \
                  s.vartype, s.unit, \

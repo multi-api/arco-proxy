@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::memory::{Full, OUT_OF_MEMORY, Reservation};
 use crate::pool::Connector;
 use crate::protocol::{Message, error_response, ready_for_query, write_message};
-use crate::server::{Outgoing, ServerConn, ServerError, WritePos};
+use crate::server::{LargeReply, Outgoing, Received, ServerConn, ServerError, WritePos};
 
 use super::error::SessionError;
 use super::extended::{Event, Plan, Request, Start, memory_cost};
@@ -350,7 +350,8 @@ where
         self.send_plan(plan, memory).await
     }
 
-    /// Closes a server-side statement between two batches. Returns false if the server answered with an error.
+    /// Closes a server-side statement between two batches. Returns false if the server answered with an error. A notice too
+    /// long to be received whole is not passed on: PostgreSQL has none to say about a `Close`.
     async fn close_statement(&mut self, statement: StatementId) -> Result<bool, SessionError> {
         let mut target = vec![b'S'];
         target.extend_from_slice(statement.server_name().as_bytes());
@@ -364,10 +365,23 @@ where
         }
         let mut closed = false;
         loop {
-            let msg = match conn.recv().await {
-                Ok(m) => m,
+            let received = match conn.receive().await {
+                Ok(r) => r,
                 Err(e) => return self.server_failed(&e).await.map(|()| false),
             };
+            let (msg, long) = match received {
+                Received::Whole(msg) => (msg, false),
+                Received::Large(LargeReply { tag, first, .. }) => (
+                    Message {
+                        tag,
+                        payload: first,
+                    },
+                    true,
+                ),
+            };
+            if let Err(e) = conn.skip_parts().await {
+                return self.server_failed(&e).await.map(|()| false);
+            }
             match msg.tag {
                 b'3' => closed = true,
                 b'E' if is_fatal(&msg.payload) => {
@@ -375,6 +389,7 @@ where
                 }
                 b'E' => closed = false,
                 b'S' => self.params.relay_status(&msg, &mut self.out),
+                b'N' | b'A' if long => {}
                 b'N' | b'A' => write_message(&mut self.out, msg.tag, &msg.payload),
                 b'Z' if conn.tx_status() == b'I' => return Ok(closed),
                 _ => return self.desync().await.map(|()| false),
@@ -597,8 +612,12 @@ pub(super) async fn sync(conn: &mut ServerConn) -> Result<(), ServerError> {
     let mut out = BytesMut::new();
     write_message(&mut out, b'S', &[]);
     conn.send(&out).await?;
-    while conn.recv().await?.tag != b'Z' {}
-    Ok(())
+    loop {
+        match conn.receive().await? {
+            Received::Whole(msg) if msg.tag == b'Z' => return Ok(()),
+            _ => conn.skip_parts().await?,
+        }
+    }
 }
 
 /// Whether an ErrorResponse has severity FATAL or PANIC (the server closes the connection after it).

@@ -395,7 +395,8 @@ A connection over `max_unauthenticated` is closed at once, without a message.
   with more than 256 different values, that can be the value from before the transaction. **If the server does not
   answer, for example because the client's `statement_timeout` is too small for the question, the client's settings go
   back to those from before the transaction**, and the client is told of those that PostgreSQL reports. So it is if the
-  client would have more than 256 parameters set, or 64 KiB of them.
+  client would have more than 256 parameters set, or 64 KiB of them, or if a reported one has a value longer than 32,713
+  bytes. Any other value of that length is not part of the answer, and that setting alone can go back to an earlier value.
 - What it cannot follow is listed under [What is not detected or supported](#what-is-not-detected-or-supported).
 
 ## Reload
