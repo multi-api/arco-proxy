@@ -1197,8 +1197,12 @@ async fn a_set_committed_by_a_procedure_reaches_nobody_else() {
 /// from one client, and after each transaction another that has set a value itself, or none. Now and then the first client
 /// goes away in the middle, and the proxy ends its transaction. `ARCO_RANDOM_ROUNDS` sets the number of rounds. The rare
 /// cases need a long run: of two defects this test was made to find, one showed after 1,458 rounds and one after 2,365.
+///
+/// Two parameters: `TimeZone`, which PostgreSQL reports, so that what a function does to it is noticed as well, and
+/// `statement_timeout`, which it does not: there only the proxy's record of the statements stands between the clients. No
+/// function changes the second one here: that is not noticed, as the README says.
 #[tokio::test]
-async fn random_transactions_leave_no_reported_parameter_behind() {
+async fn random_transactions_leave_no_parameter_behind() {
     const SEED: u64 = 20_261_222;
     let rounds = std::env::var("ARCO_RANDOM_ROUNDS").map_or(400, |v| v.parse().expect("a number"));
     let Some(env) = setup("setrandom").await else {
@@ -1222,12 +1226,21 @@ async fn random_transactions_leave_no_reported_parameter_behind() {
         "discard all",
     ];
     let mut others = Vec::new();
-    for own in [None, Some("Asia/Tokyo"), Some("Europe/Paris")] {
+    for (zone, timeout) in [
+        (None, None),
+        (Some("Asia/Tokyo"), Some("60001")),
+        (Some("Europe/Paris"), None),
+        (None, Some("60002")),
+    ] {
         let mut c = env.raw().await;
-        if let Some(own) = own {
+        if let Some(own) = zone {
             c.query(&format!("set timezone = '{own}'")).await;
         }
-        others.push((c, own.unwrap_or("UTC")));
+        if let Some(own) = timeout {
+            c.query(&format!("set statement_timeout = {own}")).await;
+        }
+        let timeout = timeout.map_or("0".to_string(), |ms| format!("{ms}ms"));
+        others.push((c, [zone.unwrap_or("UTC").to_string(), timeout]));
     }
     let mut a = env.raw().await;
     let mut r = StdRng::seed_from_u64(SEED);
@@ -1249,16 +1262,39 @@ async fn random_transactions_leave_no_reported_parameter_behind() {
             &local,
         ];
         let by_function = [&call, &call, TO_UTC, TO_ROME, &call_local, &inside];
-        let some: Vec<&str> = [&tracked[..], &by_function, &ends, &ends, &rest]
+        let ms = ["60001", "60002"][r.random_range(0..2)];
+        let own_timeout = format!("set statement_timeout = {ms}");
+        let local_timeout = format!("set local statement_timeout = {ms}");
+        let unreported = [
+            &own_timeout,
+            &own_timeout,
+            "set statement_timeout = 0",
+            "reset statement_timeout",
+            "reset all",
+            &local_timeout,
+        ];
+        let kinds = [&tracked[..], &unreported, &by_function, &ends, &ends, &rest];
+        let some: Vec<&str> = kinds
             .iter()
             .map(|kind| kind[r.random_range(0..kind.len())])
             .collect();
         if r.random_bool(0.4) {
             a.query(&own).await;
         }
+        if r.random_bool(0.4) {
+            a.query(&own_timeout).await;
+        }
         let mut sql: Vec<&str> = (0..r.random_range(1..8))
             .map(|_| some[r.random_range(0..some.len())])
             .collect();
+        // A savepoint does nothing without a change before it and the way back to it.
+        if r.random_bool(0.3) {
+            let from = r.random_range(0..=sql.len());
+            sql.insert(from, [own.as_str(), &own_timeout][r.random_range(0..2)]);
+            let from = r.random_range(from + 1..=sql.len());
+            sql.insert(from, "savepoint s");
+            sql.insert(r.random_range(from + 1..=sql.len()), "rollback to s");
+        }
         // It runs only as the first statement outside a transaction.
         let discard = r.random_bool(0.35);
         if discard {
@@ -1303,12 +1339,12 @@ async fn random_transactions_leave_no_reported_parameter_behind() {
             a.query(end).await;
         }
         // Half of the time the one without any setting, for whom nothing is replayed on a clean connection.
-        let n = [0, 0, 1, 2][r.random_range(0..4)];
+        let n = [0, 0, 0, 1, 2, 3][r.random_range(0..6)];
         let (c, own) = &mut others[n];
-        let seen = values(&c.query("show timezone").await).remove(0);
+        let seen = values(&c.query("show timezone; show statement_timeout").await);
         if seen != *own {
             wrong.push(format!(
-                "round {round}: {seen} for {own}; block {block}, {end}: {sql:?}"
+                "round {round}: {seen:?} for {own:?}; block {block}, {end}: {sql:?}"
             ));
         }
     }
