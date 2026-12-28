@@ -130,75 +130,71 @@ impl<T> UpstreamState<T> {
         Some(entry)
     }
 
-    /// Take the oldest idle connection of some pool other than `me` (round-robin from the cursor), freeing its
-    /// slot and budget unit. The caller closes it outside the lock.
-    fn evict_idle_other(&mut self, me: usize) -> Option<Entry<T>> {
-        let n = self.pools.len();
-        for k in 0..n {
-            let p = (self.cursor + k) % n;
-            if p != me && !self.pools[p].idle.is_empty() {
-                let e = self.pools[p].idle.remove(0);
-                self.free_one(p);
-                return Some(e);
-            }
-        }
-        None
-    }
-
-    /// Fair share of a pool: the budget divided by the pools that have demand (a live waiter or a checked-out
-    /// connection), at least 1. Shares add up to at most `max`; leftover units stay where they are.
-    fn fair_share(&mut self) -> usize {
-        let mut demand = 0;
+    /// Share of the budget a pool may keep when others want units: `max / D`, D being the pools that hold a
+    /// connection (idle, checked out or being opened) or have a live waiter. An idle connection keeps its pool's
+    /// claim until it expires. Can be 0 when there are more pools than units; "below share" then means holding
+    /// fewer than one connection (see `cap`). Leftover units of an uneven split are nobody's to take.
+    fn share(&mut self) -> usize {
+        let mut d = 0;
         for p in 0..self.pools.len() {
-            let live = self.has_live_waiter(p);
-            let pool = &self.pools[p];
-            if live || pool.total > pool.idle.len() {
-                demand += 1;
+            if self.has_live_waiter(p) || self.pools[p].total > 0 {
+                d += 1;
             }
         }
-        (self.max / demand.max(1)).max(1)
+        self.max / d.max(1)
     }
 
-    /// Whether releasing a connection of pool `me` should give its budget unit back instead of keeping it.
-    /// Needs an exhausted budget and another pool with a live waiter that has room. A releaser without waiters
-    /// of its own always yields. One with waiters yields only if it holds more than its share AND some starved
-    /// pool holds fewer than its share (so leftover units of an uneven split do not bounce between pools).
+    /// Frees a unit another pool `from` gave up and hands it to waiting pools below the share (round-robin,
+    /// never `skip`); if nobody took it (waiter vanished meanwhile) anyone, including `skip`, may have it.
+    fn hand_out(&mut self, skip: Option<usize>, share: usize) {
+        self.dispatch_budget(skip, Some(share.max(1)));
+        if self.used < self.max {
+            self.dispatch_budget(None, None);
+        }
+    }
+
+    /// A pool `me` limited only by the budget (already queued) takes a unit from another pool: the idle
+    /// connection (oldest) of the pool furthest above the share, only if `me` holds fewer than the share.
+    /// Returns the connection for the caller to close outside the lock.
+    fn evict_for(&mut self, me: usize) -> Option<Entry<T>> {
+        let share = self.share();
+        if self.pools[me].total >= share.max(1) {
+            return None;
+        }
+        let from = (0..self.pools.len())
+            .filter(|&p| p != me && !self.pools[p].idle.is_empty() && self.pools[p].total > share)
+            .max_by_key(|&p| self.pools[p].total)?;
+        let e = self.pools[from].idle.remove(0);
+        self.free_one(from);
+        self.hand_out(None, share);
+        Some(e)
+    }
+
+    /// Whether releasing a connection of pool `me` should give its budget unit back instead of keeping it:
+    /// the budget is exhausted, `me` holds more than the share, and another pool with a live waiter that has
+    /// room holds fewer than the share. Whether `me` has waiters of its own does not matter. Requiring the taker
+    /// to be below the share keeps leftover units from bouncing between pools.
     fn should_yield(&mut self, me: usize) -> bool {
         if self.used < self.max {
             return false;
         }
-        let share = self.fair_share();
-        let mut other_starved = false;
-        let mut other_below_share = false;
-        for p in 0..self.pools.len() {
-            if p != me && self.has_live_waiter(p) && self.pools[p].total < self.pools[p].size {
-                other_starved = true;
-                other_below_share |= self.pools[p].total < share;
-            }
-        }
-        if !other_starved {
+        let share = self.share();
+        if self.pools[me].total <= share {
             return false;
         }
-        if !self.has_live_waiter(me) {
-            return true;
-        }
-        self.pools[me].total > share && other_below_share
+        (0..self.pools.len()).any(|p| {
+            p != me
+                && self.has_live_waiter(p)
+                && self.pools[p].total < self.pools[p].size
+                && self.pools[p].total < share.max(1)
+        })
     }
 
-    /// Frees the unit of a yielding pool `me` and hands it to a taker: only pools below their share if `me`
-    /// has waiters of its own, any waiting pool otherwise, never `me` first. If nobody took it (the waiter
-    /// vanished since `should_yield`), anyone, including `me`, may have it so it is not left unused.
+    /// Frees the unit of a yielding pool `me` and hands it to a pool below its share (never `me` first).
     fn yield_unit(&mut self, me: usize) {
-        let cap = if self.has_live_waiter(me) {
-            Some(self.fair_share())
-        } else {
-            None
-        };
+        let share = self.share();
         self.free_one(me);
-        self.dispatch_budget(Some(me), cap);
-        if self.used < self.max {
-            self.dispatch_budget(None, None);
-        }
+        self.hand_out(Some(me), share);
     }
 
     /// Give free budget to waiting pools in round-robin order, FIFO within a pool. `skip` is a pool that just
@@ -428,11 +424,10 @@ impl<C: Connector> Pool<C> {
                 st.pools[i].waiters.retain(|w| !w.is_closed());
                 st.pools[i].waiters.push_back(tx);
                 if st.pools[i].total < st.pools[i].size && st.used >= st.max {
-                    // Limited only by the upstream budget: idle connections of other pools must not make us
-                    // wait. Close one; the freed unit is dispatched round-robin (we are already queued).
-                    if let Some(e) = st.evict_idle_other(i) {
+                    // Limited only by the upstream budget: an idle connection of a pool above its share must not
+                    // make us wait. Close one; the freed unit is dispatched (we are already queued).
+                    if let Some(e) = st.evict_for(i) {
                         expired.push(e);
-                        st.dispatch_budget(None, None);
                     }
                 }
                 Step::Wait(rx)
@@ -672,10 +667,14 @@ mod tests {
         id: usize,
         key: PoolKey,
         drops: Arc<AtomicUsize>,
+        a_drops: Arc<AtomicUsize>,
     }
     impl Drop for FakeConn {
         fn drop(&mut self) {
             self.drops.fetch_add(1, SeqCst);
+            if self.key.database == "a" {
+                self.a_drops.fetch_add(1, SeqCst);
+            }
         }
     }
 
@@ -683,6 +682,7 @@ mod tests {
     struct Fake {
         opens: Arc<AtomicUsize>,
         drops: Arc<AtomicUsize>,
+        a_drops: Arc<AtomicUsize>,
         fail: Arc<AtomicBool>,
         gate: Option<Arc<Notify>>,
         delay_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -708,6 +708,7 @@ mod tests {
                 id,
                 key: pool.key.clone(),
                 drops: self.drops.clone(),
+                a_drops: self.a_drops.clone(),
             })
         }
     }
@@ -1299,20 +1300,99 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn idle_connections_of_another_pool_do_not_block_budget() {
-        let (reg, fake) = setup(&[("a", 2), ("b", 2)], 2);
+        let (reg, fake) = setup(&[("a", 4), ("b", 4)], 4);
         let (a, b) = (reg.pool(&key("a")).unwrap(), reg.pool(&key("b")).unwrap());
-        let c1 = a.checkout(W).await.unwrap();
-        let c2 = a.checkout(W).await.unwrap();
-        c1.release();
-        c2.release();
-        assert_eq!(a.stats().idle, 2);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(a.checkout(W).await.unwrap());
+        }
+        for c in held {
+            c.release();
+        }
+        assert_eq!(a.stats().idle, 4);
         let start = tokio::time::Instant::now();
-        let cb = b.checkout(W).await.unwrap();
+        // A holds 4, share is 2 once B has demand: B evicts from A until A is at its share.
+        let b1 = b.checkout(W).await.unwrap();
+        let b2 = b.checkout(W).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(fake.drops.load(SeqCst), 1);
-        assert_eq!(a.stats().idle, 1);
-        assert_eq!(b.stats().active, 1);
-        drop(cb);
+        assert_eq!(fake.drops.load(SeqCst), 2);
+        assert_eq!((a.stats().idle, b.stats().active), (2, 2));
+        // A is now at its share: B's third checkout waits for A's idle connections to expire.
+        let p = b.clone();
+        let third = tokio::spawn(async move { p.checkout(Duration::from_secs(120)).await });
+        yield_now().await;
+        assert!(!third.is_finished());
+        assert_eq!(a.stats().idle, 2);
+        let b3 = third.await.unwrap().unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(60));
+        assert_eq!(fake.drops.load(SeqCst), 4);
+        drop((b1, b2, b3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_share_is_not_evicted() {
+        let (reg, fake) = setup(&[("a", 4), ("b", 4)], 4);
+        let (a, b) = (reg.pool(&key("a")).unwrap(), reg.pool(&key("b")).unwrap());
+        let a1 = a.checkout(W).await.unwrap();
+        let a2 = a.checkout(W).await.unwrap();
+        a1.release();
+        a2.release();
+        let _b1 = b.checkout(W).await.unwrap();
+        let _b2 = b.checkout(W).await.unwrap();
+        let p = b.clone();
+        let waiter = tokio::spawn(async move { p.checkout(Duration::from_secs(120)).await });
+        yield_now().await;
+        // A's two idle connections are its share (4 / 2): they are not evicted.
+        assert_eq!((a.stats().idle, fake.drops.load(SeqCst)), (2, 0));
+        assert!(!waiter.is_finished());
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(fake.drops.load(SeqCst), 2);
+        assert!(waiter.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn light_tenant_keeps_its_connection_under_contention() {
+        let (reg, fake) = setup(&[("a", 4), ("b", 4)], 4);
+        let (a, b) = (reg.pool(&key("a")).unwrap(), reg.pool(&key("b")).unwrap());
+        let all = [a.clone(), b.clone()];
+        a.checkout(W).await.unwrap().release();
+        let stop = Arc::new(AtomicBool::new(false));
+        let served = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let (b, stop, served, all) = (b.clone(), stop.clone(), served.clone(), all.clone());
+            tasks.push(tokio::spawn(async move {
+                while !stop.load(SeqCst) {
+                    let c = b.checkout(W).await.expect("b is served");
+                    let sum: usize = all.iter().map(|p| p.stats().active).sum();
+                    assert!(sum <= 4);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    c.release();
+                    served.fetch_add(1, SeqCst);
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await; // warm-up
+        let a_drops = fake.a_drops.load(SeqCst);
+        let b_before = served.load(SeqCst);
+        for _ in 0..50 {
+            let t = tokio::time::Instant::now();
+            let c = a.checkout(W).await.unwrap();
+            assert_eq!(t.elapsed(), Duration::ZERO, "a must not queue behind b");
+            c.release();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            fake.a_drops.load(SeqCst),
+            a_drops,
+            "a's connection was closed"
+        );
+        assert!(served.load(SeqCst) > b_before + 100, "b keeps being served");
+        stop.store(true, SeqCst);
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_books(&fake, &a);
     }
 
     #[tokio::test(start_paused = true)]
