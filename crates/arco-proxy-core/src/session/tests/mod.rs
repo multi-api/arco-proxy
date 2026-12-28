@@ -90,6 +90,7 @@ fn config(port: u16) -> Config {
             upstream_database: "d".into(),
             password: Secret::new("pw".into()),
             pool_size: 1,
+            max_clients: None,
         }],
         admin: None,
         http: None,

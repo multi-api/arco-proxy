@@ -312,7 +312,7 @@ impl<C: Connector> Registry<C> {
                     let verifier = verifier.expect("a pool that is new has a verifier");
                     let former = predecessors.remove(&p.key).unwrap_or_default();
                     // A pool of this name that still has clients goes on in the same counters, so that a `_total` of
-                    // this name never goes back.
+                    // this name never goes back and those clients count against its `max_clients`.
                     let counters = former.first().map(|f| f.counters.clone());
                     let counters =
                         counters.unwrap_or_else(|| Arc::new(stats::Pool::new(p.key.clone())));
@@ -364,9 +364,10 @@ impl<C: Connector> Registry<C> {
                 ("size", Value::Bool(change.size)),
                 ("password", Value::Bool(change.password)),
                 ("target", Value::Bool(change.target)),
+                ("clients", Value::Bool(change.clients)),
             ];
-            let [size, password, target] = kinds;
-            let fields = [database, user, size, password, target];
+            let [size, password, target, clients] = kinds;
+            let fields = [database, user, size, password, target, clients];
             log::event(Level::Info, "pool_changed", &fields);
         }
     }

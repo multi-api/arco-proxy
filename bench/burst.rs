@@ -67,6 +67,7 @@ fn target(
             upstream_database: database,
             password: Secret::new(password),
             pool_size: 1,
+            max_clients: None,
         },
     })
 }

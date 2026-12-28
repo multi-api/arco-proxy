@@ -140,6 +140,7 @@ value stays until the process is restarted; **new connections**, only server con
 | `pools.user` | required | the role, toward clients and server | yes (another name is another pool) |
 | `pools.password` | required | the role's password | yes |
 | `pools.pool_size` | required | server connections of the pool, from 1 to `upstream_max` | yes |
+| `pools.max_clients` | none | clients logged in to the pool, at least 1; without it only `node.max_clients` applies. See [Pools and limits](#pools-and-limits) | yes, for new logins |
 | `admin.listen` | required in `[admin]` | `unix:/absolute/path` or a loopback address; without `[admin]` there is no console | restart |
 | `admin.password` | none | required when `listen` is an address | yes (restart if `listen` changes with it) |
 | `http.listen` | required in `[http]` | address and port; without `[http]` there is no HTTP listener | restart |
@@ -176,8 +177,13 @@ sets the level of the log.
   transactions or statements while the other pools' clients wait and get `53300`. Keep `pool_size` well below
   `upstream_max`: with `upstream_max = 20` and ten tenants at `pool_size = 5`, a tenant that misbehaves holds 5 at most
   and 15 stay for the others; it takes four such tenants to hold all 20.
-- **`max_clients` is one count for the whole node**, with no limit per pool: one tenant can take every client place, and
-  the logins of all others are then refused with `53300`.
+- **`max_clients` of the node counts the clients of all pools together.** Without a limit of its own, one tenant can
+  take every client place, and the logins of all others are then refused with `53300`. **`max_clients` of a pool** limits
+  the clients logged in to that (database, user). A login beyond it gets `53300`, `too many clients for this pool
+  (max_clients)`, only after its password was accepted; nobody waits for a place.
+- The sum of the pools' `max_clients` may exceed the node's, and so may a single one: pools are seldom full at the same
+  time. **The node's limit is what protects the process**, so size it for the machine, and give each pool what one tenant
+  may take of it.
 - **A connection the proxy closes keeps its place until PostgreSQL has let go of it**, and so does an opening that it
   gives up, so that PostgreSQL does not have more of them than the limits say. That usually takes a few milliseconds.
   There is one exception: PostgreSQL gets 1 second, and then the place is given away although it may still have the
@@ -359,7 +365,7 @@ Errors the proxy itself sends (PostgreSQL's own errors are passed on unchanged, 
 | `42939` | SQL that prepares or deallocates a name of the proxy's form `ARCO_...`, or that has a literal or comment without end and contains `ARCO_`, or a `U&"` with `PREPARE` or `DEALLOCATE` |
 | `42P05` | a `Parse` with a name the client already has |
 | `53200` | `memory_limit`, or the pool's half of it, is reached |
-| `53300` | `max_clients`; too many failed logins; no server connection within `query_wait_timeout` |
+| `53300` | `max_clients` of the node or of the pool; too many failed logins; no server connection within `query_wait_timeout` |
 | `53400` | too many named statements, or too much statement text, for one client |
 | `54000` | an extended-protocol batch of more than 64 MiB before `Sync` or `Flush` |
 | `57P01` | the proxy is shutting down, or the client's pool was removed |
@@ -448,6 +454,8 @@ applies what changed. No transaction is cut, and pools that did not change are n
   certificate, are refused too.
 - A new pool can be logged in to at once. The clients of a removed one get `57P01`: at once if they are outside a
   transaction, otherwise when it ends.
+- A lower `max_clients`, of the node or of a pool, cuts nobody: new logins are refused until enough clients have left. The
+  clients that a removed pool still has count against the limit if the pool is added again.
 - A new password is required of clients at once; there is no period in which the old one still works. Clients that are
   logged in stay so. Their next transactions run on server connections opened with the new password, so change it in
   PostgreSQL first. The same way, transactions that begin after a change of server run on the new one, and those that are
@@ -708,7 +716,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `admin_refused` | warn | The console refused or closed a connection: `reason` (`too_many_connections`, `unknown_user`, `wrong_password`, `no_password`, `too_many_failures`, `startup_timeout`, `write_timeout`, `idle_timeout`, `message_too_large`, `protocol`), `count`, `peer` |
 | `client_connected` | debug | `peer`, `database`, `user` |
 | `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`, `cut_short`, `pool_removed`, `shutdown`), `cut_short` (true if the client did not get to the end of what it was being sent, and so was not told why), `database` and `user` once logged in |
-| `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer` |
+| `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer`; for the limit of a pool, `reason` is `pool_max_clients`, and `database` and `user` name the pool |
 | `client_timeout` | warn; debug for `idle_session` | `kind` (`write`, `idle_in_transaction`, `idle_session`, `message`, `startup`); `source`, `database` and `user`; for `startup`, `peer` and `count` instead. A client that stops reading while it holds no server connection counts as `idle_session` |
 | `login_failed` | warn | `database`, `user`, `source`, `reason` (`wrong_password`, `unknown_pool`), `count` |
 | `login_limited` | warn | `database`, `user`, `source` (an IPv6 source is its /64), `reason` (`too_many_failures`), `count` |
@@ -717,7 +725,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `query_wait_timeout` | warn | `database`, `user`, `count` |
 | `memory_limit` | warn | `database`, `user`, `full` (`pool`: its half of the limit is taken; `node`: all of it is), `count` |
 | `pool_added` | info | `database`, `user` |
-| `pool_changed` | info | `database`, `user`; `size`, `password`, `target` (true for what changed; the target is the upstream, its address or TLS mode, or the database there) |
+| `pool_changed` | info | `database`, `user`; `size`, `password`, `target`, `clients` (true for what changed; the target is the upstream, its address or TLS mode, or the database there; `clients` is `max_clients`) |
 | `pool_removed` | info | `database`, `user` |
 | `pool_paused` | info | `database`, `user` |
 | `pool_resumed` | info | `database`, `user` |
@@ -835,8 +843,8 @@ Other limits that are easy to miss, each described where the link goes:
 
 - a running statement has no time limit, and a client that has gone is not noticed while it runs; set
   `statement_timeout` ([Timeouts](#timeouts-and-what-a-client-sees))
-- sharing of `upstream_max` takes nothing from a running transaction, and `max_clients` has no limit per pool
-  ([Pools and limits](#pools-and-limits))
+- sharing of `upstream_max` takes nothing from a running transaction, and a pool without a `max_clients` of its own can
+  take every client place of the node ([Pools and limits](#pools-and-limits))
 - `memory_limit` is one budget for all pools: one can have half of it, so two can fill it and make the others get `53200`. It
   is not a ceiling on the memory of the process ([Memory](#memory))
 - a client that reads a large result slowly can be cut by the write timeout
@@ -852,7 +860,6 @@ Other limits that are easy to miss, each described where the link goes:
 - The performance targets have not been measured on real hardware. The harness is in [`bench/`](bench/README.md).
 - The CI workflow has never run.
 - A password change has no grace period: the old password stops working at the reload.
-- There is no limit on clients per pool; it is planned for a later milestone.
 - The configuration comes only from a file.
 - [SECURITY.md](SECURITY.md) has no contact for reports yet.
 

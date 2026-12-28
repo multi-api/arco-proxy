@@ -146,6 +146,7 @@ fn config(pools: &[(&str, usize)], upstream_max: usize, node: NodeConfig) -> Con
             upstream_database: db.to_string(),
             password: Secret::new("pw".into()),
             pool_size: *size,
+            max_clients: None,
         })
         .collect();
     Config {

@@ -96,6 +96,7 @@ struct RawPool {
     user: String,
     password: RawPassword,
     pool_size: usize,
+    max_clients: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -288,6 +289,7 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
             upstream: p.upstream,
             password,
             pool_size: p.pool_size,
+            max_clients: p.max_clients,
         });
     }
 

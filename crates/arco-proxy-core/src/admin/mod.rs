@@ -49,6 +49,7 @@ mod tests {
                 upstream_database: "d".into(),
                 password: Secret::new("marker-pool".into()),
                 pool_size: 1,
+                max_clients: None,
             }],
             admin: Some(AdminConfig {
                 listen: AdminListen::Unix("/run/a.sock".into()),

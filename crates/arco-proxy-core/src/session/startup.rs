@@ -8,8 +8,9 @@ use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::limiter::{LoginAttempt, Verdict};
+use super::shared::{NoPlace, Places};
 use super::stream::{ClientStream, FrontendReader};
-use super::{Place, SessionError, Shared, Unauthenticated};
+use super::{SessionError, Shared, Unauthenticated};
 use crate::auth::{AuthError, ScramServer, ScramVerifier};
 use crate::cancel::{KEY_LEN_3_0, KEY_LEN_3_2};
 use crate::config::PoolKey;
@@ -34,8 +35,7 @@ pub(super) struct Login<S, C: Connector> {
     pub key_len: usize,
     /// The startup packet's parameters, as sent.
     pub params: Vec<(String, String)>,
-    /// The client's place among `max_clients`.
-    pub place: Place,
+    pub places: Places,
 }
 
 pub(crate) async fn write_flush<S: AsyncWrite + Unpin>(
@@ -80,6 +80,12 @@ pub(super) fn truncate(s: &str, max: usize) -> &str {
 /// At `max_clients`: the same answer before any SCRAM work and after a valid proof.
 async fn too_many_clients<S: AsyncWrite + Unpin, T>(stream: &mut S) -> Result<T, SessionError> {
     const MESSAGE: &str = "too many clients";
+    refuse(stream, "53300", MESSAGE, SessionError::Refused(MESSAGE)).await
+}
+
+/// At the pool's `max_clients`, which only a client that has proved its password gets to know.
+async fn pool_is_full<S: AsyncWrite + Unpin, T>(stream: &mut S) -> Result<T, SessionError> {
+    const MESSAGE: &str = "too many clients for this pool (max_clients)";
     refuse(stream, "53300", MESSAGE, SessionError::Refused(MESSAGE)).await
 }
 
@@ -233,9 +239,16 @@ where
     match (attempt.judge(proof_ok), server_final, pool) {
         (Verdict::Accepted, Some(server_final), Some(pool)) => {
             // In this order the socket is never out of both counts.
-            let Some(place) = Place::take(&shared.clients, shared.config().node.max_clients) else {
-                shared.events.refused(Refusal::MaxClients, peer);
-                return too_many_clients(&mut stream).await;
+            let places = match shared.take_places(&pool) {
+                Ok(places) => places,
+                Err(NoPlace::Node) => {
+                    shared.events.refused(Refusal::MaxClients, peer);
+                    return too_many_clients(&mut stream).await;
+                }
+                Err(NoPlace::Pool) => {
+                    shared.events.pool_full(pool.counters(), peer);
+                    return pool_is_full(&mut stream).await;
+                }
             };
             drop(admitted);
             auth_request(&mut out, 12, &server_final);
@@ -247,7 +260,7 @@ where
                 pool,
                 key_len,
                 params,
-                place,
+                places,
             }))
         }
         (Verdict::Limited, _, _) => {

@@ -33,10 +33,19 @@ struct Tenant {
     name: String,
     pw: String,
     size: usize,
+    /// `max_clients` of the pool.
+    clients: Option<usize>,
     upstream: &'static str,
 }
 
 impl Tenant {
+    fn limited(&self, clients: usize) -> Self {
+        Self {
+            clients: Some(clients),
+            ..self.clone()
+        }
+    }
+
     fn sized(&self, size: usize) -> Self {
         Self {
             size,
@@ -68,9 +77,15 @@ async fn env() -> Option<Env> {
 
 fn pools(tenants: &[&Tenant]) -> String {
     let pool = |t: &&Tenant| {
+        let clients = t.clients.map(|n| format!("max_clients = {n}\n"));
         format!(
-            "\n[[pools]]\nupstream = \"{}\"\ndatabase = \"{}\"\nuser = \"{}\"\npassword = {{ value = \"{}\" }}\npool_size = {}\n",
-            t.upstream, t.name, t.name, t.pw, t.size
+            "\n[[pools]]\nupstream = \"{}\"\ndatabase = \"{}\"\nuser = \"{}\"\npassword = {{ value = \"{}\" }}\npool_size = {}\n{}",
+            t.upstream,
+            t.name,
+            t.name,
+            t.pw,
+            t.size,
+            clients.unwrap_or_default()
         )
     };
     tenants.iter().map(pool).collect()
@@ -84,6 +99,7 @@ impl Env {
             name,
             pw,
             size: 2,
+            clients: None,
             upstream: "main",
         }
     }
@@ -394,6 +410,7 @@ async fn broken_ca_file_changes_nothing() {
         name: name.into(),
         pw: create_tenant(&pg, name).await,
         size: 2,
+        clients: None,
         upstream: "main",
     };
     let whole = std::fs::read(TEST_CA).expect("scripts/test-pg.sh up makes it");
@@ -606,6 +623,99 @@ async fn changed_limits_apply_to_new_checkouts() {
     );
     ask(&mut holder, "commit").await;
     ask(&mut waiter, "select 1").await;
+}
+
+/// Logs in once there is a place: a client that left gives its own back when the proxy has noticed.
+async fn login_when_there_is_room(proxy: &TestProxy, t: &Tenant) -> RawClient {
+    let deadline = Instant::now() + SOON;
+    loop {
+        match try_login(proxy, t).await {
+            Ok(c) => return c,
+            Err(sqlstate) => assert_eq!(sqlstate, "53300"),
+        }
+        assert!(Instant::now() < deadline, "no place came back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_lower_limit_cuts_nobody() {
+    let Some(env) = env().await else { return };
+    let a = env.tenant("lower").await.sized(1);
+    let proxy = env.proxy("", &[&a.limited(3)]).await;
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        clients.push(login(&proxy, &a).await);
+    }
+    assert_eq!(try_login(&proxy, &a).await.err().unwrap(), "53300");
+    ask(&mut clients[0], "begin").await;
+    let pid = ask(&mut clients[0], "select pg_backend_pid()").await;
+
+    let line = reload(&proxy, &env.toml("", &[&a.limited(1)])).await;
+    loaded(&line, 2);
+    has(&line, &["\"added\":0", "\"removed\":0", "\"changed\":1"]);
+    proxy
+        .expect_log(&[
+            "\"event\":\"pool_changed\"",
+            "\"size\":false,\"password\":false,\"target\":false,\"clients\":true",
+        ])
+        .await;
+    ask(&mut clients[0], "commit").await;
+    // All go on, on the server connection there was.
+    for c in &mut clients {
+        assert_eq!(ask(c, "select pg_backend_pid()").await, pid);
+    }
+    while let Some(c) = clients.pop() {
+        assert_eq!(try_login(&proxy, &a).await.err().unwrap(), "53300");
+        drop(c);
+        // Time for the proxy to notice.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _one = login_when_there_is_room(&proxy, &a).await;
+    assert_eq!(try_login(&proxy, &a).await.err().unwrap(), "53300");
+
+    // Without a limit there is room again.
+    loaded(&reload(&proxy, &env.toml("", &[&a])).await, 3);
+    let _two = login(&proxy, &a).await;
+    // And whoever came in meanwhile counts when there is one again.
+    loaded(&reload(&proxy, &env.toml("", &[&a.limited(2)])).await, 4);
+    assert_eq!(try_login(&proxy, &a).await.err().unwrap(), "53300");
+}
+
+/// Clients of a pool that was removed count against the limit of the one that takes its name, whatever else is new.
+#[tokio::test]
+async fn places_survive_a_pool_that_comes_back() {
+    let Some(env) = env().await else { return };
+    let (a, stays) = (env.tenant("back").await, env.tenant("back_stays").await);
+    let a = a.limited(2);
+    let proxy = env.proxy("", &[&a, &stays]).await;
+    let (mut one, mut two) = (login(&proxy, &a).await, login(&proxy, &a).await);
+    ask(&mut one, "begin").await;
+    ask(&mut two, "begin").await;
+
+    loaded(&reload(&proxy, &env.toml("", &[&stays])).await, 2);
+    assert_eq!(try_login(&proxy, &a).await.err().unwrap(), "28P01");
+    let back = Tenant {
+        pw: "anotherpw".into(),
+        ..a.clone()
+    };
+    let sql = format!("alter role {} password '{}'", back.name, back.pw);
+    env.admin.batch_execute(&sql).await.unwrap();
+    loaded(&reload(&proxy, &env.toml("", &[&back, &stays])).await, 3);
+    assert_eq!(try_login(&proxy, &back).await.err().unwrap(), "53300");
+
+    ask(&mut one, "commit").await;
+    expect_goodbye(&mut one, POOL_REMOVED).await;
+    let mut third = login(&proxy, &back).await;
+    assert_eq!(try_login(&proxy, &back).await.err().unwrap(), "53300");
+    ask(&mut two, "commit").await;
+    expect_goodbye(&mut two, POOL_REMOVED).await;
+    let mut fourth = login(&proxy, &back).await;
+    ask(&mut third, "select 1").await;
+    ask(&mut fourth, "select 1").await;
+    // Each place came back once: the two are the count.
+    drop((one, two));
+    assert_eq!(try_login(&proxy, &back).await.err().unwrap(), "53300");
 }
 
 /// A lower `max_server_message` is in force from the next transaction on, also on the server connections that are open.

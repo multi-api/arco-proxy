@@ -208,7 +208,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let Some(login) = login else {
         return Ok(());
     };
-    let place = login.place;
+    let places = login.places;
     let counters = login.pool.counters().clone();
     *pool = Some(counters.clone());
     shared.events.client_connected(peer, login.pool.key());
@@ -273,7 +273,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
     if let Err(SessionError::PoolRemoved | SessionError::ShuttingDown) = result {
         let stream = session.into_stream();
         // Neither a client in the counts nor one to wait for.
-        drop(place);
+        drop(places);
         tokio::select! {
             () = linger(stream) => {}
             () = reached(&mut shutdown, Phase::Ending) => {}

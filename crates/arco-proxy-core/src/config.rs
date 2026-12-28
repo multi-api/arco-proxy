@@ -131,6 +131,8 @@ pub struct PoolConfig {
     pub upstream_database: String,
     pub password: Secret,
     pub pool_size: usize,
+    /// Clients logged in to the pool. `None`: no limit but the node's `max_clients`.
+    pub max_clients: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -161,6 +163,8 @@ pub struct PoolChange {
     pub password: bool,
     /// Where it connects to: the upstream, its host, port or TLS mode, or the database there.
     pub target: bool,
+    /// `max_clients`.
+    pub clients: bool,
 }
 
 /// What changed outside the pools and takes effect while the process runs.
@@ -405,6 +409,10 @@ impl Config {
             if pool.pool_size == 0 {
                 return Err(ConfigError::ZeroLimit("pool_size"));
             }
+            // Above the node's it does nothing, which is no error.
+            if pool.max_clients == Some(0) {
+                return Err(ConfigError::ZeroLimit("pools.max_clients"));
+            }
             let Some(up) = self.upstreams.get(&pool.upstream) else {
                 return Err(ConfigError::UnknownUpstream {
                     pool: pool.key.clone(),
@@ -443,6 +451,7 @@ impl Config {
                     size: old.pool_size != pool.pool_size,
                     password: !old.password.same(&pool.password),
                     target: self.target(old) != new.target(pool),
+                    clients: old.max_clients != pool.max_clients,
                 };
                 (change != PoolChange::default()).then(|| ((*key).clone(), change))
             })
@@ -742,6 +751,7 @@ mod tests {
             upstream_database: db.into(),
             password: Secret::new("pw".into()),
             pool_size: size,
+            max_clients: None,
         }
     }
 
@@ -804,6 +814,50 @@ mod tests {
             c.validate(),
             Err(ConfigError::ZeroLimit("pool_size"))
         ));
+    }
+
+    #[test]
+    fn a_pool_limit_of_zero_is_refused() {
+        let mut c = config(vec![pool("a", "main", 1)]);
+        c.pools[0].max_clients = Some(0);
+        assert!(matches!(
+            c.validate(),
+            Err(ConfigError::ZeroLimit("pools.max_clients"))
+        ));
+        c.pools[0].max_clients = Some(1);
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn above_the_node_is_allowed() {
+        let mut c = config(vec![pool("a", "main", 1), pool("b", "main", 1)]);
+        c.node.max_clients = 10;
+        c.pools[0].max_clients = Some(11);
+        c.pools[1].max_clients = Some(usize::MAX);
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn a_changed_limit_is_a_change() {
+        let mut old = config(vec![pool("a", "main", 1), pool("same", "main", 1)]);
+        let only_clients = PoolChange {
+            clients: true,
+            ..PoolChange::default()
+        };
+        for limit in [Some(5), Some(3), None] {
+            let mut new = old.clone();
+            new.pools[0].max_clients = limit;
+            let diff = old.diff(&new);
+            let changed = vec![(key("a"), only_clients)];
+            assert_eq!(
+                diff,
+                ConfigDiff {
+                    changed,
+                    ..ConfigDiff::default()
+                }
+            );
+            old = new;
+        }
     }
 
     #[test]
@@ -1054,6 +1108,7 @@ mod tests {
             size,
             password,
             target,
+            clients: false,
         };
         let mut changed = diff.changed.clone();
         changed.sort_by_key(|(k, _)| names.iter().position(|n| *n == k.database));

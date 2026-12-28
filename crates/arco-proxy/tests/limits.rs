@@ -24,7 +24,7 @@ use test_support::raw::{
 };
 use test_support::{
     TempDir, TestPg, TestProxy, UpstreamTls, assert_upstream_encryption, create_tenant, free_port,
-    skipped, spawn_proxy_with_env, test_pg,
+    parse_log_line, skipped, spawn_proxy_with_env, test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -106,6 +106,17 @@ async fn setup_sized(
     two: bool,
     size: usize,
 ) -> Option<Env> {
+    setup_with(test, node, client_tls, two, &format!("pool_size = {size}")).await
+}
+
+/// [`setup_pools`] with the settings `each` in every pool.
+async fn setup_with(
+    test: &str,
+    node: &str,
+    client_tls: bool,
+    two: bool,
+    each: &str,
+) -> Option<Env> {
     let Some(pg) = test_pg() else {
         skipped("ARCO_TEST_PG is not set");
         return None;
@@ -123,7 +134,7 @@ async fn setup_sized(
     let pool = |name: &str, pw: &str| {
         format!(
             "[[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\n\
-             password = {{ value = \"{pw}\" }}\npool_size = {size}\n"
+             password = {{ value = \"{pw}\" }}\n{each}\n"
         )
     };
     let mut pools = pool(&name, &pw);
@@ -340,6 +351,112 @@ async fn caps_hold_under_a_burst() {
     drop(clients.pop());
     tokio::time::sleep(Duration::from_millis(300)).await;
     env.client().await;
+}
+
+const POOL_FULL: &str = "too many clients for this pool (max_clients)";
+
+fn pool_full() -> (String, String) {
+    ("53300".into(), POOL_FULL.into())
+}
+
+/// Logs in once there is a place: a client that left gives its own back when the proxy has noticed.
+async fn login_when_there_is_room(env: &Env) -> RawClient {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match env.login().await {
+            Ok(c) => return c,
+            Err(e) => assert_eq!(e, pool_full()),
+        }
+        assert!(Instant::now() < deadline, "the place never came back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_pool_at_its_limit_refuses_only_its_own() {
+    let each = "pool_size = 1\nmax_clients = 2";
+    let Some(env) = setup_with("own_limit", "max_clients = 5", false, true, each).await else {
+        return;
+    };
+    let (mut a, b) = (env.client().await, env.client().await);
+    for _ in 0..3 {
+        assert_eq!(env.login().await.err(), Some(pool_full()));
+    }
+    // Each pool has a count of its own, and the refused logins left the places of the node to it.
+    let (mut other, _second) = (env.other().await, env.other().await);
+    assert_eq!(tags(&other.query("select 1").await), "TDCZ");
+    assert_eq!(tags(&a.query("select 1").await), "TDCZ");
+    let who = format!("\"database\":\"{0}\",\"user\":\"{0}\"", env.name);
+    let reason = "\"reason\":\"pool_max_clients\"";
+    let line = ["\"client_refused\"", &who, reason, "\"peer\":"];
+    env.proxy.expect_log(&line).await;
+    assert!(!env.proxy.stdout_lines().join("\n").contains(&env.pw));
+
+    drop(b);
+    let mut next = login_when_there_is_room(&env).await;
+    assert_eq!(tags(&next.query("select 1").await), "TDCZ");
+    assert_eq!(env.login().await.err(), Some(pool_full()));
+}
+
+/// Whoever does not know the password learns nothing of the limit.
+#[tokio::test]
+async fn a_wrong_password_at_the_limit_says_so() {
+    let each = "pool_size = 1\nmax_clients = 1";
+    let Some(env) = setup_with("limit_wrong", "", false, false, each).await else {
+        return;
+    };
+    let _only = env.client().await;
+    let wrong = RawClient::connect(env.proxy.port, &env.name, &env.name, "wrong").await;
+    assert_eq!(wrong.err().expect("refused").0, "28P01");
+    assert_eq!(env.login().await.err(), Some(pool_full()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_stays_within_the_limit_of_the_pool() {
+    let each = "pool_size = 1\nmax_clients = 10";
+    let node = "startup_timeout = \"60s\"";
+    let Some(env) = setup_with("own_burst", node, false, false, each).await else {
+        return;
+    };
+    let logins: Vec<_> = (0..100)
+        .map(|_| {
+            let (port, name, pw) = (env.proxy.port, env.name.clone(), env.pw.clone());
+            tokio::spawn(async move { RawClient::connect(port, &name, &name, &pw).await })
+        })
+        .collect();
+    // Every client that got in stays, so their number is how many there were at once.
+    let mut clients = Vec::new();
+    for login in logins {
+        match login.await.unwrap() {
+            Ok(c) => clients.push(c),
+            Err(e) => assert_eq!(e, pool_full()),
+        }
+    }
+    assert_eq!(clients.len(), 10);
+
+    // Every refusal is counted, in a few lines: the first at once, the others when the window of each has ended.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = env.proxy.stdout_lines();
+        let mut counts = Vec::new();
+        for line in log.iter().filter(|l| l.contains("pool_max_clients")) {
+            let fields = parse_log_line(line).expect("a log line");
+            let field = |name| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+            assert_eq!(field("event").unwrap(), "client_refused");
+            assert_eq!(field("database"), Some(&env.name));
+            assert_eq!(field("user"), Some(&env.name));
+            counts.push(field("count").unwrap().parse::<u32>().unwrap());
+        }
+        if counts.iter().sum::<u32>() == 90 {
+            assert!(counts.len() < 10, "{log:#?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{log:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    drop(clients.pop());
+    login_when_there_is_room(&env).await;
 }
 
 /// The wait for a connection to replay the startup parameters on comes after authentication.

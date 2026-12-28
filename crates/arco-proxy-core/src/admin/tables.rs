@@ -375,6 +375,8 @@ pub(super) fn settings(config: &Config) -> Vec<(String, String)> {
             upstream_database,
             password: _,
             pool_size,
+            // Not shown yet.
+            max_clients: _,
         } = pool;
         for (key, value) in [
             ("database", database.clone()),

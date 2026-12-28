@@ -51,6 +51,7 @@ fn pool(database: &str, password: &str) -> PoolConfig {
         upstream_database: database.into(),
         password: Secret::new(password.into()),
         pool_size: 1,
+        max_clients: None,
     }
 }
 
@@ -78,6 +79,7 @@ async fn each_change_of_a_pool_is_logged_once_and_without_its_password() {
     new.pools.remove(1);
     new.pools[0].password = Secret::new("marker2".into());
     new.pools[0].pool_size = 2;
+    new.pools[0].max_clients = Some(9);
     new.pools.push(pool("fresh", "marker3"));
 
     let out = Out::default();
@@ -106,7 +108,7 @@ async fn each_change_of_a_pool_is_logged_once_and_without_its_password() {
         [
             r#""event":"pool_removed","database":"gone","user":"u"}"#,
             r#""event":"pool_added","database":"fresh","user":"u"}"#,
-            r#""event":"pool_changed","database":"kept","user":"u","size":true,"password":true,"target":false}"#,
+            r#""event":"pool_changed","database":"kept","user":"u","size":true,"password":true,"target":false,"clients":true}"#,
             r#""event":"pool_paused","database":"kept","user":"u"}"#,
             r#""event":"pool_resumed","database":"kept","user":"u"}"#,
         ]

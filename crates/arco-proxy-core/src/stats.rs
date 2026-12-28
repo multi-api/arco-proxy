@@ -175,6 +175,10 @@ pub struct Pool {
     pub(crate) key: PoolKey,
     /// What its clients hold of the node's budget.
     pub(crate) memory: Budget,
+    /// Its clients: each holds a place in this for as long as it has one of the node's.
+    pub(crate) clients: Arc<AtomicUsize>,
+    /// Logins refused because `clients` had reached the pool's `max_clients`.
+    pub(crate) clients_refused: Counter,
     pub(crate) transactions: Counter,
     pub(crate) queries: Counter,
     pub(crate) bytes_received: Counter,
@@ -198,6 +202,8 @@ impl Pool {
         Self {
             key,
             memory: Budget::new(),
+            clients: Arc::default(),
+            clients_refused: Counter::default(),
             transactions: Counter::default(),
             queries: Counter::default(),
             bytes_received: Counter::default(),

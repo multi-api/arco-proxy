@@ -51,6 +51,7 @@ pub(super) struct Events {
     login_failed: Throttle<LoginKey>,
     login_limited: Throttle<LoginKey>,
     refused: Throttle<Refusal>,
+    pool_full: Throttle<PoolKey>,
     startup_timeout: Throttle<()>,
     memory: Throttle<(PoolKey, Option<Full>)>,
     connect_failed: Throttle<ConnectKey>,
@@ -68,6 +69,7 @@ impl Events {
             login_failed: Throttle::new(LOGIN_EVERY, LOGIN_KEYS),
             login_limited: Throttle::new(LOGIN_EVERY, LOGIN_KEYS),
             refused: Throttle::new(EVERY, ALL),
+            pool_full: Throttle::new(EVERY, ALL),
             startup_timeout: Throttle::new(EVERY, ALL),
             memory: Throttle::new(EVERY, ALL),
             connect_failed: Throttle::new(EVERY, ALL),
@@ -124,6 +126,15 @@ fn write_login_limited((key, count): (Option<LoginKey>, u64)) {
 
 fn write_refused(reason: &str, peer: Option<SocketAddr>, count: u64) {
     let mut fields = vec![("reason", Value::Str(reason)), ("count", Value::U64(count))];
+    fields.extend(peer.map(|p| ("peer", Value::Addr(p))));
+    log::event(Level::Warn, "client_refused", &fields);
+}
+
+/// A refusal for the limit of `pool`, which the line names.
+fn write_pool_full(pool: &PoolKey, peer: Option<SocketAddr>, count: u64) {
+    let mut fields = pool_fields(pool).to_vec();
+    fields.push(("reason", Value::Str("pool_max_clients")));
+    fields.push(("count", Value::U64(count)));
     fields.extend(peer.map(|p| ("peer", Value::Addr(p))));
     log::event(Level::Warn, "client_refused", &fields);
 }
@@ -398,6 +409,14 @@ impl Events {
         }
     }
 
+    /// A client with the right password was refused because `pool` has as many as its `max_clients`.
+    pub(super) fn pool_full(&self, pool: &stats::Pool, peer: SocketAddr) {
+        pool.clients_refused.inc();
+        if let Some((_, count)) = self.pool_full.hit(pool.key.clone()) {
+            write_pool_full(&pool.key, Some(peer), count);
+        }
+    }
+
     pub(super) fn accept_failed(&self, e: &io::Error) {
         self.node.accept_errors.inc();
         let cause = (e.kind(), e.raw_os_error());
@@ -526,6 +545,11 @@ impl Events {
             .for_each(write_login_limited);
         for (reason, count) in self.refused.drain(all) {
             write_refused(reason.map_or("other", Refusal::name), None, count);
+        }
+        for (key, count) in self.pool_full.drain(all) {
+            if let Some(pool) = key {
+                write_pool_full(&pool, None, count);
+            }
         }
         for (_, count) in self.startup_timeout.drain(all) {
             write_startup_timeout(None, count);

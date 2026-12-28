@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::cancel::CancelRegistry;
 use crate::config::{ClientTls, Config, ConfigDiff, ConfigError};
 use crate::memory::{Budget, Full, Reservation};
-use crate::pool::{Connector, DERIVING_FAILED, Registry};
+use crate::pool::{Connector, DERIVING_FAILED, Pool, Registry};
 use crate::stats::Refusal;
 use crate::{admin, stats};
 
@@ -238,6 +238,20 @@ impl<C: Connector> Shared<C> {
         })
     }
 
+    /// Takes the places of a client that has proved its password: the node's, then the one in `pool`, within the limits
+    /// in force now. A refusal leaves nothing taken.
+    pub(super) fn take_places(&self, pool: &Pool<C>) -> Result<Places, NoPlace> {
+        let max = self.config().node.max_clients;
+        let node = Place::take(&self.clients, max).ok_or(NoPlace::Node)?;
+        // Without a limit it counts all the same: a reload may set one.
+        let max = pool.config().max_clients.unwrap_or(usize::MAX);
+        let in_pool = Place::take(&pool.counters().clients, max).ok_or(NoPlace::Pool)?;
+        Ok(Places {
+            _node: node,
+            _pool: in_pool,
+        })
+    }
+
     /// Authenticated clients.
     pub fn clients(&self) -> usize {
         self.clients.load(Ordering::SeqCst)
@@ -323,6 +337,19 @@ impl Drop for Place {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// The places of a logged-in client among `max_clients` of the node and of its pool, given back on drop.
+pub(super) struct Places {
+    _node: Place,
+    _pool: Place,
+}
+
+/// Whose `max_clients` is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoPlace {
+    Node,
+    Pool,
 }
 
 /// An accepted socket that has not finished authentication, counted against `max_unauthenticated` until this is

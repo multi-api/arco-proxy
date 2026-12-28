@@ -47,6 +47,7 @@ fn pool(user: &str, database: &str, password: &str) -> PoolConfig {
         upstream_database: database.into(),
         password: Secret::new(password.into()),
         pool_size: 2,
+        max_clients: None,
     }
 }
 
