@@ -1742,12 +1742,13 @@ async fn a_value_another_client_left_is_never_adopted() {
     let Some(env) = setup("setleft").await else {
         return;
     };
+    assert_eq!(tags(&env.raw().await.query(GIVES).await), "CZ");
     for (name, left, own, none) in [
         ("app.tenant", "A", "B", ""),
         ("lock_timeout", "111", "222", "0"),
     ] {
         let (mut a, mut b) = (env.raw().await, env.raw().await);
-        a.query(&format!("select set_config('{name}', '{left}', false)"))
+        a.query(&format!("select public.gives('{name}', '{left}')"))
             .await;
         let backend = pid(&mut b).await;
         for sql in [
@@ -1770,6 +1771,138 @@ async fn a_value_another_client_left_is_never_adopted() {
     }
 }
 
+/// What the next client on the connection sees of `lock_timeout` and `app.tenant` after `a` did something: nothing of it.
+async fn left_to_the_next(env: &Env, backend: &str) -> Option<String> {
+    let mut b = env.raw().await;
+    assert_eq!(pid(&mut b).await, backend, "the same connection");
+    let sql = "select concat_ws(' ', current_setting('app.tenant', true), current_setting('lock_timeout'))";
+    let seen = values(&b.query(sql).await).join(" ");
+    (seen.contains("A") || seen.contains("111")).then_some(seen)
+}
+
+/// The value is for the session unless the text says that it is not: whichever parameter it is, the next client must not
+/// see it. A row-level security policy would show it the rows of another tenant.
+#[tokio::test]
+async fn a_session_value_of_set_config_is_nobody_elses() {
+    let Some(env) = setup("configleak").await else {
+        return;
+    };
+    let mut watch = env.raw().await;
+    let backend = pid(&mut watch).await;
+    let mut wrong = Vec::new();
+    for sql in [
+        "select set_config('app.tenant', 'A', false)",
+        "select set_config('app.tenant', 'A', 'f')",
+        "select set_config('app.tenant', 'A', 1 > 2)",
+        "select pg_catalog.\"set_config\"('app.tenant', 'A', false)",
+        "select 1; select set_config('app.tenant', 'A', false)",
+        "update pg_settings set setting = '111' where name = 'lock_timeout'",
+        "update pg_catalog.\"pg_settings\" set setting = '111' where name = 'lock_timeout'",
+        "do $$ begin perform set_config('app.tenant', 'A', false); end $$",
+        "do $$ begin SET app.tenant = 'A'; end $$",
+        "do $x$ begin execute 'set app.tenant = ''A'' '; end $x$",
+        "do language plpgsql E'begin\\nset app.tenant = ''A''; end'",
+        "select 1; do $$ begin set app.tenant = 'A'; end $$",
+    ] {
+        for block in [false, true] {
+            for batched in [false, true] {
+                if batched && sql.starts_with("select 1;") {
+                    continue;
+                }
+                let mut a = env.raw().await;
+                if block {
+                    a.query("begin").await;
+                }
+                let r = match batched {
+                    true => a.exchange(&one_batch(&[sql])).await,
+                    false => a.query(sql).await,
+                };
+                assert!(!tags(&r).contains('E'), "{sql}: {:?}", tags(&r));
+                if block {
+                    a.query("commit").await;
+                }
+                if let Some(seen) = left_to_the_next(&env, &backend).await {
+                    wrong.push(format!("{sql}, block {block}, batched {batched}: {seen}"));
+                    watch.query("discard all").await;
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a block committed stays, though it fails afterwards.
+#[tokio::test]
+async fn a_session_value_of_a_block_that_failed_is_nobody_elses() {
+    let Some(env) = setup("failedblock").await else {
+        return;
+    };
+    let mut watch = env.raw().await;
+    let backend = pid(&mut watch).await;
+    let sql = "do $$ begin set app.tenant = 'A'; commit; perform 1/0; end $$";
+    let mut wrong = Vec::new();
+    for batched in [false, true] {
+        let mut a = env.raw().await;
+        let r = match batched {
+            true => {
+                a.exchange(&[
+                    parse("", sql, &[]),
+                    bind("", "", &[]),
+                    execute("", 0),
+                    sync(),
+                ])
+                .await
+            }
+            false => a.query(sql).await,
+        };
+        assert!(tags(&r).contains('E'), "{}", tags(&r));
+        if let Some(seen) = left_to_the_next(&env, &backend).await {
+            wrong.push(format!("batched {batched}: {seen}"));
+            watch.query("discard all").await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Of a statement that runs without the proxy knowing its text nobody can say that it sets nothing: one that was
+/// unnamed and is of an earlier transaction, and one behind more portals than are told apart.
+#[tokio::test]
+async fn a_session_value_of_an_unknown_statement_is_nobody_elses() {
+    let Some(env) = setup("unforeseenleak").await else {
+        return;
+    };
+    let mut watch = env.raw().await;
+    let backend = pid(&mut watch).await;
+    let sql = "select set_config('app.tenant', 'A', false)";
+    let mut wrong = Vec::new();
+
+    let mut a = env.raw().await;
+    assert_eq!(
+        tags(&a.exchange(&[parse("", sql, &[]), sync()]).await),
+        "1Z"
+    );
+    let r = a
+        .exchange(&[bind("", "", &[]), execute("", 0), sync()])
+        .await;
+    assert_eq!(values(&r), ["A"]);
+    if let Some(seen) = left_to_the_next(&env, &backend).await {
+        wrong.push(format!("unnamed, of an earlier transaction: {seen}"));
+        watch.query("discard all").await;
+    }
+
+    let mut a = env.raw().await;
+    a.query("begin").await;
+    let mut frames = vec![parse("back", "rollback to s", &[]), parse("call", sql, &[])];
+    frames.extend((0..100).map(|i| bind(&format!("p{i}"), "back", &[])));
+    frames.extend([bind("last", "call", &[]), execute("last", 0), sync()]);
+    assert_eq!(values(&a.exchange(&frames).await), ["A"]);
+    a.query("commit").await;
+    if let Some(seen) = left_to_the_next(&env, &backend).await {
+        wrong.push(format!("behind many portals: {seen}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Two clients that have set the same text share a connection without a replay, and what a function of one then leaves is
 /// not the other's, whether it has named the parameter in its transaction or not.
 #[tokio::test]
@@ -1777,6 +1910,7 @@ async fn a_value_left_behind_with_the_same_text_is_not_adopted() {
     let Some(env) = setup("setleftsame").await else {
         return;
     };
+    assert_eq!(tags(&env.raw().await.query(GIVES).await), "CZ");
     for touched in [false, true] {
         let (mut a, mut b) = (env.raw().await, env.raw().await);
         for c in [&mut a, &mut b] {
@@ -1784,7 +1918,7 @@ async fn a_value_left_behind_with_the_same_text_is_not_adopted() {
             c.query("set lock_timeout = 111").await;
         }
         for call in ["'app.tenant', 'A'", "'lock_timeout', '999'"] {
-            a.query(&format!("select set_config({call}, false)")).await;
+            a.query(&format!("select public.gives({call})")).await;
         }
         for sql in [
             "begin",
@@ -2012,6 +2146,10 @@ fn nothing_is_excused_for_a_question_that_was_not_asked() {
     assert!(of(0, &[UnreadReset, Local], 1, zone).is_some());
     assert_eq!(of(0, &[Local, UnreadReset], 1, zone), None);
 }
+
+/// A function that gives a parameter a value for the session: neither its call nor its name tells.
+const GIVES: &str = "create function public.gives(name text, value text) returns text language sql \
+                     as $$ select set_config(name, value, false) $$";
 
 /// The parameters of the random test: one PostgreSQL reports, two it does not (`search_path` is reported from
 /// PostgreSQL 18 on), and a custom one.
@@ -2288,7 +2426,7 @@ impl History {
             }
             Does::Called(p, v) => given.by_function(p, &forms.called[p][v]),
             Does::Done(p, v) => {
-                given.by_function(p, &forms.set[p][v]);
+                given.by_function(p, &forms.called[p][v]);
                 // It might have ended a transaction.
                 self.asks |= self.held;
             }
@@ -2780,8 +2918,9 @@ fn statements(r: &mut StdRng, left: Option<usize>) -> Vec<Stmt> {
         stmt(format!("reset {other}"), Does::Reset(q)),
     ];
     let call = |local: bool| format!("select set_config('{name}', '{argument}', {local})");
+    let gives = format!("public.gives('{name}', '{argument}')");
     if leaves {
-        return vec![stmt(call(false), Does::Called(p, v))];
+        return vec![stmt(format!("select {gives}"), Does::Called(p, v))];
     }
     if left.is_some() && r.random_bool(0.5) {
         let undone = [
@@ -2813,21 +2952,24 @@ fn statements(r: &mut StdRng, left: Option<usize>) -> Vec<Stmt> {
     let mut kinds: Vec<&[Stmt]> = vec![&tracked, &tracked, &beside, &ends, &ends, &rest];
 
     let functions = [
-        stmt(call(false), Does::Called(p, v)),
+        stmt(format!("select {gives}"), Does::Called(p, v)),
         stmt(call(true), Does::Local(p)),
         stmt(
-            format!("do $$ begin set {name} = {value}; end $$"),
+            format!("do $$ begin perform {gives}; end $$"),
             Does::Done(p, v),
         ),
     ];
     if r.random_bool(0.25) {
         kinds.push(&functions);
     }
-    let unreadable = [stmt(
+    // The last two show that they may set something, so they are treated alike.
+    let unreadable = [
         format!("/* c */ set {name} = {value}"),
-        Does::Unreadable(p, v),
-    )];
-    if r.random_bool(0.1) {
+        call(false),
+        format!("do $$ begin set {name} = {value}; end $$"),
+    ]
+    .map(|sql| stmt(sql, Does::Unreadable(p, v)));
+    if r.random_bool(0.2) {
         kinds.push(&unreadable);
     }
     let procedures = [
@@ -3143,6 +3285,7 @@ async fn random_transactions_leave_every_client_its_own() {
         assert_eq!(tags(&owner.query(&sql).await), "CZ");
     }
     for sql in [
+        GIVES,
         "create schema \"a b\"",
         "create table \"a b\".shadowed (v text)",
         "insert into \"a b\".shadowed values ('of a b')",

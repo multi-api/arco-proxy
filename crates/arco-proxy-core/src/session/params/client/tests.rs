@@ -120,7 +120,7 @@ fn a_reported_change_nobody_tracked_marks_the_connection() {
         &[cc("COMMIT"), status("UTC"), idle.clone()]
     ));
     // By a function, at once and in a block.
-    let call = "select set_config('timezone', 'Asia/Tokyo', false)";
+    let call = "select moves_the_time_zone()";
     assert!(step(
         call,
         &[cc("SELECT 1"), status("Asia/Tokyo"), idle.clone()]
@@ -1814,18 +1814,24 @@ fn what_may_shift_names_costs_nothing_but_the_sharing() {
         ("do $$ begin end $$", "DO"),
         ("call p()", "CALL"),
         ("select set_config('search_path', 'a', true)", "SELECT 1"),
-        ("select set_config('app.tenant', '7', false)", "SELECT 1"),
+        ("select set_config('app.tenant', '7', true)", "SELECT 1"),
         ("create temp table t (v int) on commit drop", "CREATE TABLE"),
     ] {
         assert_eq!(path_behind(&[BEGIN, shift]), (None, false), "{shift:?}");
         let over = path_behind(&[BEGIN, shift, COMMIT]);
         assert_eq!(over, (Some(Some("start".into())), false), "{shift:?}");
     }
-    // One for the session is as a `SET` that cannot be read.
-    let session = ("select set_config('search_path', 'a', false)", "SELECT 1");
-    let unread = ("/* c */ set search_path = a", "SET");
-    for statements in [[BEGIN, session], [BEGIN, unread]] {
-        assert_eq!(path_behind(&statements), (None, true), "{statements:?}");
+    // One that may be for the session is as a `SET` that cannot be read, whichever parameter it is.
+    for session in [
+        ("/* c */ set search_path = a", "SET"),
+        ("select set_config('search_path', 'a', false)", "SELECT 1"),
+        ("select set_config('app.tenant', '7', false)", "SELECT 1"),
+        ("do $$ begin set app.tenant = '7'; end $$", "DO"),
+        ("update pg_settings set setting = '7'", "UPDATE 0"),
+    ] {
+        assert_eq!(path_behind(&[BEGIN, session]), (None, true), "{session:?}");
+        let (_, costs) = path_behind(&[BEGIN, session, COMMIT]);
+        assert!(costs, "{session:?}");
     }
 }
 

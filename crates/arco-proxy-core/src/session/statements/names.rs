@@ -1,4 +1,4 @@
-use super::lexer::{Lexer, Tok, Token, Unterminated, is_one_piece};
+use super::lexer::{Lexer, Tok, Token, Unterminated};
 #[cfg(doc)]
 use super::maps::StatementId;
 
@@ -273,12 +273,12 @@ pub(crate) fn rolls_back_to(sql: &[u8]) -> bool {
     to.is_some_and(|t| t.is("to")) && toks.all(|t| t.is_ok())
 }
 
-/// What statement text that is no `SET` may do to what the names in the statements behind it stand for: it calls
-/// `set_config`, or makes a temporary table, which is found before all others. That holds up to the end of the transaction
-/// at least.
+/// What statement text that is no `SET` may do to the settings, and so to what the names in the statements behind it stand
+/// for: it calls `set_config`, updates `pg_settings` or is a `DO` that may do so; or it makes a temporary table, which is
+/// found before all others. That holds up to the end of the transaction at least.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Shift {
-    /// By a `set_config` that may be about the `search_path` or the role, and may be for the session.
+    /// What it sets may be for the session, whichever parameter it is.
     pub(crate) session: bool,
     /// By a table, view or sequence that may outlive the transaction.
     pub(crate) temp: bool,
@@ -286,24 +286,33 @@ pub(crate) struct Shift {
 
 /// The [`Shift`] of a text, whichever of its statements it is, or `None`. It is looked for in both readings of ordinary
 /// literals, since the server's `standard_conforming_strings` is not known here. A mention of `set_config` is enough; that
-/// it is harmless beyond the transaction has to be plain.
+/// it ends with the transaction has to be plain. A `DO` without a word that changes settings is not among them.
 pub(crate) fn shifts_names(sql: &[u8]) -> Option<Shift> {
     // Once over the text for all of them: most have none.
     let (mut config, mut temp) = (false, false);
+    let (mut several, mut block) = (false, first_word_is(sql, &["do"]));
     for (at, b) in sql.iter().enumerate() {
         let word: &[u8] = match b {
             b's' | b'S' => b"set_config",
             b'u' | b'U' => b"u&\"",
             b't' | b'T' => b"temp",
+            b'p' | b'P' => b"pg_settings",
+            // Not the `DO` of an `ON CONFLICT`, unless another statement may begin there.
+            b'd' | b'D' if several => b"do",
+            b';' => {
+                several = true;
+                continue;
+            }
             _ => continue,
         };
         let here = sql.get(at..at + word.len());
         if here.is_some_and(|here| here.eq_ignore_ascii_case(word)) {
             temp |= word == b"temp";
-            config |= word != b"temp";
+            block |= word == b"do";
+            config |= word != b"temp" && word != b"do";
         }
     }
-    if !config && !temp {
+    if !config && !temp && !block {
         return None;
     }
     let mut found = None;
@@ -326,6 +335,8 @@ fn scan_shifts(
     let mut before: [Option<Token<'_>>; 2] = [None; 2];
     // Of the statement in hand: it has a `CREATE`, makes something temporary, and that is dropped `ON COMMIT`.
     let (mut creates, mut temp, mut drops) = (false, false, false);
+    // It is a `DO`; it has an `UPDATE`, and a `pg_settings`.
+    let (mut block, mut updates, mut settings) = (false, false, false);
     loop {
         let token = match toks.next().transpose() {
             Ok(Some(t)) if t.kind == Tok::Comment => continue,
@@ -346,6 +357,7 @@ fn scan_shifts(
             }
             before = [None; 2];
             (creates, temp, drops) = (false, false, false);
+            (block, updates, settings) = (false, false, false);
             continue;
         };
         let was = |i: usize, words: &[&str]| {
@@ -361,8 +373,13 @@ fn scan_shifts(
             names_temp_schema(token) && (selects_into || (creates && was(0, &made)))
         };
         drops |= token.is("drop") && was(0, &["commit"]) && was(1, &["on"]);
+        block |= before[0].is_none() && token.is("do");
+        updates |= token.is("update");
+        settings |= is_pg_settings(token);
         // An identifier with an escape character of its own: whatever it names.
-        if token.is("uescape") && before[0].is_some_and(|t| t.kind == Tok::Unicode) {
+        let unread =
+            token.is("uescape") && (block || before[0].is_some_and(|t| t.kind == Tok::Unicode));
+        if unread || (updates && settings) || (block && may_set(token)) {
             found.get_or_insert_default().session = true;
         }
         if is_set_config(token) {
@@ -398,9 +415,8 @@ fn is_set_config(token: Token<'_>) -> bool {
     }
 }
 
-/// Reads on behind a `set_config`: whether what it sets has nothing to do with names (a literal says which parameter it
-/// is), or ends with the transaction (the literal `true` says so). It goes no further than it has to, and not behind the
-/// end of the call, nor into another one.
+/// Reads on behind a `set_config`: whether what it sets ends with the transaction, which only the literal `true` says. It
+/// goes no further than it has to, and not behind the end of the call, nor into another one.
 fn passes_with_transaction(toks: &mut Lexer<'_>) -> bool {
     let mut next = || loop {
         match toks.next()?.ok()? {
@@ -414,17 +430,8 @@ fn passes_with_transaction(toks: &mut Lexer<'_>) -> bool {
         // Not a call, unless it is an identifier whose escape character is still to come.
         return !open.is_some_and(|t| t.is("uescape"));
     }
-    let name = next().filter(|t| is_one_piece(t.text) && !t.text.contains(&b'\\'));
-    let Some(name) = name.filter(|_| is(next(), b",")) else {
-        return false;
-    };
-    let name = &name.text[1..name.text.len() - 1];
-    let about_names: [&[u8]; 3] = [b"search_path", b"role", b"session_authorization"];
-    if !about_names.iter().any(|n| name.eq_ignore_ascii_case(n)) {
-        return true;
-    }
-    let mut depth = 0;
-    loop {
+    let (mut depth, mut behind) = (0, 2);
+    while behind > 0 {
         let Some(token) = next().filter(|t| !is_set_config(*t)) else {
             return false;
         };
@@ -432,11 +439,32 @@ fn passes_with_transaction(toks: &mut Lexer<'_>) -> bool {
             b"(" | b"[" => depth += 1,
             b")" | b"]" if depth == 0 => return false,
             b")" | b"]" => depth -= 1,
-            b"," if depth == 0 => break,
+            b"," if depth == 0 => behind -= 1,
             _ => {}
         }
     }
     next().is_some_and(|t| t.is("true")) && is(next(), b")")
+}
+
+/// Whether a token of a `DO` is a body that may change a setting: it has one of the words for that, wherever they stand,
+/// or could spell one in another way.
+fn may_set(token: Token<'_>) -> bool {
+    let words: [&[u8]; 4] = [b"set", b"reset", b"set_config", b"discard"];
+    let mut of = token
+        .text
+        .split(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+    let escapes = !token.text.starts_with(b"$") && token.text.contains(&b'\\');
+    token.kind != Tok::Comment
+        && (escapes || of.any(|w| words.iter().any(|x| w.eq_ignore_ascii_case(x))))
+}
+
+/// Whether it is the name `pg_settings`; also when the proxy cannot tell.
+fn is_pg_settings(token: Token<'_>) -> bool {
+    match token.kind {
+        Tok::Quoted => &token.text[1..token.text.len() - 1] == b"pg_settings",
+        Tok::Unicode => unicode_name(&token.text[2..]).is_none_or(|n| n.bytes() == b"pg_settings"),
+        _ => token.is("pg_settings"),
+    }
 }
 
 #[cfg(test)]
@@ -465,9 +493,12 @@ mod tests {
                 "select U&\"set\\005fconfig\"('search_path', 'a', true)",
                 passes,
             ),
-            // Which parameter it is says enough.
-            ("select set_config('app.tenant', '7', false)", passes),
-            ("select set_config('app.tenant', $1, $2) from t", passes),
+            ("select set_config($1, $2, true)", passes),
+            ("select set_config(name, setting, true) from s", passes),
+            // Whichever parameter it is.
+            ("select set_config('app.tenant', '7', false)", stays),
+            ("select set_config('app.tenant', $1, $2) from t", stays),
+            ("select set_config('app.tenant', '7')", stays),
             ("drop function set_config", passes),
             ("select set_config('search_path', 'a', false)", stays),
             ("select set_config('search_path', 'a', $1)", stays),
@@ -478,7 +509,6 @@ mod tests {
             ("select set_config('search_path', 'a', not true)", stays),
             ("select set_config('role', 'a', 'f')", stays),
             ("select set_config($1, 'a', false)", stays),
-            ("select set_config(name, setting, true) from s", stays),
             ("select set_config('search' || '_path', 'a', false)", stays),
             (
                 "select set_config(is_local => false, setting_name => 'x', new_value => '')",
@@ -506,7 +536,7 @@ mod tests {
             ("select '\\'', set_config('role', 'a', false), '--'", stays),
             ("select '\\', set_config('role', 'a', false), '--'", stays),
             // It ends in one reading only.
-            ("select set_config('app.a', 'C:\\', false)", passes),
+            ("select set_config('app.a', 'C:\\', false)", stays),
             ("select set_config", passes),
             ("begin; select set_config('search_path', 'a', true)", passes),
             ("create temp table t (a int)", of(false, true)),
@@ -541,6 +571,48 @@ mod tests {
                 "create temp table t as select set_config('role', 'a', false)",
                 of(true, true),
             ),
+            // Its body is known by its words.
+            ("do $$ begin end $$", None),
+            (
+                "do $$ begin perform offset_of(1); insert into settings values (1); end $$",
+                None,
+            ),
+            ("do $$ begin update t set a = 1; end $$", stays),
+            (
+                "DO LANGUAGE plpgsql $x$ begin SET app.a = 'b'; end $x$",
+                stays,
+            ),
+            ("do 'begin reset all; end'", stays),
+            ("do E'begin\\nset a = 1; end'", stays),
+            ("do U&'begin !0073et a = 1; end' uescape '!'", stays),
+            (
+                "do $$ begin perform set_config('a.b', 'c', true); end $$",
+                stays,
+            ),
+            ("do $$ begin execute 'discard all'; end $$", stays),
+            ("/* c */ do $$ begin set a = 1; end $$", stays),
+            ("select 1; do $$ begin set a = 1; end $$", stays),
+            ("select 1; do $$ begin end $$", None),
+            // Not a `DO`.
+            (
+                "insert into t values (1) on conflict do update set a = 1",
+                None,
+            ),
+            (
+                "select 1; insert into t values (1) on conflict do update set a = 1",
+                None,
+            ),
+            ("call p('set')", None),
+            // The view sets what is written to it.
+            (
+                "update pg_settings set setting = '1' where name = 'a.b'",
+                stays,
+            ),
+            ("update pg_catalog.\"pg_settings\" set setting = '1'", stays),
+            ("update U&\"pg\\005fsettings\" set setting = '1'", stays),
+            ("select setting from pg_settings", None),
+            ("select 1 from pg_settings; update t set a = 1", None),
+            ("update t set a = 'pg_settings'", None),
             // Not a relation, or none that is new.
             (
                 "create function pg_temp.f() returns int language sql as 'select 1'",

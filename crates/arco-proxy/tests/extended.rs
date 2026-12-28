@@ -2572,6 +2572,44 @@ async fn two_clients_with_the_same_local_path_share() {
     assert_eq!(backend(&mut watch).await, pid);
 }
 
+/// A tenant id for row-level security, given in every transaction. After a `SET LOCAL` of it, which cannot be about the
+/// path, a statement is for all; after a `set_config` it is prepared anew each time.
+#[tokio::test]
+async fn a_local_value_of_another_name_does_not_end_the_sharing() {
+    let Some(env) = setup_sized("localtenant", "", 1).await else {
+        return;
+    };
+    let mut watch = env.raw().await;
+    let pid = backend(&mut watch).await;
+    for (what, there) in [("set local", "1"), ("set_config", "0")] {
+        let sql = format!("select current_setting('app.tenant') /* mark {what} */");
+        let mut clients = [env.raw().await, env.raw().await];
+        for round in 0..2 {
+            for (i, c) in clients.iter_mut().enumerate() {
+                let tenant = format!("t{i}");
+                let give = match what {
+                    "set local" => format!("set local app.tenant = '{tenant}'"),
+                    _ => format!("select set_config('app.tenant', '{tenant}', true)"),
+                };
+                for sql in ["begin", &give] {
+                    assert!(!tags(&c.query(sql).await).contains('E'), "{sql}");
+                }
+                let seen = match round {
+                    0 => prepared(c, "q", &sql).await,
+                    _ => values(&c.exchange(&bind_exec("q", &[])).await),
+                };
+                assert_eq!(seen, [tenant]);
+                assert_eq!(answers(&c.query("commit").await), "CZ");
+                // Closes what waits for it.
+                watch.exchange(&[parse("", "select 1", &[]), sync()]).await;
+            }
+            let mark = format!("mark {what}");
+            assert_eq!(on_server(&mut watch, &mark).await, there, "{what}");
+        }
+    }
+    assert_eq!(backend(&mut watch).await, pid);
+}
+
 #[tokio::test]
 async fn a_local_path_ends_with_its_transaction() {
     let Some(env) = setup_sized("localends", "", 1).await else {

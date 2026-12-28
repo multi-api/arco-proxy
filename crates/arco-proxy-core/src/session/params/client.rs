@@ -485,6 +485,7 @@ impl SessionParams {
         let stmt = sets(msg).then(|| self.query.clone().unwrap_or_else(unread));
         let act = match msg.tag {
             b'C' => std::mem::take(&mut self.query_act),
+            b'E' => self.query_shift.map_or(Act::Other, Act::Shifts),
             _ => Act::Other,
         };
         self.on_reply(msg, server, stmt, act);
@@ -882,7 +883,13 @@ impl SessionParams {
                 self.mixed = true;
                 self.discarded = false;
             }
-            b'E' => self.failed = true,
+            b'E' => {
+                self.failed = true;
+                // A `DO` can have committed what it set before it failed.
+                if matches!(act, Act::Shifts(shift) if shift.session) {
+                    server.mark_dirty();
+                }
+            }
             b'Z' => {
                 self.path_accounted = false;
                 self.settle();
@@ -914,7 +921,16 @@ impl SessionParams {
     fn ran(&mut self, act: Act, server: &mut ServerSession) {
         match act {
             Act::Shifts(shift) => self.shift(shift, server),
-            Act::Unforeseen => self.unshared = true,
+            // Nor what it set: as a `SET` in its place, for which nobody can vouch.
+            Act::Unforeseen => {
+                self.unshared = true;
+                if self.foreign {
+                    self.foreign_set = true;
+                    server.mark_dirty();
+                } else {
+                    self.lose_track(server);
+                }
+            }
             _ => {}
         }
     }
