@@ -11,7 +11,8 @@ use tokio::net::TcpStream;
 use test_support::http::{Response, exchange, get, read_response};
 use test_support::raw::{RawClient, bind, execute, parse, sync, values};
 use test_support::{
-    TestPg, TestProxy, create_tenant, launch_proxy, spawn_proxy, spawn_proxy_with_env, test_pg,
+    TestPg, TestProxy, create_tenant, free_port, launch_proxy, spawn_proxy, spawn_proxy_with_env,
+    test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -22,11 +23,6 @@ const RIGHT: &str = "Authorization: Basic YXJjbzptYXJrZXItaHR0cC1wdw==\r\n";
 const WRONG: &str = "Authorization: Basic YXJjbzp3cm9uZw==\r\n";
 /// "At once", with room for a busy machine.
 const SOON: Duration = Duration::from_secs(5);
-
-fn free_port() -> u16 {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    free.local_addr().unwrap().port()
-}
 
 /// `[http]` on a loopback address, with `more` lines.
 fn http(port: u16, more: &str) -> String {

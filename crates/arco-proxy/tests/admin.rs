@@ -14,8 +14,8 @@ use test_support::raw::{
     values,
 };
 use test_support::{
-    TempDir, TestPg, TestProxy, create_tenant, launch_proxy, spawn_proxy, spawn_proxy_with_env,
-    test_pg,
+    TempDir, TestPg, TestProxy, create_tenant, free_port, launch_proxy, spawn_proxy,
+    spawn_proxy_with_env, test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -34,10 +34,9 @@ struct Door {
 
 impl Door {
     fn new() -> Self {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         Self {
             dir: TempDir::new("arco-admin"),
-            port: free.local_addr().unwrap().port(),
+            port: free_port(),
         }
     }
 

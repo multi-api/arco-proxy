@@ -7,7 +7,8 @@ pub mod raw;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -320,6 +321,24 @@ fn with_listen(toml: &str, port: u16) -> String {
     }
 }
 
+/// A port of 127.0.0.1 that nothing listens on, never the same twice in one process. It is below the range from which
+/// the system takes the ports of outgoing connections (32768 and up on Linux): otherwise one of those, or another test,
+/// could take it before whoever is to listen there does.
+pub fn free_port() -> u16 {
+    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
+    let next = NEXT.get_or_init(|| AtomicU16::new(rand::rng().random_range(0..FREE_PORTS)));
+    for _ in 0..FREE_PORTS {
+        let port = 12_000 + next.fetch_add(1, Ordering::Relaxed) % FREE_PORTS;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port");
+}
+
+/// How many ports [`free_port`] chooses from. 65,536 is a multiple of it, so that the counter can wrap.
+const FREE_PORTS: u16 = 16_384;
+
 /// Starts the proxy binary `bin` (pass `env!("CARGO_BIN_EXE_arco-proxy")`) with `toml` as its configuration, on a free
 /// port of 127.0.0.1 (`node.listen` is set here; `toml` must not set it), and waits until the proxy logs the event
 /// `listening`. Readiness is read from its log rather than probed with a connection, so no extra client ever counts
@@ -337,10 +356,7 @@ pub async fn spawn_proxy_with_env(bin: &Path, toml: &str, env: &[(&str, &str)]) 
 
 /// [`spawn_proxy_with_env`] without waiting for the proxy to listen, for a start that is held up or fails.
 pub fn launch_proxy(bin: &Path, toml: &str, env: &[(&str, &str)]) -> TestProxy {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("pick a free port")
-        .port();
+    let port = free_port();
     let dir = TempDir::new("arco-proxy-test");
     let config = config_path(&dir);
     std::fs::write(&config, with_listen(toml, port)).expect("write config");
