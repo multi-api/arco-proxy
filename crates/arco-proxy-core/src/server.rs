@@ -28,6 +28,7 @@ use tokio_rustls::rustls::{
 };
 
 use crate::auth::{ScramClient, md5_response};
+use crate::cancel::ServerTarget;
 use crate::config::{NodeConfig, PoolConfig, PoolKey, Upstream, UpstreamTls};
 use crate::protocol::{CodecError, MAX_MESSAGE_LEN, Message, read_message_limited, write_message};
 use crate::session::params::ServerSession;
@@ -183,6 +184,8 @@ pub struct ServerConn {
     statements: ServerStatements,
     /// Session parameters the proxy brought this connection to, and whether something unknown changed them.
     session: ServerSession,
+    /// Where a CancelRequest for this connection goes.
+    cancel_target: Arc<ServerTarget>,
 }
 
 impl fmt::Debug for ServerConn {
@@ -225,6 +228,7 @@ impl ServerConn {
             .await
             .map_err(ServerError::Connect)?;
         let _ = tcp.set_nodelay(true);
+        let addr = tcp.peer_addr().map_err(ServerError::Connect)?;
         let mut stream: Box<dyn Io> = match &upstream.tls {
             UpstreamTls::Disable => Box::new(tcp),
             tls => Box::new(negotiate_tls(tcp, &upstream.host, tls).await?),
@@ -238,6 +242,13 @@ impl ServerConn {
         let mut conn_info = StartupResult::default();
         authenticate(&mut stream, &mut buf, pool, &mut conn_info).await?;
         let now = Instant::now();
+        let cancel_target = Arc::new(ServerTarget {
+            addr,
+            tls: upstream.tls.clone(),
+            host: upstream.host.clone(),
+            backend_pid: conn_info.pid,
+            backend_key: conn_info.key.clone(),
+        });
         Ok(Self {
             stream,
             buf,
@@ -250,7 +261,14 @@ impl ServerConn {
             tx_status: conn_info.tx_status,
             statements: ServerStatements::new(NodeConfig::default().prepared_cache_size),
             session: ServerSession::default(),
+            cancel_target,
         })
+    }
+
+    /// Where a CancelRequest for this connection goes: the address it is connected to, the upstream's TLS mode and
+    /// the server's cancel key.
+    pub fn cancel_target(&self) -> Arc<ServerTarget> {
+        self.cancel_target.clone()
     }
 
     /// Sets the size of the prepared statement cache, emptying it. For the connector, right after `connect`.
@@ -500,7 +518,7 @@ fn startup_packet(
 
 // ---- TLS ----
 
-async fn negotiate_tls(
+pub(crate) async fn negotiate_tls(
     mut tcp: TcpStream,
     host: &str,
     tls: &UpstreamTls,

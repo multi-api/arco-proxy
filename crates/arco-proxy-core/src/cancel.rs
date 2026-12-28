@@ -1,30 +1,121 @@
-//! Proxy-issued cancel keys. Each client gets its own (process id, secret key) pair in BackendKeyData; the server's
-//! own pair is never shown to a client. Forwarding a CancelRequest to the right server is Task 9: here the registry
-//! only issues unique pairs and forgets each one when its client goes away.
+//! Cancel requests. Each client gets its own (process id, secret key) pair in BackendKeyData; the server's own pair is
+//! never shown to a client. While a client holds a server connection its pair is linked to that connection's
+//! [`ServerTarget`], and a CancelRequest with the right key is forwarded there; at any other time it does nothing.
+//!
+//! A cancel already on its way to a server must not land after the connection was handed to another client. So a
+//! cancel in flight holds its client's link: [`CancelRegistry::unlink`] removes the link at once (no later cancel finds
+//! it), and [`Unlinked::settled`] waits until the cancels already sent have completed, which the server signals by
+//! closing the cancel connection once it has processed the request. Past [`SETTLE_TIMEOUT`] the caller discards the
+//! server connection instead of releasing it.
+//!
+//! CancelRequest needs no login, so it is bounded: the key comparison is constant-time, a wrong key or unknown pid is
+//! silent, at most [`MAX_CANCELS_IN_PROGRESS`] cancel connections to servers are open at once across the process
+//! (further requests are dropped), and each is bounded by [`CANCEL_TIMEOUT`]. Cancel connections never go through the
+//! pools and do not count against `upstream_max`. Keys are never logged and no `Debug` output here shows one.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 use rand::TryRngCore;
 use rand::rngs::OsRng;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+
+use crate::config::UpstreamTls;
+use crate::server::negotiate_tls;
 
 /// Key length for protocol 3.0 clients.
 pub const KEY_LEN_3_0: usize = 4;
 /// Key length for protocol 3.2 clients.
 pub const KEY_LEN_3_2: usize = 32;
+/// Cancel connections to servers open at once, across the process; further cancel requests are dropped.
+pub const MAX_CANCELS_IN_PROGRESS: usize = 16;
+/// Bound on one cancel connection to a server: connect, TLS, request and the server closing it.
+pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on waiting for the cancels in flight to a server connection that is being released.
+pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+const CANCEL_REQUEST_CODE: u32 = 80_877_102;
 
-#[derive(Default)]
+/// Where a server connection lives and its cancel key: what a CancelRequest for it needs. `Debug` omits the key.
+pub struct ServerTarget {
+    /// The address the server connection is connected to (not a new DNS lookup).
+    pub addr: SocketAddr,
+    /// TLS mode and verification of the upstream, as for the server connection.
+    pub tls: UpstreamTls,
+    /// Host name the certificate is verified against.
+    pub host: String,
+    pub backend_pid: i32,
+    /// The server's cancel key from BackendKeyData. A secret.
+    pub backend_key: Bytes,
+}
+
+impl fmt::Debug for ServerTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerTarget")
+            .field("addr", &self.addr)
+            .field("host", &self.host)
+            .field("backend_pid", &self.backend_pid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A client's link to the server connection it holds.
+struct Link {
+    target: Arc<ServerTarget>,
+    /// Cloned by each cancel in flight and dropped when it completes.
+    held: mpsc::Sender<()>,
+    /// Yields `None` once the link and every clone of `held` are gone.
+    done: mpsc::Receiver<()>,
+}
+
+struct Entry {
+    key: Bytes,
+    link: Option<Link>,
+}
+
+type Entries = Arc<Mutex<HashMap<i32, Entry>>>;
+
+/// Issues cancel keys, links them to server connections and forwards cancel requests. Clones share the registry.
+#[derive(Clone)]
 pub struct CancelRegistry {
-    entries: Arc<Mutex<HashMap<i32, Bytes>>>,
+    entries: Entries,
+    in_progress: Arc<Semaphore>,
+}
+
+impl Default for CancelRegistry {
+    fn default() -> Self {
+        Self {
+            entries: Entries::default(),
+            in_progress: Arc::new(Semaphore::new(MAX_CANCELS_IN_PROGRESS)),
+        }
+    }
+}
+
+impl fmt::Debug for CancelRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entries = lock(&self.entries);
+        f.debug_struct("CancelRegistry")
+            .field("clients", &entries.len())
+            .field(
+                "linked",
+                &entries.values().filter(|e| e.link.is_some()).count(),
+            )
+            .finish()
+    }
 }
 
 /// A registered (pid, key) pair. Dropping it removes the entry. `Debug` omits the key.
 pub struct CancelKey {
     pid: i32,
     key: Bytes,
-    entries: Arc<Mutex<HashMap<i32, Bytes>>>,
+    entries: Entries,
 }
 
 impl CancelKey {
@@ -52,6 +143,35 @@ impl Drop for CancelKey {
     }
 }
 
+/// A removed link, with the cancels that were in flight on it. Wait with [`Unlinked::settled`] before the server
+/// connection goes to anyone else; dropping it is fine when the connection is closed instead.
+#[must_use = "wait for `settled` before releasing the server connection, or close the connection"]
+pub struct Unlinked {
+    done: Option<mpsc::Receiver<()>>,
+}
+
+impl fmt::Debug for Unlinked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unlinked")
+            .field("was_linked", &self.done.is_some())
+            .finish()
+    }
+}
+
+impl Unlinked {
+    /// Waits until every cancel that was in flight on the link has completed. `false`: some did not within
+    /// [`SETTLE_TIMEOUT`], and the server connection must be closed rather than released.
+    pub async fn settled(self) -> bool {
+        let Some(mut done) = self.done else {
+            return true;
+        };
+        // Nothing is ever sent: `recv` ends with `None` once the last sender is gone.
+        tokio::time::timeout(SETTLE_TIMEOUT, done.recv())
+            .await
+            .is_ok()
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -61,6 +181,13 @@ fn os_random(buf: &mut [u8]) {
     OsRng
         .try_fill_bytes(buf)
         .expect("the operating system's random number generator failed");
+}
+
+/// A cancel allowed to go: its target, its hold on the link and its share of the process-wide bound.
+struct Job {
+    target: Arc<ServerTarget>,
+    _held: mpsc::Sender<()>,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl CancelRegistry {
@@ -83,12 +210,61 @@ impl CancelRegistry {
                 break pid;
             }
         };
-        entries.insert(pid, key.clone());
+        entries.insert(
+            pid,
+            Entry {
+                key: key.clone(),
+                link: None,
+            },
+        );
         CancelKey {
             pid,
             key,
             entries: self.entries.clone(),
         }
+    }
+
+    /// Links client `pid` to the server connection it has just checked out. Ignored for a pid that is not registered.
+    pub fn link(&self, pid: i32, target: Arc<ServerTarget>) {
+        if let Some(entry) = lock(&self.entries).get_mut(&pid) {
+            let (held, done) = mpsc::channel(1);
+            entry.link = Some(Link { target, held, done });
+        }
+    }
+
+    /// Removes client `pid`'s link at once; the result waits for the cancels already in flight on it.
+    pub fn unlink(&self, pid: i32) -> Unlinked {
+        let link = lock(&self.entries)
+            .get_mut(&pid)
+            .and_then(|e| e.link.take());
+        Unlinked {
+            done: link.map(|Link { done, .. }| done),
+        }
+    }
+
+    /// Handles a CancelRequest: if `key` is client `pid`'s key and the client holds a server connection, opens a
+    /// connection to that server (not through the pools), sends it a CancelRequest with the server's own key and waits
+    /// for the server to close it, within [`CANCEL_TIMEOUT`]. Silent on any mismatch, and when
+    /// [`MAX_CANCELS_IN_PROGRESS`] cancels are already in progress.
+    pub async fn cancel(&self, pid: i32, key: &[u8]) {
+        let Some(job) = self.start(pid, key) else {
+            return;
+        };
+        // Any failure is as silent as a mismatch: the client gets no answer either way.
+        let _ = tokio::time::timeout(CANCEL_TIMEOUT, send_cancel(&job.target)).await;
+    }
+
+    fn start(&self, pid: i32, key: &[u8]) -> Option<Job> {
+        let entries = lock(&self.entries);
+        let entry = entries.get(&pid)?;
+        let key_ok = entry.key.len() == key.len() && bool::from(entry.key[..].ct_eq(key));
+        let link = entry.link.as_ref().filter(|_| key_ok)?;
+        let permit = self.in_progress.clone().try_acquire_owned().ok()?;
+        Some(Job {
+            target: link.target.clone(),
+            _held: link.held.clone(),
+            _permit: permit,
+        })
     }
 
     #[cfg(test)]
@@ -97,9 +273,309 @@ impl CancelRegistry {
     }
 }
 
+/// CancelRequest for a server: the server's pid and its key as it gave it (4 bytes with protocol 3.0, which is what
+/// the proxy speaks to servers; longer keys fit the same layout).
+fn cancel_request(pid: i32, key: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(12 + key.len());
+    p.extend_from_slice(&((12 + key.len()) as u32).to_be_bytes());
+    p.extend_from_slice(&CANCEL_REQUEST_CODE.to_be_bytes());
+    p.extend_from_slice(&pid.to_be_bytes());
+    p.extend_from_slice(key);
+    p
+}
+
+async fn send_cancel(target: &ServerTarget) -> io::Result<()> {
+    let packet = cancel_request(target.backend_pid, &target.backend_key);
+    let tcp = TcpStream::connect(target.addr).await?;
+    let _ = tcp.set_nodelay(true);
+    match &target.tls {
+        UpstreamTls::Disable => deliver(tcp, &packet).await,
+        tls => {
+            let stream = negotiate_tls(tcp, &target.host, tls)
+                .await
+                .map_err(|_| io::Error::other("TLS with the server failed"))?;
+            deliver(stream, &packet).await
+        }
+    }
+}
+
+/// Writes the request and reads until the server closes the connection, which it does once it has processed it.
+async fn deliver<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, packet: &[u8]) -> io::Result<()> {
+    s.write_all(packet).await?;
+    s.flush().await?;
+    let mut sink = [0u8; 64];
+    while s.read(&mut sink).await? != 0 {}
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use tokio::net::TcpListener;
+
+    const BACKEND_PID: i32 = 4242;
+    const BACKEND_KEY: [u8; 4] = [1, 2, 3, 4];
+
+    /// What the fake server does with each cancel connection once it has read the request.
+    #[derive(Clone, Copy)]
+    enum Script {
+        /// Closes at once, as PostgreSQL does after processing the request.
+        Close,
+        /// Holds the connection this long, then closes.
+        HoldFor(Duration),
+        /// Never closes.
+        Hold,
+    }
+
+    struct FakeServer {
+        addr: SocketAddr,
+        /// Each CancelRequest received, as raw bytes.
+        requests: mpsc::UnboundedReceiver<Vec<u8>>,
+        /// Connections accepted so far.
+        accepted: Arc<AtomicUsize>,
+        /// Set once the server has closed a connection it was holding.
+        closed: Arc<AtomicBool>,
+    }
+
+    async fn fake_server(script: Script) -> FakeServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, requests) = mpsc::unbounded_channel();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (acc, cl) = (accepted.clone(), closed.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                acc.fetch_add(1, Ordering::SeqCst);
+                let (tx, cl) = (tx.clone(), cl.clone());
+                tokio::spawn(async move {
+                    let mut len = [0u8; 4];
+                    s.read_exact(&mut len).await.unwrap();
+                    let mut rest = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+                    s.read_exact(&mut rest).await.unwrap();
+                    let mut packet = len.to_vec();
+                    packet.extend_from_slice(&rest);
+                    let _ = tx.send(packet);
+                    match script {
+                        Script::Close => {}
+                        Script::HoldFor(d) => {
+                            tokio::time::sleep(d).await;
+                            cl.store(true, Ordering::SeqCst);
+                        }
+                        Script::Hold => std::future::pending::<()>().await,
+                    }
+                    drop(s);
+                });
+            }
+        });
+        FakeServer {
+            addr,
+            requests,
+            accepted,
+            closed,
+        }
+    }
+
+    fn target(addr: SocketAddr) -> Arc<ServerTarget> {
+        Arc::new(ServerTarget {
+            addr,
+            tls: UpstreamTls::Disable,
+            host: "127.0.0.1".into(),
+            backend_pid: BACKEND_PID,
+            backend_key: Bytes::from_static(&BACKEND_KEY),
+        })
+    }
+
+    fn expected_request() -> Vec<u8> {
+        let mut p = 16u32.to_be_bytes().to_vec();
+        p.extend_from_slice(&80_877_102u32.to_be_bytes());
+        p.extend_from_slice(&BACKEND_PID.to_be_bytes());
+        p.extend_from_slice(&BACKEND_KEY);
+        p
+    }
+
+    /// Nothing reaches the fake server within a short while.
+    async fn assert_nothing_sent(server: &mut FakeServer) {
+        let got = tokio::time::timeout(Duration::from_millis(200), server.requests.recv()).await;
+        assert!(got.is_err(), "no cancel may reach the server");
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 0, "no connection");
+    }
+
+    #[tokio::test]
+    async fn wrong_key_does_nothing() {
+        let mut server = fake_server(Script::Close).await;
+        let reg = CancelRegistry::new();
+        let k = reg.register(KEY_LEN_3_2);
+        reg.link(k.pid(), target(server.addr));
+
+        let mut wrong = k.key().to_vec();
+        wrong[0] ^= 1;
+        reg.cancel(k.pid(), &wrong).await;
+        reg.cancel(k.pid(), &k.key()[..KEY_LEN_3_0]).await;
+        reg.cancel(k.pid(), &[]).await;
+        reg.cancel(k.pid() ^ 1, k.key()).await;
+        assert_nothing_sent(&mut server).await;
+
+        // The right key reaches the server, in the format of the server's protocol.
+        reg.cancel(k.pid(), k.key()).await;
+        assert_eq!(server.requests.recv().await.unwrap(), expected_request());
+    }
+
+    #[tokio::test]
+    async fn unlinked_client_does_nothing() {
+        let mut server = fake_server(Script::Close).await;
+        let reg = CancelRegistry::new();
+        let k = reg.register(KEY_LEN_3_0);
+        reg.cancel(k.pid(), k.key()).await;
+        reg.link(k.pid(), target(server.addr));
+        assert!(reg.unlink(k.pid()).settled().await);
+        reg.cancel(k.pid(), k.key()).await;
+        assert_nothing_sent(&mut server).await;
+
+        // A link made for a pid that is gone is ignored.
+        let pid = k.pid();
+        drop(k);
+        reg.link(pid, target(server.addr));
+        assert_eq!(reg.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn unlink_waits_for_cancels_in_flight() {
+        let mut server = fake_server(Script::HoldFor(Duration::from_millis(400))).await;
+        let reg = CancelRegistry::new();
+        let k = reg.register(KEY_LEN_3_0);
+        reg.link(k.pid(), target(server.addr));
+        let job = {
+            let (reg, pid, key) = (reg.clone(), k.pid(), k.key().to_vec());
+            tokio::spawn(async move { reg.cancel(pid, &key).await })
+        };
+        // The request has reached the server, which has not processed it yet.
+        server.requests.recv().await.unwrap();
+        let unlinked = reg.unlink(k.pid());
+        // Later cancels find no link.
+        reg.cancel(k.pid(), k.key()).await;
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        // The connection may go to someone else only once the server has closed the cancel connection.
+        assert!(unlinked.settled().await, "settled within the bound");
+        assert!(
+            server.closed.load(Ordering::SeqCst),
+            "settled before the server finished with the cancel"
+        );
+        job.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unlink_gives_up_after_two_seconds() {
+        let mut server = fake_server(Script::Hold).await;
+        let reg = CancelRegistry::new();
+        let k = reg.register(KEY_LEN_3_0);
+        reg.link(k.pid(), target(server.addr));
+        let job = {
+            let (reg, pid, key) = (reg.clone(), k.pid(), k.key().to_vec());
+            tokio::spawn(async move { reg.cancel(pid, &key).await })
+        };
+        server.requests.recv().await.unwrap();
+        let start = Instant::now();
+        assert!(
+            !reg.unlink(k.pid()).settled().await,
+            "a cancel still in flight: the connection must be discarded"
+        );
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_millis(1900) && waited < Duration::from_secs(4),
+            "{waited:?}"
+        );
+        job.abort();
+    }
+
+    #[tokio::test]
+    async fn unlink_without_cancels_settles_at_once() {
+        let reg = CancelRegistry::new();
+        let k = reg.register(KEY_LEN_3_0);
+        let start = Instant::now();
+        assert!(reg.unlink(k.pid()).settled().await);
+        reg.link(k.pid(), target("127.0.0.1:9".parse().unwrap()));
+        assert!(reg.unlink(k.pid()).settled().await);
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn cancels_in_progress_are_bounded() {
+        let mut server = fake_server(Script::Hold).await;
+        let reg = CancelRegistry::new();
+        let keys: Vec<_> = (0..MAX_CANCELS_IN_PROGRESS + 4)
+            .map(|_| reg.register(KEY_LEN_3_0))
+            .collect();
+        let mut jobs = Vec::new();
+        for k in &keys {
+            reg.link(k.pid(), target(server.addr));
+            let (reg, pid, key) = (reg.clone(), k.pid(), k.key().to_vec());
+            jobs.push(tokio::spawn(async move { reg.cancel(pid, &key).await }));
+        }
+        for _ in 0..MAX_CANCELS_IN_PROGRESS {
+            server.requests.recv().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            server.accepted.load(Ordering::SeqCst),
+            MAX_CANCELS_IN_PROGRESS,
+            "beyond the bound, cancels are dropped"
+        );
+        // The dropped ones have already returned; the others are still waiting for the server.
+        let finished = jobs.iter().filter(|j| j.is_finished()).count();
+        assert_eq!(finished, 4);
+        for j in jobs {
+            j.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_gives_up_after_five_seconds() {
+        // A server that accepts and never reads: the cancel's own timeout ends it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                held.push(s);
+            }
+        });
+        let reg = CancelRegistry::new();
+        let k = reg.register(KEY_LEN_3_0);
+        reg.link(k.pid(), target(addr));
+        let start = tokio::time::Instant::now();
+        reg.cancel(k.pid(), k.key()).await;
+        assert!(start.elapsed() >= CANCEL_TIMEOUT);
+    }
+
+    #[test]
+    fn cancel_request_carries_the_servers_key() {
+        let p = cancel_request(7, &[9; 4]);
+        assert_eq!(p.len(), 16);
+        assert_eq!(&p[..4], &16u32.to_be_bytes());
+        assert_eq!(&p[4..8], &80_877_102u32.to_be_bytes());
+        assert_eq!(&p[8..12], &7i32.to_be_bytes());
+        assert_eq!(&p[12..], &[9; 4]);
+        let long = cancel_request(7, &[9; 32]);
+        assert_eq!(&long[..4], &44u32.to_be_bytes());
+        assert_eq!(long.len(), 44);
+    }
+
+    #[tokio::test]
+    async fn debug_shows_no_key_material() {
+        let reg = CancelRegistry::new();
+        let k = reg.register(KEY_LEN_3_0);
+        let t = target("127.0.0.1:5432".parse().unwrap());
+        reg.link(k.pid(), t.clone());
+        let shown = format!("{reg:?} {t:?} {:?}", reg.unlink(k.pid()));
+        assert!(shown.contains("4242"), "{shown}");
+        assert!(!shown.contains("key"), "{shown}");
+        assert!(!shown.contains("[1, 2, 3, 4]"), "{shown}");
+    }
 
     #[test]
     fn pairs_are_unique_and_keys_have_the_asked_length() {

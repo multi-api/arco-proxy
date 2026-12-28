@@ -358,6 +358,7 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         unsynced: false,
         poisoned: false,
         params: SessionParams::new(startup_params.clone().unwrap_or_default()),
+        cancel_pid: 0,
     };
     if let Err(message) = startup_params {
         session.farewell("0A000", message).await;
@@ -376,6 +377,7 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         }
     };
     let cancel: CancelKey = shared.cancels.register(login.key_len);
+    session.cancel_pid = cancel.pid();
     for (name, value) in &params {
         session
             .out
@@ -415,6 +417,8 @@ struct Session<S, C: Connector> {
     poisoned: bool,
     /// The client's session parameters, replayed on each connection it checks out.
     params: SessionParams,
+    /// The client's cancel pid, linked to the held connection (0 before it is issued: never registered).
+    cancel_pid: i32,
 }
 
 enum Next {
@@ -542,6 +546,9 @@ where
                 self.shared.note_params(&conn);
                 self.checkout = Some(conn);
                 self.replay_params().await?;
+                // Linked once the client's own statements are next: a cancel cannot hit the replay.
+                let target = self.checkout.as_ref().expect("checked out").cancel_target();
+                self.shared.cancels.link(self.cancel_pid, target);
                 Ok(true)
             }
             Err(CheckoutError::WaitTimeout) => {
@@ -943,21 +950,28 @@ where
         self.poisoned = false;
         self.params.forget_transaction();
         if let Some(c) = self.checkout.take() {
+            // Closed, so no one else can get this backend: no need to wait for cancels in flight.
+            drop(self.shared.cancels.unlink(self.cancel_pid));
             c.discard();
         }
     }
 
-    /// Returns the held connection to its pool at the end of a transaction (see [`put_back`]), or closes it if its
-    /// prepared statements are out of step with the proxy's record.
+    /// Returns the held connection to its pool at the end of a transaction (see [`put_back`]) once the client's cancels
+    /// in flight to it have completed, or closes it if they do not within 2 s or if its prepared statements are out of
+    /// step with the proxy's record.
     async fn release(&mut self) {
         let Some(conn) = self.checkout.take() else {
             return;
         };
+        let unlinked = self.shared.cancels.unlink(self.cancel_pid);
         if std::mem::take(&mut self.poisoned) {
             log_poisoned(self.pool.key());
             conn.discard();
-        } else {
+        } else if unlinked.settled().await {
             put_back(conn).await;
+        } else {
+            // A cancel of this client may still land on it: nobody else may get it.
+            conn.discard();
         }
     }
 
@@ -967,14 +981,20 @@ where
         Err(SessionError::Server("the server connection was lost"))
     }
 
-    /// The client is gone (Terminate, EOF or an error). A connection still in a transaction is rolled back and
-    /// returned only if that brings it back to idle; otherwise it is closed.
+    /// The client is gone (Terminate, EOF or an error). Its cancels in flight are waited for as in [`Self::release`].
+    /// A connection still in a transaction is rolled back and returned only if that brings it back to idle; otherwise
+    /// it is closed.
     async fn end(&mut self) {
         let Some(mut conn) = self.checkout.take() else {
             return;
         };
+        let unlinked = self.shared.cancels.unlink(self.cancel_pid);
         if std::mem::take(&mut self.poisoned) {
             log_poisoned(self.pool.key());
+            conn.discard();
+            return;
+        }
+        if !unlinked.settled().await {
             conn.discard();
             return;
         }

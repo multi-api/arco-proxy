@@ -56,7 +56,7 @@ pub struct Upstream {
     pub tls: UpstreamTls,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamTls {
     VerifyFull { extra_ca_pem: Option<Vec<u8>> },
     Require,

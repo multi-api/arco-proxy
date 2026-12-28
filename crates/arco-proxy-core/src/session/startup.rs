@@ -112,8 +112,13 @@ where
             Startup::Ssl | Startup::GssEnc => {
                 return Err(SessionError::Protocol("repeated encryption request"));
             }
-            // Cancel requests are handled in a later milestone task: read and close.
-            Startup::Cancel { .. } => return Ok(None),
+            // Forwarded in the background and the connection closed at once, so the client learns nothing from the
+            // timing; the registry checks the key, and bounds and times out the work.
+            Startup::Cancel { pid, key } => {
+                let cancels = shared.cancels.clone();
+                tokio::spawn(async move { cancels.cancel(pid, &key).await });
+                return Ok(None);
+            }
             Startup::Params { version, params } => break (version, params),
         }
     };
