@@ -1,0 +1,289 @@
+:root {
+  color-scheme: light dark;
+  --ground: #eef3f5;
+  --surface: #fbfdfd;
+  --ink: #17303a;
+  --muted: #4d656f;
+  --line: #c3d1d6;
+  --busy: #0f6c86;
+  --warn: #8f4a00;
+  --notice: #fdebd0;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #12242c;
+    --surface: #1a313b;
+    --ink: #e2edf0;
+    --muted: #a3b8c0;
+    --line: #38525d;
+    --busy: #66c3dd;
+    --warn: #f5b968;
+    --notice: #4a3413;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0 auto;
+  max-width: 100rem;
+  padding: 1.5rem clamp(0.75rem, 3vw, 2.5rem) 4rem;
+  background: var(--ground);
+  color: var(--ink);
+  font: 1rem/1.5 "Avenir Next", "Segoe UI Variable Text", Cantarell, "Noto Sans", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+h1,
+h2,
+h3,
+p,
+dl,
+dd {
+  margin: 0;
+}
+
+h1 {
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+h2 {
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
+h3 {
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+section {
+  margin-top: 2.5rem;
+}
+
+a {
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 3px solid var(--busy);
+  outline-offset: 2px;
+}
+
+#summary,
+.note,
+.legend {
+  color: var(--muted);
+}
+
+.note {
+  max-width: 75ch;
+  margin-bottom: 0.75rem;
+}
+
+.notice {
+  margin-top: 1rem;
+  padding: 0.75rem 1rem;
+  border-left: 0.375rem solid var(--warn);
+  background: var(--notice);
+}
+
+.warn {
+  color: var(--warn);
+  font-weight: 700;
+}
+
+/* What is old is grey, and the notice above it says so. */
+.stale main {
+  filter: grayscale(1);
+  opacity: 0.6;
+}
+
+#node {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 1rem 2rem;
+  margin-top: 1.5rem;
+}
+
+dt {
+  color: var(--muted);
+}
+
+dd {
+  font-size: 1.25rem;
+}
+
+progress {
+  display: block;
+  width: 100%;
+  height: 0.375rem;
+  margin-top: 0.25rem;
+  border: 0;
+  appearance: none;
+  background: var(--line);
+  color: var(--busy);
+}
+
+progress::-webkit-progress-bar {
+  background: var(--line);
+}
+
+progress::-webkit-progress-value {
+  background: var(--busy);
+}
+
+progress::-moz-progress-bar {
+  background: var(--busy);
+}
+
+/* One place for each server connection an upstream may have: full, half full or empty. */
+#upstreams {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  gap: 1.5rem 2.5rem;
+  margin-top: 1rem;
+}
+
+.slots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin: 0.375rem 0;
+}
+
+.slot {
+  display: inline-block;
+  width: 1.125rem;
+  height: 1.125rem;
+  border: 1px solid var(--muted);
+}
+
+.slot.idle {
+  border-color: var(--busy);
+  background: linear-gradient(to top, var(--busy) 45%, transparent 45%);
+}
+
+.slot.busy {
+  border-color: var(--busy);
+  background: var(--busy);
+}
+
+.legend .slot {
+  width: 0.875rem;
+  height: 0.875rem;
+  margin-left: 0.75rem;
+  vertical-align: -0.0625rem;
+}
+
+.legend .slot:first-child {
+  margin-left: 0;
+}
+
+.scroll {
+  position: relative;
+  max-height: 40rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.9375rem;
+}
+
+th {
+  position: sticky;
+  top: 0;
+  padding: 0;
+  background: var(--surface);
+  box-shadow: inset 0 -2px var(--line);
+  vertical-align: bottom;
+}
+
+th button {
+  position: relative;
+  width: 100%;
+  min-width: 5.5rem;
+  padding: 0.5rem 0.75rem;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  line-height: 1.25;
+  text-align: right;
+  overflow-wrap: normal;
+  cursor: pointer;
+}
+
+th button:hover {
+  text-decoration: underline;
+}
+
+th button:focus-visible {
+  outline-offset: -3px;
+}
+
+.arrow {
+  position: absolute;
+  bottom: 0.6875rem;
+  right: 0.0625rem;
+  font-size: 0.625em;
+}
+
+td {
+  padding: 0.375rem 0.75rem;
+  border-top: 1px solid var(--line);
+  text-align: right;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+/* Names can be long: they wrap, and may hold characters that turn the direction of writing. */
+td.words {
+  min-width: 7rem;
+  max-width: 20rem;
+  white-space: normal;
+  unicode-bidi: isolate;
+}
+
+td.short {
+  white-space: nowrap;
+}
+
+/* Whose row it is stays in view when the table is scrolled sideways. */
+td:first-child,
+th:first-child {
+  position: sticky;
+  left: 0;
+  min-width: clamp(8rem, 18vw, 16rem);
+  background: var(--surface);
+}
+
+th:first-child {
+  z-index: 1;
+}
+
+.words,
+.words button {
+  text-align: left;
+}
+
+tbody tr:hover,
+tbody tr:hover td:first-child {
+  background: var(--ground);
+}

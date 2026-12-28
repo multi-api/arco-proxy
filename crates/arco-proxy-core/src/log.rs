@@ -29,6 +29,7 @@ pub const EVENTS: &[&str] = &[
     "client_timeout",
     "config_loaded",
     "config_rejected",
+    "http_refused",
     "listening",
     "log_dropped",
     "login_failed",
@@ -228,8 +229,7 @@ fn write_lines(channel: &Channel, mut out: Box<dyn Write + Send>) {
 pub(crate) fn encode(level: Level, name: &str, fields: &[(&'static str, Value<'_>)]) -> String {
     let mut line = String::with_capacity(160);
     line.push_str("{\"ts\":\"");
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    timestamp(&mut line, now.unwrap_or_default());
+    timestamp(&mut line, SystemTime::now());
     line.push_str("\",\"level\":\"");
     line.push_str(level.name());
     line.push_str("\",\"event\":");
@@ -259,7 +259,7 @@ pub(crate) fn encode(level: Level, name: &str, fields: &[(&'static str, Value<'_
 
 /// A JSON string. Control characters, the line and paragraph separators and the bidirectional overrides and isolates
 /// are escaped, so that a name cannot break a line, drive a terminal or reorder what is shown.
-fn string(line: &mut String, s: &str) {
+pub fn string(line: &mut String, s: &str) {
     line.push('"');
     for c in s.chars() {
         match c {
@@ -279,8 +279,9 @@ fn string(line: &mut String, s: &str) {
     line.push('"');
 }
 
-/// RFC 3339 in UTC with milliseconds, from the time since the Unix epoch.
-fn timestamp(out: &mut String, since_epoch: Duration) {
+/// RFC 3339 in UTC with milliseconds.
+pub fn timestamp(out: &mut String, at: SystemTime) {
+    let since_epoch = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = since_epoch.as_secs();
     // The date from the day count, in the proleptic Gregorian calendar (H. Hinnant's `civil_from_days`): years are
     // counted from 1 March, so that the leap day is the last one, in eras of 400 years (146097 days).
@@ -310,7 +311,7 @@ fn timestamp(out: &mut String, since_epoch: Duration) {
 
 /// Lets one line per key through in each window and counts what it holds back. Keys beyond the cap share one window,
 /// named `None`, so that names a client makes up cannot fill the log or the memory.
-pub(crate) struct Throttle<K> {
+pub struct Throttle<K> {
     every: Duration,
     max_keys: usize,
     windows: Mutex<HashMap<Option<K>, Window>>,
@@ -323,7 +324,7 @@ struct Window {
 }
 
 impl<K: Clone + Eq + Hash> Throttle<K> {
-    pub(crate) fn new(every: Duration, max_keys: usize) -> Self {
+    pub fn new(every: Duration, max_keys: usize) -> Self {
         Self {
             every,
             max_keys,
@@ -333,7 +334,7 @@ impl<K: Clone + Eq + Hash> Throttle<K> {
 
     /// One more occurrence of `key`. `Some`: write a line now, for this key or (`None`) for the keys beyond the cap,
     /// standing for that many occurrences.
-    pub(crate) fn hit(&self, key: K) -> Option<(Option<K>, u64)> {
+    pub fn hit(&self, key: K) -> Option<(Option<K>, u64)> {
         let now = Instant::now();
         let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
         let mut key = Some(key);
@@ -364,7 +365,7 @@ impl<K: Clone + Eq + Hash> Throttle<K> {
 
     /// The counts held back in windows that have ended (in all of them if `all`), each to be written now. Forgets the
     /// keys that had a quiet window.
-    pub(crate) fn drain(&self, all: bool) -> Vec<(Option<K>, u64)> {
+    pub fn drain(&self, all: bool) -> Vec<(Option<K>, u64)> {
         let now = Instant::now();
         let mut due = Vec::new();
         let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
@@ -468,7 +469,7 @@ mod tests {
     fn timestamps_are_civil_dates() {
         let at = |secs: u64, millis: u32| {
             let mut s = String::new();
-            timestamp(&mut s, Duration::new(secs, millis * 1_000_000));
+            timestamp(&mut s, UNIX_EPOCH + Duration::new(secs, millis * 1_000_000));
             s
         };
         assert_eq!(at(0, 0), "1970-01-01T00:00:00.000Z");

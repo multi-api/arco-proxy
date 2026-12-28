@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod config_file;
+mod http;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -117,6 +118,7 @@ async fn run(path: PathBuf) -> Result<usize, Failed> {
         listener,
         listen,
         console,
+        http,
     } = tokio::select! {
         started = start_up(&path) => started?,
         _ = terminate.recv() => return Ok(0),
@@ -131,6 +133,7 @@ async fn run(path: PathBuf) -> Result<usize, Failed> {
         let reload = move || request_reload(requests.clone());
         tokio::spawn(admin::run(listener, shared.clone(), reload))
     });
+    let http = http.map(|listener| http::Endpoint::start(listener, shared.clone()));
     // For the counts that rate limits hold back.
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -151,7 +154,12 @@ async fn run(path: PathBuf) -> Result<usize, Failed> {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
-            _ = tick.tick() => shared.report_held_events(false),
+            _ = tick.tick() => {
+                shared.report_held_events(false);
+                if let Some(http) = &http {
+                    http.report_held_events();
+                }
+            }
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
         }
@@ -186,6 +194,10 @@ async fn run(path: PathBuf) -> Result<usize, Failed> {
         }
     };
     let _ = tokio::time::timeout(CUT_LIMIT, gone).await;
+    // Until now its health check told that the proxy is going.
+    if let Some(http) = http {
+        http.stop().await;
+    }
     shared.registry.close_idle();
     shared.report_held_events(true);
     Ok(shared.clients_cut())
@@ -197,6 +209,8 @@ struct Started {
     listen: SocketAddr,
     /// The admin console's, if it is configured.
     console: Option<admin::Listener>,
+    /// The HTTP endpoint's, if it is configured.
+    http: Option<TcpListener>,
 }
 
 /// Loads the configuration, builds the pools and opens the listeners.
@@ -230,11 +244,20 @@ async fn start_up(path: &Path) -> Result<Started, Failed> {
         })?),
         None => None,
     };
+    let http = shared.config().http.as_ref().map(|h| h.listen);
+    let http = match http {
+        Some(at) => Some(TcpListener::bind(at).await.map_err(|e| {
+            startup_failed("http_listen", Some(at), &e);
+            Failed
+        })?),
+        None => None,
+    };
     Ok(Started {
         shared: Arc::new(shared),
         listener,
         listen,
         console,
+        http,
     })
 }
 

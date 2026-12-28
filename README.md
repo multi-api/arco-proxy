@@ -6,7 +6,7 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
 ## Status
 
 **Pre-release.** Milestone 1 is done: the core proxy with configuration from a file. Milestone 2 is under way; reload,
-graceful shutdown and the admin console are there. Not there yet: metrics, AWS SSM Parameter Store as a configuration
+graceful shutdown, the admin console, metrics and a status page are there. Not there yet: AWS SSM Parameter Store as a configuration
 source, and Arco Cloud mode. Do not run it in production yet.
 
 ## What it is
@@ -276,9 +276,94 @@ The columns of `SHOW STATS`:
 
 The columns of the other kind are null. The console's own connections are in none of these numbers.
 
+## Health, metrics and status page
+
+An HTTP listener that only shows things: nothing that can be requested changes anything. It is off unless configured:
+
+```toml
+[http]
+listen = "100.64.0.7:9187"                   # for example the address of the machine in a Tailscale network
+password = { env = "ARCO_HTTP_PASSWORD" }    # required unless the address is loopback
+status_page = true                           # the default; false leaves /status and /metrics
+```
+
+| Path | What it is |
+|---|---|
+| `/healthz` | `200` and `ok`, for load balancers; `503` from the moment the proxy is told to stop until it exits. It needs no password. It says that the process is alive and takes clients, **not that any upstream can be reached** |
+| `/metrics` | The metrics below, in the text format of Prometheus (0.0.4) |
+| `/status` | The same numbers as JSON, with a row for each client and each server connection: `time`, `node`, `pools`, `clients`, `servers`. At most 5,000 rows of each of the last two; `clients_total` and `servers_total` say how many there are |
+| `/` | A page that shows `/status` and refreshes it every 5 seconds. It loads nothing from anywhere else |
+
+- The user is always `arco`, with HTTP Basic authentication. A reload can change the password and `status_page`; `listen` needs a
+  restart. **There is no TLS**: the password and what is shown can be read on the way, so listen on loopback or on a network that
+  encrypts, such as Tailscale, and never on a public address.
+- On loopback the password is optional, but every user and program of the machine can then read the names of databases and
+  users and the addresses of clients. If you browse the web on that machine, set one: a site can point its own name at 127.0.0.1.
+- 10 wrong passwords in a minute from one address (an IPv6 one counts as its /64) get `429` for whatever comes from it, the right
+  password included, until the minute is over. This is apart from the logins of clients and from `/healthz`.
+- Requests with an `Origin` that is not the listener's own address get `403`: pages of other sites cannot read this one.
+- Only `GET` and `HEAD`, one request per connection. At most 32 connections at once (more are closed at once, with `503` if that
+  can still be sent, health checks included), 8 KiB for the request (`431`), 5 seconds to send it and 10 seconds to read the
+  whole response.
+- No response has a password, a key, the text of a statement or a parameter value. While the proxy drains, every path answers `503`.
+
+`scripts/status-page.sh` starts a proxy with a sample configuration and some load, to look at the page.
+[`grafana/arco-proxy.json`](grafana/arco-proxy.json) is a Grafana dashboard for these metrics; import it and choose your
+Prometheus data source. For Prometheus:
+
+```yaml
+scrape_configs:
+  - job_name: arco-proxy
+    basic_auth: { username: arco, password_file: /etc/prometheus/arco-proxy-password }
+    static_configs: [{ targets: ["100.64.0.7:9187"] }]
+```
+
+Metrics of the node, without labels unless given. Those that end in `_total` are counters from the start of the process; the others
+are gauges.
+
+| Metric | Meaning |
+|---|---|
+| `arco_proxy_build_info{version}` | Always 1 |
+| `arco_proxy_started_at_seconds` | When the process started serving, in seconds since 1970 |
+| `arco_proxy_clients`, `arco_proxy_max_clients` | Logged-in clients, and the setting |
+| `arco_proxy_unauthenticated` | Accepted sockets that have not finished authentication |
+| `arco_proxy_memory_used`, `arco_proxy_memory_limit` | Bytes of client data held (batches not yet sent, stored prepared statements), and the setting |
+| `arco_proxy_config_generation` | The number of the configuration in force: 1 is the one read at the start |
+| `arco_proxy_config_error` | 1 if the last reload was refused, else 0. The reason is in `/status` and in the log |
+| `arco_proxy_servers{upstream}`, `arco_proxy_upstream_max{upstream}` | Connections open or being opened to the upstream, all its pools together, and the setting |
+| `arco_proxy_refused_total{reason}` | Connections refused: `max_clients`, `max_unauthenticated`, `tls_required`, `protocol` |
+| `arco_proxy_login_failures_unknown_total`, `arco_proxy_login_limited_unknown_total` | Failed logins, and logins refused after too many of them, for a database and user that have no pool |
+| `arco_proxy_startup_timeouts_total` | Connections that did not finish authentication within `startup_timeout` |
+| `arco_proxy_memory_refusals_total` | Batches refused with `53200` because of `memory_limit` |
+| `arco_proxy_accept_errors_total` | Failures of the operating system to accept a connection |
+| `arco_proxy_log_dropped_total` | Log lines dropped because the log was not read |
+
+Metrics of each pool, with the labels `database`, `user` and `upstream`:
+
+| Metric | Meaning |
+|---|---|
+| `arco_proxy_pool_size`, `arco_proxy_paused` | The setting, and 1 while the pool is paused |
+| `arco_proxy_clients_active`, `arco_proxy_clients_waiting`, `arco_proxy_clients_idle` | Clients that hold a server connection, wait for one (queued, or having one opened), or neither |
+| `arco_proxy_servers_active`, `arco_proxy_servers_idle` | Server connections in use or being opened, and free |
+| `arco_proxy_oldest_transaction_seconds` | How long the client that has held a server connection longest has had it; 0 if none is held |
+| `arco_proxy_transactions_total`, `arco_proxy_queries_total` | Transactions ended, and queries forwarded to a server |
+| `arco_proxy_bytes_received_total`, `arco_proxy_bytes_sent_total` | Bytes from and to clients after their login, not counting TLS |
+| `arco_proxy_wait_seconds` | Histogram (`_bucket{le}`, `_sum`, `_count`) of the whole wait for a server connection: the queue, a pause and the opening of a connection, whether it ended well or not. The buckets end at 0.001, 0.005, 0.025, 0.1, 0.5, 2, 10 and 30 seconds |
+| `arco_proxy_wait_timeouts_total` | Waits that ended at `query_wait_timeout` |
+| `arco_proxy_server_connects_total` | Server connections opened |
+| `arco_proxy_server_connect_errors_total` | Attempts to open one that failed. **Not by itself proof that the upstream is down**: an attempt given up at `query_wait_timeout` counts too, and when a pool is saturated that can be a client that got its turn with almost no time left. The log has no `server_connect_failed` for such an attempt, only the client's `query_wait_timeout` |
+| `arco_proxy_server_lost_total` | Server connections closed because they broke, or could no longer be trusted, while a client was using them |
+| `arco_proxy_login_failures_total`, `arco_proxy_login_limited_total` | Wrong passwords, and logins refused after too many of them |
+| `arco_proxy_client_timeouts_total{kind}` | Clients closed by a timeout: `write`, `idle_in_transaction`, `idle_session` |
+| `arco_proxy_stale_statements_total`, `arco_proxy_reprepared_total` | Prepared statements a server refused after a schema change, and batches repeated because of it unseen by the client |
+| `arco_proxy_cancels_total` | Cancel requests accepted for forwarding |
+
+There is one set of these for each configured pool, and for a removed one as long as it has clients: what clients send never
+makes a new one.
+
 ## Stopping
 
-On `SIGTERM` or `SIGINT` the proxy stops listening. Clients outside a transaction, also those waiting for a server
+On `SIGTERM` or `SIGINT` the proxy stops listening, except that `/healthz` answers `503` until the end. Clients outside a transaction, also those waiting for a server
 connection, get `57P01` at once; the others when their transaction ends. A login in progress may finish, within
 `startup_timeout`, and its client is told then. The process exits with code 0 when no client is left, or when
 `shutdown_grace` ends: whoever is still in a transaction then is cut, and PostgreSQL rolls the transaction back (what was
@@ -320,8 +405,9 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 |---|---|---|
 | `config_loaded` | info | `generation` (1 at the start, one more for each reload), `pools`, `upstreams`; for a reload, the numbers of pools `added`, `removed` and `changed`, and if there are any, the names of the settings in `restart_required` (they keep their old value until a restart) and `new_connections` (only server connections opened from now on have them) |
 | `config_rejected` | error | `reason` (`unreadable`, `no_pools`, `syntax`, `invalid_setting`, `password`, `duplicate_pool`, `unknown_upstream`, `pool_larger_than_upstream`, `zero_limit`, `too_small`, `admin_not_local`, `admin_needs_password`, `http_needs_password`, `internal`: a fault of the proxy, which goes on serving); when there is one, `field` (the setting), `database` and `user` (the pool), `line`, `kind` and `errno`. Never a value |
+| `http_refused` | warn | The HTTP listener refused a request or closed a connection: `reason` (`auth`: a missing or wrong password, so the first visit of a browser as well, or too many wrong ones; `too_large`; `timeout`, for a request not sent or a response not read in time; `busy`: too many connections; `origin`), `count`, `peer`. Requests that are answered have no line |
 | `listening` | info | `listen` |
-| `startup_failed` | error | `reason` (`runtime`, `listen`, `admin_listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen`, and for `admin_listen` if it is not a Unix socket |
+| `startup_failed` | error | `reason` (`runtime`, `listen`, `admin_listen`, `http_listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen` and `http_listen`, and for `admin_listen` if it is not a Unix socket |
 | `accept_failed` | error | `kind`, `errno`, `count` |
 | `admin_connected` | info | `peer`, if not on a Unix socket |
 | `admin_command` | info; debug for `SHOW` | `command` (`SHOW POOLS`, `PAUSE` and so on), `database` if one was named that a pool has. Never what was typed otherwise |

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>arco-proxy</title>
+<link rel="stylesheet" href="/status.css">
+<script src="/status.js" defer></script>
+</head>
+<body>
+<header>
+<h1>arco-proxy</h1>
+<p id="summary">Waiting for the first data.</p>
+</header>
+<noscript><p class="notice">This page needs JavaScript. The same data is at <a href="/status">/status</a> and <a href="/metrics">/metrics</a>.</p></noscript>
+<div id="stale" class="notice" role="alert" hidden></div>
+<div id="rejected" class="notice" role="alert" hidden>
+<h2>The last reload was refused</h2>
+<p id="config-error"></p>
+<p id="config-kept"></p>
+</div>
+<main id="data" hidden>
+<dl id="node"></dl>
+
+<section>
+<h2>Server connections</h2>
+<p class="legend"><span class="slot busy"></span> in use or opening <span class="slot idle"></span> idle <span class="slot"></span> not open</p>
+<div id="upstreams"></div>
+</section>
+
+<section>
+<h2 id="pools-title">Pools</h2>
+<p class="note" id="pools-note">Wait times are how long clients waited for a server connection between the last two updates. They are estimates: the upper bound of the histogram bucket the value is in. A dash means that nobody asked for one. Timeouts and login failures count from the start of the process.</p>
+<div class="scroll" role="region" aria-labelledby="pools-title" tabindex="0"><table id="pools" aria-describedby="pools-note"></table></div>
+</section>
+
+<section>
+<h2 id="clients-title">Clients</h2>
+<p class="note" id="clients-note"></p>
+<div class="scroll" role="region" aria-labelledby="clients-title" tabindex="0"><table id="clients"></table></div>
+</section>
+
+<section>
+<h2 id="servers-title">Open server connections</h2>
+<p class="note" id="servers-note"></p>
+<div class="scroll" role="region" aria-labelledby="servers-title" tabindex="0"><table id="servers"></table></div>
+</section>
+</main>
+</body>
+</html>

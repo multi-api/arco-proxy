@@ -365,6 +365,11 @@ impl<C: Connector> Shared<C> {
         self.shutdown.send_replace(Phase::Ending);
     }
 
+    /// Whether a shutdown has begun.
+    pub fn shutting_down(&self) -> bool {
+        *self.shutdown.borrow() >= Phase::Draining
+    }
+
     /// Waits until a shutdown begins.
     pub(crate) fn shutdown_begun(&self) -> impl Future<Output = ()> + Send + use<C> {
         let mut shutdown = self.shutdown.subscribe();

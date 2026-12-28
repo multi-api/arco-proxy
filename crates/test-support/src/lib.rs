@@ -2,6 +2,7 @@
 //! binary.
 #![forbid(unsafe_code)]
 
+pub mod http;
 pub mod raw;
 
 use std::path::{Path, PathBuf};
