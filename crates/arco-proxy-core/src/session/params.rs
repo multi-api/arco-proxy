@@ -866,8 +866,11 @@ impl SessionParams {
     /// checks the values, with no CommandComplete to tell. (What is executed has one.)
     ///
     /// The `Execute`s of one portal share what is known of it. A named statement was read when it was decoded, and is not
-    /// read again however often it is bound. What the unnamed ones of a batch have more than [`MAX_PARAM_BYTES`] of, a
-    /// transaction could not hold: beyond them its `SET`s are `Unreadable`.
+    /// read again however often it is bound.
+    ///
+    /// The reply slots hold the `SET`s until the batch is answered, also those of a `Parse` that is refused or of a
+    /// statement that is forgotten meanwhile, for which nothing is reserved. So the `Execute`s of a batch get no more of them
+    /// than a transaction holds, [`MAX_HELD`] and [`MAX_PARAM_BYTES`]; beyond either they are `Unreadable`.
     pub(crate) fn tag_batch(
         &mut self,
         reqs: &[Request],
@@ -875,9 +878,10 @@ impl SessionParams {
     ) -> Vec<Option<Arc<SetStmt>>> {
         let mut parsed: HashMap<&[u8], &Effect> = HashMap::new();
         let mut executes = Vec::new();
+        let (mut sets, mut bytes) = (0, 0);
+        let mut unreadable = None;
         // The unnamed statement is a BEGIN of this batch.
         let mut begins = false;
-        let mut bytes = 0;
         for r in reqs {
             match r {
                 Request::Parse { name, body, .. } => {
@@ -886,15 +890,9 @@ impl SessionParams {
                         parsed.insert(name, effect);
                         continue;
                     }
-                    let Effect { mut set, mixes } = Effect::of(body.query());
+                    let Effect { set, mixes } = Effect::of(body.query());
                     self.mixed |= mixes;
                     begins = !mixes && set.is_none();
-                    if let Some(set) = &mut set {
-                        bytes += set.len();
-                        if bytes > MAX_PARAM_BYTES {
-                            *set = Arc::new(SetStmt::Unreadable);
-                        }
-                    }
                     self.unnamed = set;
                 }
                 Request::Bind { stmt, msg } => {
@@ -916,7 +914,17 @@ impl SessionParams {
                 } => self.forget_portal(name),
                 Request::Execute(msg) => {
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
-                    executes.push(self.portals.get(portal).cloned());
+                    let set = self.portals.get(portal).map(|set| {
+                        sets += 1;
+                        bytes += set.len();
+                        if sets > MAX_HELD || bytes > MAX_PARAM_BYTES {
+                            // One for all.
+                            unreadable.get_or_insert_with(|| Arc::new(SetStmt::Unreadable))
+                        } else {
+                            set
+                        }
+                    });
+                    executes.push(set.cloned());
                 }
                 _ => {}
             }
@@ -2278,6 +2286,71 @@ mod tests {
             p.tag_batch(&next, &statements),
             [Some(Arc::new(timeout("1")))]
         );
+    }
+
+    /// Whatever statements they come from: the reply slots hold them until the batch is answered, while the statements may
+    /// be refused or forgotten meanwhile.
+    #[test]
+    fn a_batch_keeps_no_more_of_its_sets_than_a_transaction() {
+        use crate::session::extended::decode;
+        use crate::session::statements::{ParseBody, StatementKey};
+        let key = StatementKey::from_bytes([1; 32]);
+        let message = |tag, parts: &[&[u8]]| Message {
+            tag,
+            payload: parts.concat().into(),
+        };
+        let parse = |name: &str, sql: &str| {
+            message(b'P', &[name.as_bytes(), b"\0", sql.as_bytes(), &[0; 3]])
+        };
+        let run = |name: &str| {
+            [
+                message(b'B', &[b"\0", name.as_bytes(), &[0; 7]]),
+                message(b'E', &[&[0; 5]]),
+            ]
+        };
+        let long = "v".repeat(MAX_PARAM_BYTES / 4);
+        // How many of a batch are known: four values do not fit with their names.
+        for (value, many, known) in [(&*long, 8, 3), ("v", MAX_HELD + 8, MAX_HELD)] {
+            let sql = |i: usize| format!("set x.p{i} = '{value}'");
+            let mut stored = ClientStatements::new();
+            for i in 0..many {
+                let name = format!("s{i}");
+                let body = ParseBody::decode(&parse(&name, &sql(i)).payload, &key, None);
+                stored.insert(name.as_bytes(), body.unwrap().1);
+            }
+            let each = |f: &dyn Fn(usize) -> Vec<Message>| (0..many).flat_map(f).collect();
+            let batches: [(&str, Vec<Message>); 4] = [
+                (
+                    "unnamed",
+                    each(&|i| [&[parse("", &sql(i))], &run("")[..]].concat()),
+                ),
+                (
+                    "new",
+                    each(&|i| {
+                        let name = format!("n{i}");
+                        [&[parse(&name, &sql(i))], &run(&name)[..]].concat()
+                    }),
+                ),
+                (
+                    "a name in use",
+                    each(&|i| [&[parse("s0", &sql(i))], &run("s0")[..]].concat()),
+                ),
+                ("stored", each(&|i| run(&format!("s{i}")).to_vec())),
+            ];
+            for (kind, batch) in batches {
+                let reqs: Vec<Request> = batch
+                    .into_iter()
+                    .map(|m| decode(m, &key, None).unwrap())
+                    .collect();
+                let mut p = SessionParams::new(ParamState::default());
+                let sets = p.tag_batch(&reqs, &stored);
+                assert_eq!(sets.len(), many);
+                let unknown = Some(Arc::new(SetStmt::Unreadable));
+                let first = sets.iter().take_while(|s| **s != unknown).count();
+                assert_eq!(first, known, "{kind}");
+                assert!(sets[first..].iter().all(|s| *s == unknown), "{kind}");
+            }
+        }
     }
 
     /// PostgreSQL cuts the names of portals, so a long one can be another name of a short one.

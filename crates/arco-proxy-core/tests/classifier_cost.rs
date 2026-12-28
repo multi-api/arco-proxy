@@ -342,7 +342,7 @@ fn what_a_transaction_keeps_of_its_sets_is_bounded() {
 }
 
 /// Batches of messages that take far more than their bytes.
-const BATCHES: [&str; 18] = [
+const BATCHES: [&str; 20] = [
     "Executes",
     "statements",
     "SET statements",
@@ -354,6 +354,8 @@ const BATCHES: [&str; 18] = [
     "Binds of no statement, long names",
     "Parses of a name in use",
     "Parses of a name in use, long",
+    "long SETs under a name in use, executed",
+    "short unnamed SETs, executed",
     "unnamed statements that are refused",
     "statements the connection lacks",
     "statements of the same batch",
@@ -404,6 +406,13 @@ fn one_batch_of(kind: &str) -> Vec<Message> {
         }
         batch
     };
+    let sets = |many: usize, name: &str, value: &str| {
+        let one = |i| {
+            let sql = format!("set a.b = '{value}{i}'");
+            [parse_named(name, &sql), bind_named(name), execute()]
+        };
+        (0..many).flat_map(one).collect::<Vec<_>>()
+    };
     match kind {
         "Executes" => each(&|_| execute()),
         "statements" => each(&|i| parse_named(&format!("s{i}"), &i.to_string())),
@@ -428,6 +437,11 @@ fn one_batch_of(kind: &str) -> Vec<Message> {
                 [&[0xFF; 1024], &b"\0"[..], sql.as_bytes(), &[0; 3]].concat(),
             )
         }),
+        "long SETs under a name in use, executed" => {
+            // Text and value fill whole pages, or the meter would round them up.
+            sets(500, "big0", &"v".repeat(14 * 4096 - 64))
+        }
+        "short unnamed SETs, executed" => sets(MANY, "", ""),
         "unnamed statements that are refused" => {
             each(&|_| parse_named("", &format!("prepare {NAME} as select 1")))
         }

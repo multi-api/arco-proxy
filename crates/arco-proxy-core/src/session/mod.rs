@@ -1438,7 +1438,8 @@ where
             may_repeat,
         );
         if let Some(mut owed) = owed {
-            // One that was refused is held by its request only, besides here.
+            // One that was refused is held by its request only, besides here. What an `Execute` keeps of its `SET` is
+            // bounded for each batch, not counted.
             owed.statements.retain(|s| Arc::strong_count(s) > 2);
             match &mut self.replies_memory {
                 Some(held) => {
