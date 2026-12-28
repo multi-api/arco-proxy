@@ -41,7 +41,7 @@ use crate::config::{
 };
 use crate::log::{self, Level, Value};
 use crate::secret::Secret;
-use crate::server::ServerError;
+use crate::server::{IN_HOT_STANDBY, ServerError};
 use crate::stats::{self, UpstreamSnapshot};
 
 /// The settings of the node that concern server connections.
@@ -149,6 +149,8 @@ struct Entry<T> {
     released: Instant,
     /// The pool's epoch it was opened in.
     epoch: u64,
+    /// [`Setup::target`] when it was opened.
+    target: u64,
     /// What snapshots show of it: listed in [`Pool::servers`] until this is dropped.
     server: Arc<stats::Server>,
 }
@@ -292,7 +294,7 @@ impl<T> UpstreamState<T> {
     }
 
     /// Forgets the seat at `pool` if it is closed and nothing is counted in it. Indexes shift: for the end of an
-    /// operation.
+    /// operation. For many at once there is [`Self::leave_all`].
     fn leave(&mut self, pool: usize) {
         if !self.pools[pool].closed || self.pools[pool].total > 0 {
             return;
@@ -301,6 +303,17 @@ impl<T> UpstreamState<T> {
         if self.cursor > pool {
             self.cursor -= 1;
         }
+        if self.cursor >= self.pools.len() {
+            self.cursor = 0;
+        }
+    }
+
+    /// [`Self::leave`] for every seat, in one pass.
+    fn leave_all(&mut self) {
+        let stays = |p: &PoolState<T>| !p.closed || p.total > 0;
+        let before = &self.pools[..self.cursor];
+        self.cursor = before.iter().filter(|p| stays(p)).count();
+        self.pools.retain(stays);
         if self.cursor >= self.pools.len() {
             self.cursor = 0;
         }
@@ -439,8 +452,10 @@ impl<T> UpstreamState<T> {
 
     /// Brings the books to limits that have just changed: idle connections beyond a `pool_size` or `upstream_max` are
     /// taken out, for the caller to close, and what there is room for now is given to waiters. Connections in use
-    /// follow as they are returned (see [`Self::is_unwanted`]).
+    /// follow as they are returned (see [`Self::is_unwanted`]). The seats of pools that left and have nothing open are
+    /// forgotten.
     fn settle(&mut self) -> Vec<Entry<T>> {
+        self.leave_all();
         let mut evicted = Vec::new();
         for p in 0..self.pools.len() {
             while self.pools[p].total > self.pools[p].size && !self.pools[p].idle.is_empty() {
@@ -897,6 +912,8 @@ fn pool_fields(key: &PoolKey) -> [(&'static str, Value<'_>); 2] {
 struct Setup<T> {
     /// Changes with whatever makes open connections unfit for the next client.
     epoch: u64,
+    /// Changes with where the pool connects to, and not with its password: what a server reports is good for as long.
+    target: u64,
     /// The pool was removed.
     retired: bool,
     seat: Seat<T>,
@@ -908,11 +925,15 @@ struct Setup<T> {
     verifier: Arc<ScramVerifier>,
 }
 
-/// The parameters a server reported when it was connected to.
+/// What a server reported, to tell clients that log in.
 struct ServerParams {
-    epoch: u64,
+    /// [`Setup::target`] of the connection.
+    target: u64,
+    /// Of the connection: these are the values it was opened with.
     created_at: std::time::Instant,
-    params: Vec<(String, String)>,
+    /// When [`IN_HOT_STANDBY`] was reported, which may be later and by another connection.
+    standby_at: std::time::Instant,
+    params: BTreeMap<String, String>,
 }
 
 pub struct Pool<C: Connector> {
@@ -1024,6 +1045,7 @@ impl<C: Connector> Pool<C> {
         let seat = lock(&place.books).join(PoolState::new(pool.pool_size, 0, load.clone()));
         let setup = Setup {
             epoch: 0,
+            target: 0,
             retired: false,
             seat,
             upstream: place.target.clone(),
@@ -1140,34 +1162,62 @@ impl<C: Connector> Pool<C> {
         server
     }
 
-    /// Records the parameters the server reported on a connection opened in `epoch` at `created_at`, unless they are
-    /// known from a newer one.
+    /// Records the parameters of a connection that was opened for `target` at `created_at` and that no client has used
+    /// yet, unless those of a newer one are known. Later calls for the same connection do nothing: what changes on it
+    /// from then on can be the doing of its clients. Only [`Self::note_standby`] can be told that apart.
     pub(crate) fn note_params(
         &self,
-        epoch: u64,
+        target: u64,
         created_at: std::time::Instant,
-        params: impl FnOnce() -> Vec<(String, String)>,
+        params: impl FnOnce() -> BTreeMap<String, String>,
     ) {
         let mut known = lock(&self.server_params);
         if known
             .as_ref()
-            .is_none_or(|k| (k.epoch, k.created_at) < (epoch, created_at))
+            .is_some_and(|k| (k.target, k.created_at) >= (target, created_at))
         {
-            *known = Some(ServerParams {
-                epoch,
-                created_at,
-                params: params(),
-            });
+            return;
+        }
+        let mut new = ServerParams {
+            target,
+            created_at,
+            standby_at: created_at,
+            params: params(),
+        };
+        // An older connection may have reported a promotion since this one was opened.
+        if let Some(k) = known
+            .as_ref()
+            .filter(|k| k.target == target && k.standby_at > created_at)
+            && let Some(value) = k.params.get(IN_HOT_STANDBY)
+        {
+            new.standby_at = k.standby_at;
+            new.params.insert(IN_HOT_STANDBY.into(), value.clone());
+        }
+        *known = Some(new);
+    }
+
+    /// Records that a connection opened for `target` reported `value` for [`IN_HOT_STANDBY`] at `at`, unless a later
+    /// report is known. No client can set this parameter, so any connection speaks for the server.
+    pub(crate) fn note_standby(&self, target: u64, at: std::time::Instant, value: &str) {
+        let mut known = lock(&self.server_params);
+        if let Some(k) = known
+            .as_mut()
+            .filter(|k| k.target == target && k.standby_at < at)
+        {
+            k.standby_at = at;
+            k.params.insert(IN_HOT_STANDBY.into(), value.into());
         }
     }
 
-    /// The parameters last recorded. After the password or the target changed they are those of before until the first
-    /// new connection is checked out, so that a login needs no connection then, which a paused or saturated pool could
-    /// not give it. A client told a value that is out of date is told the right one when it checks a connection out,
-    /// before anything of its own runs there.
+    /// The parameters last recorded, if they are of the server the pool connects to now. Clients choose their quoting
+    /// and encoding by them, and some whether to stay, before they send anything: values of another server would be
+    /// corrected too late.
     pub(crate) fn cached_params(&self) -> Option<Vec<(String, String)>> {
+        let target = self.setup.borrow().target;
         let known = lock(&self.server_params);
-        known.as_ref().map(|k| k.params.clone())
+        let known = known.as_ref().filter(|k| k.target == target)?;
+        let params = known.params.iter();
+        Some(params.map(|(k, v)| (k.clone(), v.clone())).collect())
     }
 
     /// Takes an idle connection, opens one if the pool and the upstream have room, or queues (FIFO). An idle
@@ -1288,6 +1338,7 @@ impl<C: Connector> Pool<C> {
             created: now,
             released: now,
             epoch: setup.epoch,
+            target: setup.target,
         });
         // Asked last: neither a connection nor an error of settings no longer in force reaches the client.
         let current = self.is_current(&slot.seat, setup.epoch);
@@ -1521,13 +1572,13 @@ impl<C: Connector> Pool<C> {
             };
             self.setup.send_replace(Arc::new(Setup {
                 epoch,
+                target: old.target + u64::from(change.target || moves),
                 retired: false,
                 seat,
                 upstream: place.target.clone(),
                 pool: Arc::new(pool.clone()),
                 verifier: verifier.unwrap_or_else(|| old.verifier.clone()),
             }));
-            st.leave(i);
         }
         close_all::<C>(closing);
         unsettled.add(&old.seat.upstream);
@@ -1612,13 +1663,13 @@ impl<C: Connector> Pool<C> {
             };
             self.setup.send_replace(Arc::new(Setup {
                 epoch: st.pools[i].epoch + 1,
+                target: setup.target,
                 retired: true,
                 seat: setup.seat.clone(),
                 upstream: setup.upstream.clone(),
                 pool: Arc::new(pool),
                 verifier: setup.verifier.clone(),
             }));
-            st.leave(i);
             (evicted, waiters, setup.seat.upstream.clone())
         });
         let (evicted, waiters, books) = retired?;
@@ -1699,12 +1750,16 @@ impl<C: Connector> Checkout<C> {
         self.since
     }
 
-    /// The pool's epoch the connection was opened in, for [`Pool::note_params`].
-    pub(crate) fn epoch(&self) -> u64 {
+    pub(crate) fn pool(&self) -> &Pool<C> {
+        &self.pool
+    }
+
+    /// What the connection was opened for, as [`Pool::note_params`] and [`Pool::note_standby`] want it.
+    pub(crate) fn target(&self) -> u64 {
         self.entry
             .as_ref()
             .expect("checkout holds a connection")
-            .epoch
+            .target
     }
 
     /// Returns the connection to the idle list of its own pool (or to the first waiter). Returns the time.
@@ -2902,6 +2957,7 @@ mod tests {
                     created: Instant::now(),
                     released: Instant::now(),
                     epoch: 0,
+                    target: 0,
                     server: Arc::new(stats::Server::new(0, Instant::now())),
                 })
                 .collect(),
@@ -3630,6 +3686,84 @@ mod tests {
         assert!(!paused.is_finished());
         now.resume();
         paused.await.unwrap();
+    }
+
+    /// Values are of the newest connection opened for the present target; `in_hot_standby` is the last one reported by
+    /// any of its connections.
+    #[tokio::test(start_paused = true)]
+    async fn the_newest_values_of_the_present_target_are_kept() {
+        let (reg, _fake) = setup(&[("a", 1)], 1);
+        let a = reg.pool(&key("a")).unwrap();
+        let start = std::time::Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let opened = |target, s, zone: &str, standby: &str| {
+            let params = [("TimeZone", zone), (IN_HOT_STANDBY, standby)];
+            let params = params.map(|(k, v)| (k.to_string(), v.to_string()));
+            a.note_params(target, at(s), || params.into());
+        };
+        let shown = || {
+            let values = a.cached_params()?.into_iter().map(|(_, v)| v);
+            Some(values.collect::<Vec<_>>().join(" "))
+        };
+        a.note_standby(0, at(0), "on");
+        assert_eq!(shown(), None, "the rest is not known");
+        opened(0, 5, "x", "on");
+        opened(0, 3, "older", "off");
+        opened(0, 5, "same connection", "off");
+        assert_eq!(shown().unwrap(), "x on");
+        a.note_standby(0, at(4), "off");
+        assert_eq!(shown().unwrap(), "x on");
+        a.note_standby(0, at(8), "off");
+        assert_eq!(shown().unwrap(), "x off");
+        // Opened before the promotion, checked out after it.
+        opened(0, 7, "y", "on");
+        assert_eq!(shown().unwrap(), "y off");
+        a.note_standby(0, at(7), "on");
+        assert_eq!(shown().unwrap(), "y off");
+        opened(0, 9, "z", "on");
+        assert_eq!(shown().unwrap(), "z on");
+
+        apply(&reg, |c| c.pools[0].password = Secret::new("new".into())).await;
+        assert_eq!(shown().unwrap(), "z on");
+        apply(&reg, retarget).await;
+        assert_eq!(shown(), None);
+        // A connection of the old target is still in use.
+        a.note_standby(0, at(20), "off");
+        opened(0, 21, "old", "on");
+        assert_eq!(shown(), None);
+        opened(1, 11, "new", "on");
+        assert_eq!(shown().unwrap(), "new on");
+        opened(0, 30, "old", "off");
+        a.note_standby(0, at(30), "off");
+        assert_eq!(shown().unwrap(), "new on");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pools_removed_together_leave_the_books() {
+        let names = ["a", "b", "c", "d", "e"];
+        let (reg, fake) = setup(&names.map(|n| (n, 1)), 2);
+        let pools = names.map(|n| reg.pool(&key(n)).unwrap());
+        let (b, e) = (&pools[1], &pools[4]);
+        // The last unit goes to d, so e is next.
+        let held = [
+            b.checkout(W).await.unwrap(),
+            pools[3].checkout(W).await.unwrap(),
+        ];
+        let ew = spawn_checkout(e);
+        settle().await;
+        apply(&reg, |c| c.pools.retain(|p| p.key == key("e"))).await;
+        assert_eq!(e.seats(), 3, "those with something open stay");
+        {
+            let setup = e.setup();
+            let st = lock(&setup.seat.upstream);
+            assert_eq!(st.pools[st.cursor].id, setup.seat.id, "e is still next");
+        }
+        for c in held {
+            c.release();
+        }
+        ew.await.unwrap().unwrap().release();
+        assert_eq!(e.seats(), 1);
+        assert_books(&fake, e);
     }
 
     /// An apply leaves a pool that it does not change alone: not even its setup is replaced.

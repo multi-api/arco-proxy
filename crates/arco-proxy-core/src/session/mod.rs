@@ -890,9 +890,9 @@ where
         taken
     }
 
-    /// The ParameterStatus values to show a new client that sets none: the last ones known, which may be those of a
-    /// target the pool has left (see [`Pool::cached_params`]). If the pool has never connected, one connection is
-    /// checked out (and opened) to learn them, then released.
+    /// The ParameterStatus values to show a new client that sets none. If none are known of the server the pool connects
+    /// to now (it has never connected, or only elsewhere), one connection is checked out (and opened) to learn them, then
+    /// released.
     async fn pool_params(&mut self) -> Result<Vec<(String, String)>, CheckoutError> {
         if let Some(p) = self.pool.cached_params() {
             return Ok(p);
@@ -1787,9 +1787,10 @@ fn reported(conn: &ServerConn) -> Vec<(String, String)> {
     params.map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-/// Records the parameters of `conn` for the clients of its pool that log in next.
+/// Records the parameters `conn` was opened with for the clients of its pool that log in next. To be called at each
+/// checkout, before anything is run on it.
 fn note_params<C: Connector<Conn = ServerConn>>(pool: &Pool<C>, conn: &Checkout<C>) {
-    pool.note_params(conn.epoch(), conn.created_at, || reported(conn));
+    pool.note_params(conn.target(), conn.created_at, || conn.params.clone());
 }
 
 /// Brings `conn` to the client's session parameters: [`SessionParams::diff_sql`] as one simple query whose replies
@@ -1813,6 +1814,11 @@ async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) -> Ins
                 return Instant::now();
             }
         }
+    }
+    let target = conn.target();
+    if let Some((at, value)) = conn.take_standby_report() {
+        let value = value.to_string();
+        conn.pool().note_standby(target, at, &value);
     }
     conn.release()
 }
@@ -3500,7 +3506,8 @@ mod tests {
     }
 
     /// A scripted PostgreSQL that says who it is, as `server_version` and in each CommandComplete: trust login; `BEGIN`
-    /// opens a transaction and anything else leaves it. Counts the cancel requests it gets.
+    /// opens a transaction and anything else leaves it, and `PROMOTE` reports two parameters. Counts the cancel requests
+    /// it gets.
     async fn named_server(name: &'static str) -> (u16, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3530,6 +3537,10 @@ mod tests {
                         }
                         let begins = m.payload.starts_with(b"BEGIN");
                         let mut r = command_complete(name).to_vec();
+                        if m.payload.starts_with(b"PROMOTE") {
+                            r.extend_from_slice(&parameter_status("in_hot_standby", "off"));
+                            r.extend_from_slice(&parameter_status("TimeZone", "Asia/Tokyo"));
+                        }
                         r.extend_from_slice(&ready_for_query(if begins { b'T' } else { b'I' }));
                         if s.write_all(&r).await.is_err() {
                             break;
@@ -3766,10 +3777,10 @@ mod tests {
         assert_eq!(new_cancels.load(Ordering::SeqCst), 0);
     }
 
-    /// A login needs no connection to a new target: it is shown what the old one reported, and before anything of its
-    /// own runs, what differs.
+    /// Nothing the old server said is told to a client that logs in after the change, even before anyone connected to
+    /// the new one.
     #[tokio::test]
-    async fn a_login_before_the_new_target_is_reached_is_corrected_at_its_first_statement() {
+    async fn the_first_login_after_a_new_target_learns_from_the_new_server() {
         let (shared, _) = named_setup("one").await;
         let (port, _) = named_server("two").await;
         login_with(&shared, "pw").await.unwrap();
@@ -3777,35 +3788,64 @@ mod tests {
             c.upstreams.get_mut("main").unwrap().port = port
         })
         .await;
-        let (mut c, messages) = login_with(&shared, "pw").await.unwrap();
-        assert_eq!(&messages[0].payload[..], b"server_version\0one\0");
-        assert_eq!(pool_now(&shared).server_connects_total, 1);
-        send(&mut c, b'Q', b"SELECT\0").await;
-        assert_eq!(&recv(&mut c).await.payload[..], b"server_version\0two\0");
-        assert_eq!(&recv(&mut c).await.payload[..], b"two\0");
-        // From then on the new server's are shown.
         let (_c, messages) = login_with(&shared, "pw").await.unwrap();
         assert_eq!(&messages[0].payload[..], b"server_version\0two\0");
+        // A new password there is not a new target.
+        reconfigure(&shared, |c| c.pools[0].password = Secret::new("new".into())).await;
+        let (_c, messages) = login_with(&shared, "new").await.unwrap();
+        assert_eq!(&messages[0].payload[..], b"server_version\0two\0");
+        assert_eq!(pool_now(&shared).server_connects_total, 2);
     }
 
-    /// Rotating a password, or moving a database, is what a pause is for: logins go on meanwhile.
     #[tokio::test]
-    async fn a_paused_pool_accepts_logins_after_its_password_or_target_changed() {
+    async fn a_paused_pool_accepts_logins_after_its_password_changed() {
         let (shared, _) = named_setup("one").await;
         login_with(&shared, "pw").await.unwrap();
         let pool = shared.registry.pool(&shared.config().pools[0].key).unwrap();
         pool.pause().await;
         reconfigure(&shared, |c| c.pools[0].password = Secret::new("new".into())).await;
-        let within = Duration::from_secs(5);
-        let login = tokio::time::timeout(within, login_with(&shared, "new"));
+        let login = tokio::time::timeout(Duration::from_secs(5), login_with(&shared, "new"));
         let (mut c, _) = login.await.expect("before the resume").unwrap();
-        reconfigure(&shared, |c| c.pools[0].upstream_database = "d2".into()).await;
-        let login = tokio::time::timeout(within, login_with(&shared, "new"));
-        login.await.expect("before the resume").unwrap();
         assert!(pool.is_paused());
         assert_eq!(pool_now(&shared).server_connects_total, 1);
         pool.resume();
         assert_eq!(answer(&mut c, b"SELECT\0").await, ("one".into(), b'I'));
+    }
+
+    /// Nothing is known of the new target and nothing can be learned: rather no login than the values of another server.
+    #[tokio::test]
+    async fn a_login_waits_while_a_pool_pointed_elsewhere_is_paused() {
+        let (shared, _) = named_setup("one").await;
+        login_with(&shared, "pw").await.unwrap();
+        let pool = shared.registry.pool(&shared.config().pools[0].key).unwrap();
+        pool.pause().await;
+        reconfigure(&shared, |c| {
+            c.pools[0].upstream_database = "d2".into();
+            c.node.query_wait_timeout = Duration::from_millis(200);
+        })
+        .await;
+        let start = Instant::now();
+        let refused = login_with(&shared, "pw").await.unwrap_err();
+        assert_eq!(refused, ("FATAL".into(), "53300".into()));
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert_eq!(pool_now(&shared).wait_timeouts_total, 1);
+        pool.resume();
+        assert!(login_with(&shared, "pw").await.is_ok());
+    }
+
+    /// A standby promoted in place says so on the connections it has: clients that look for a primary decide at login.
+    /// What else changes on a connection may be the doing of its client, and is not told to others.
+    #[tokio::test]
+    async fn a_promotion_is_told_to_later_logins() {
+        let (shared, _) = named_setup("one").await;
+        let (mut c, _) = login_with(&shared, "pw").await.unwrap();
+        send(&mut c, b'Q', b"PROMOTE\0").await;
+        while recv(&mut c).await.tag != b'Z' {}
+        let (_later, messages) = login_with(&shared, "pw").await.unwrap();
+        let told: Vec<_> = messages.iter().filter(|m| m.tag == b'S').collect();
+        let told: Vec<_> = told.iter().map(|m| &m.payload[..]).collect();
+        let expected: [&[u8]; 2] = [b"in_hot_standby\0off\0", b"server_version\0one\0"];
+        assert_eq!(told, expected);
     }
 
     /// A client logged in before a setting changed obeys the new value at its next wait.

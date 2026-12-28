@@ -30,8 +30,14 @@
 //! `client_encoding`, ...). The session keeps the last value it told the client for each one: at login the set it
 //! sends is taken from a connection already brought to the client's startup parameters, and while the client holds a
 //! connection every reported value that differs from what it was told is sent to it, whether it changed through the
-//! client's own statement, the replay, or an earlier client. So whenever the client's statements run, what it was
-//! told is what is in force on the connection.
+//! client's own statement, the replay, or an earlier client. So when the replies to the client's statements reach it,
+//! what it was told is what is in force on the connection.
+//!
+//! That is not known to it in time in one place: the first statement on a connection is written before the connection is
+//! chosen, and the differences are sent ahead of its reply, not before it runs. It matters when connections differ in
+//! what clients cannot influence, that is after the pool was pointed at another server: a client that was logged in
+//! then has composed its next statement for the old one. A parameter that only the old server reported is not
+//! retracted. A client that logs in later is told values of the new server from the start.
 //!
 //! Nothing here logs or formats statement text or values: `Debug` shows names at most.
 

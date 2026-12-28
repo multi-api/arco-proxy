@@ -244,8 +244,14 @@ impl io::Write for TryWrite<'_> {
     }
 }
 
+/// The parameter by which a server (14 and later) says whether it is a standby. It changes on open connections when
+/// that one is promoted, and no client can set it.
+pub(crate) const IN_HOT_STANDBY: &str = "in_hot_standby";
+
 /// An authenticated connection to a server, owned by one pool for its whole life.
 pub struct ServerConn {
+    /// When the server last reported [`IN_HOT_STANDBY`] anew, until it is asked for.
+    standby_reported: Option<Instant>,
     stream: Box<dyn Io>,
     /// Bytes read from the server that are not yet returned as messages.
     buf: BytesMut,
@@ -339,6 +345,7 @@ impl ServerConn {
             backend_key: conn_info.key.clone(),
         });
         Ok(Self {
+            standby_reported: None,
             stream,
             buf,
             pool: pool.key.clone(),
@@ -359,6 +366,13 @@ impl ServerConn {
     /// the server's cancel key.
     pub fn cancel_target(&self) -> Arc<ServerTarget> {
         self.cancel_target.clone()
+    }
+
+    /// The value of [`IN_HOT_STANDBY`] and when it was reported, if that was after the connection was opened and since
+    /// the last call.
+    pub(crate) fn take_standby_report(&mut self) -> Option<(Instant, &str)> {
+        let at = self.standby_reported.take()?;
+        Some((at, self.params.get(IN_HOT_STANDBY)?))
     }
 
     /// Sets the size of the prepared statement cache, emptying it. For the connector, right after `connect`.
@@ -530,6 +544,9 @@ impl ServerConn {
         match msg.tag {
             b'S' => {
                 if let Some((name, value)) = parse_parameter_status(&msg.payload) {
+                    if name == IN_HOT_STANDBY {
+                        self.standby_reported = Some(Instant::now());
+                    }
                     self.params.insert(name, value);
                 }
             }

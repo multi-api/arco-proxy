@@ -118,12 +118,23 @@ and 18.
   opening given up when it ends counts as a failed connect too.
 - **Pausing a pool** (the pool can do it; the admin console, which will offer it as `PAUSE`, is not there yet) makes its
   queries wait, for at most `query_wait_timeout`, and is complete when no server connection of that (database, user) is
-  open, including those of a pool that was removed and added again. Clients can still log in, also after the password or
-  the target changed, except that a client that sends startup parameters (Laravel does), or the first one of a pool that
-  has not connected since the proxy started or the pool was added, needs a server connection to log in: it waits, and
-  gets `53300` at `query_wait_timeout`.
-- **After a pool is pointed at another server**, a client that logs in before the pool has connected there is first told
-  the previous server's parameters (`server_version` and the like), and what differs before its first statement runs.
+  open, including those of a pool that was removed and added again. Clients can still log in, also after a change of the
+  password, with two exceptions: a client that sends startup parameters (Laravel does), and any client while the pool
+  knows nothing of the server it points at, because it has not connected since the proxy started, since the pool was
+  added or since it was pointed there. These logins need a server connection: they wait, and get `53300` at
+  `query_wait_timeout`.
+- **Pointing a pool at another server** (host, port, TLS mode or database) is safe for clients that log in afterwards:
+  they are told the parameters (`server_version`, `client_encoding`, `standard_conforming_strings` and the like) of the
+  new server, never those of the previous one. A client that was already logged in is sent the values that differ ahead
+  of the first reply from the new server, which is after it wrote its first statement for it; a parameter that only the
+  old server reported is not retracted. So if the new server has another `standard_conforming_strings`, encoding or
+  version, a statement can be read differently from how the client meant it: making sure the two agree, or that clients
+  reconnect, is up to you.
+- **`in_hot_standby` follows a promotion**: once a server connection of the pool has reported it, the next logins are
+  told. Other defaults changed on a running server (`ALTER SYSTEM`, `ALTER DATABASE`) are told to logins once the pool
+  has opened a new server connection. While a pool has no client that runs anything, nothing is learned: if a server is
+  replaced behind the same host name, clients that decide at login (`target_session_attrs`) see the old values until
+  some client of the pool has run a statement.
 - **Cancel requests** reach the server connection the client holds at that moment, and nothing at any other time. At
   most 16 are on their way to servers at once, and at most `cancel_permits_per_pool` (default 4) for one pool;
   further ones are dropped.
