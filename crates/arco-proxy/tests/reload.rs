@@ -608,6 +608,31 @@ async fn changed_limits_apply_to_new_checkouts() {
     ask(&mut waiter, "select 1").await;
 }
 
+/// A lower `max_server_message` is in force from the next transaction on, also on the server connections that are open.
+#[tokio::test]
+async fn max_server_message_applies_from_the_next_transaction() {
+    let Some(env) = env().await else { return };
+    let a = env.tenant("reply").await.sized(1);
+    let proxy = env.proxy("", &[&a]).await;
+    let mut c = login(&proxy, &a).await;
+    let long = "select repeat('x', 100000)";
+    ask(&mut c, "begin").await;
+    let pid = ask(&mut c, "select pg_backend_pid()").await;
+    let toml = env.toml("max_server_message = \"64KiB\"", &[&a]);
+    let line = reload(&proxy, &toml).await;
+    loaded(&line, 2);
+    assert!(!line.contains("new_connections"), "{line}");
+    ask(&mut c, long).await;
+    ask(&mut c, "commit").await;
+    assert_eq!(ask(&mut c, "select pg_backend_pid()").await, pid);
+    c.send_query(long).await;
+    assert_eq!(c.recv().await.tag, b'T');
+    assert_eq!(error_fields(&c.recv().await).0, "08006");
+    // And a higher one.
+    loaded(&reload(&proxy, &env.toml("", &[&a])).await, 3);
+    ask(&mut login(&proxy, &a).await, long).await;
+}
+
 #[tokio::test]
 async fn listen_change_is_reported_not_applied() {
     let Some(env) = env().await else { return };

@@ -156,7 +156,7 @@ const MAX_STARTUP_PHASE_MESSAGE: usize = 1024 * 1024;
 const PROTOCOL_3_0: u32 = 196_608;
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F];
 const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
-/// Largest step by which the receive buffer grows while a message arrives.
+/// Room made in the receive buffer when it is not known what comes.
 const READ_CHUNK: usize = 64 * 1024;
 
 /// Why talking to an upstream server failed. Never carries a password or query text.
@@ -171,6 +171,8 @@ pub enum ServerError {
     /// Authentication failed. The text is built here, or is the SQLSTATE and message the server gave.
     Auth(String),
     Protocol(&'static str),
+    /// A message of a reply announced more than `max_server_message`. Its body was not read.
+    ReplyTooLarge,
     /// The server answered with an ErrorResponse (after authentication). `sqlstate` is its code.
     Fatal {
         sqlstate: String,
@@ -186,6 +188,9 @@ impl fmt::Display for ServerError {
             Self::Tls(m) => write!(f, "upstream TLS error: {m}"),
             Self::Auth(m) => write!(f, "upstream authentication failed: {m}"),
             Self::Protocol(m) => write!(f, "upstream protocol error: {m}"),
+            Self::ReplyTooLarge => {
+                f.write_str("a message of the upstream exceeds max_server_message")
+            }
             Self::Fatal { sqlstate } => write!(f, "upstream server error {sqlstate}"),
             Self::Timeout => f.write_str("timed out connecting to the upstream server"),
         }
@@ -301,6 +306,8 @@ pub struct ServerConn {
     tx_status: u8,
     /// A write was begun and not finished: what the server got may end in the middle of a message.
     writing: bool,
+    /// `max_server_message` when the connection was last taken from its pool.
+    max_message: usize,
     /// Prepared statements this connection has; they go away with it.
     statements: ServerStatements,
     /// Session parameters the proxy brought this connection to, and whether something unknown changed them.
@@ -390,6 +397,7 @@ impl ServerConn {
             last_used: now,
             tx_status: conn_info.tx_status,
             writing: false,
+            max_message: MAX_MESSAGE_LEN,
             statements: ServerStatements::new(NodeConfig::default().prepared_cache_size),
             session: ServerSession::default(),
             cancel_target,
@@ -413,6 +421,12 @@ impl ServerConn {
     pub(crate) fn with_statement_cache(mut self, capacity: usize) -> Self {
         self.statements = ServerStatements::new(capacity);
         self
+    }
+
+    /// The longest message accepted from the server from now on. For the session, whenever it takes the connection from
+    /// its pool: nothing is under way then.
+    pub(crate) fn set_max_message(&mut self, max: usize) {
+        self.max_message = max;
     }
 
     /// The prepared statements this connection has.
@@ -564,17 +578,18 @@ impl ServerConn {
         Some(u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize)
     }
 
-    /// How much to read next: the rest of the current message, in steps of at most 64 KiB.
+    /// How much room to make before the next read: for the rest of the current message, which [`Self::take_message`] has
+    /// found to be no longer than allowed. All at once: a buffer that grew by steps would be copied to a larger one, and
+    /// both be held. What the server has not sent yet is address space, not memory.
     fn read_size(&self) -> usize {
         match self.announced_len() {
-            Some(len) => (1 + len)
-                .saturating_sub(self.buf.len())
-                .clamp(1, READ_CHUNK),
+            Some(len) => (1 + len).saturating_sub(self.buf.len()).max(1),
             None => READ_CHUNK,
         }
     }
 
-    /// A complete message from the buffer, without reading.
+    /// A complete message from the buffer, without reading. One that is too long is refused by its header, with no more
+    /// of it read than came along.
     fn take_message(&mut self) -> Result<Option<Message>, ServerError> {
         let Some(len) = self.announced_len() else {
             return Ok(None);
@@ -582,8 +597,8 @@ impl ServerConn {
         if len < 4 {
             return Err(ServerError::Protocol("message length is below 4"));
         }
-        if len > MAX_MESSAGE_LEN {
-            return Err(ServerError::Protocol("server message too large"));
+        if len > self.max_message {
+            return Err(ServerError::ReplyTooLarge);
         }
         if self.buf.len() < 1 + len {
             return Ok(None);
@@ -1348,6 +1363,37 @@ mod tests {
         let (mut conn, _server) = connected().await;
         conn.buf.extend_from_slice(b"N");
         assert!(!conn.is_usable());
+    }
+
+    /// Every kind of message, those that come unasked included, is refused by the length it announces.
+    #[tokio::test]
+    async fn a_message_over_the_limit_is_refused_by_its_header() {
+        const MAX: usize = 100_000;
+        for &tag in b"DdENASTtGC" {
+            let (mut conn, mut server) = connected().await;
+            conn.set_max_message(MAX);
+            let longest = framed(tag, &vec![0; MAX - 4]);
+            server.write_all(&longest).await.unwrap();
+            let msg = conn.recv().await.expect("just fits");
+            assert_eq!((msg.tag, msg.payload.len()), (tag, MAX - 4));
+            // Nothing of the body comes.
+            let header = [&[tag][..], &(MAX as u32 + 1).to_be_bytes()].concat();
+            server.write_all(&header).await.unwrap();
+            let refused = tokio::time::timeout(Duration::from_secs(5), conn.recv()).await;
+            assert!(matches!(refused, Ok(Err(ServerError::ReplyTooLarge))));
+            assert!(conn.buf.capacity() <= 4 * READ_CHUNK);
+        }
+        // The other way in, while a batch is written.
+        let (mut conn, mut server) = connected().await;
+        conn.set_max_message(MAX);
+        let header = [&b"D"[..], &(MAX as u32 + 1).to_be_bytes()].concat();
+        server.write_all(&header).await.unwrap();
+        let chunk = Bytes::from(vec![0u8; 64 << 20]);
+        let mut out = Outgoing::new();
+        out.bytes(chunk);
+        let (out, mut pos) = (out.finish(), WritePos::default());
+        let refused = conn.send_or_recv(&out, &mut pos).await;
+        assert!(matches!(refused, Err(ServerError::ReplyTooLarge)));
     }
 
     #[tokio::test]

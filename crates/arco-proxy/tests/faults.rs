@@ -21,7 +21,7 @@ use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
 use arco_proxy_core::protocol::{Message, read_message, write_message};
 use test_support::http::get;
-use test_support::raw::{RawClient, error_fields, tags, values};
+use test_support::raw::{RawClient, bind, error_fields, execute, parse, query, sync, tags, values};
 use test_support::relay::Relay;
 use test_support::{
     TestPg, TestProxy, UpstreamTls, admin_client, assert_upstream_encryption, create_tenant,
@@ -306,9 +306,14 @@ impl Env {
 
     /// The line `server_lost` of the pool, and nothing else that counts as one.
     async fn expect_lost(&self) {
+        self.expect_lost_for("connection_failed").await;
+    }
+
+    async fn expect_lost_for(&self, reason: &str) {
         let who = format!("\"database\":\"{0}\",\"user\":\"{0}\"", self.name);
+        let reason = format!("\"reason\":\"{reason}\"");
         self.proxy
-            .expect_log(&["\"server_lost\"", &who, "\"reason\":\"connection_failed\""])
+            .expect_log(&["\"server_lost\"", &who, &reason])
             .await;
     }
 }
@@ -416,6 +421,74 @@ async fn connection_cut_mid_result_is_a_lost_server() {
             relay.mend();
             backend_pid(&mut env.login().await).await;
             assert_eq!(env.at_rest().await["server_lost_total"], n);
+        }
+    }
+}
+
+/// A message of a reply that announces more than `max_server_message` is never held: its server connection is closed and
+/// the client told why, whatever kind of message it is and wherever it comes. One of just that length passes.
+#[tokio::test]
+async fn a_reply_over_max_server_message_is_a_lost_server() {
+    const TOLD: &str =
+        "the server connection was closed: a message of the reply exceeds max_server_message";
+    let Some(pg) = test_pg() else {
+        return skipped("ARCO_TEST_PG is not set");
+    };
+    let env = setup("reply", "max_server_message = \"64KiB\"", 1, &pg, &pg).await;
+    let mut other = env.login().await;
+    let row = |n: usize| format!("select repeat('x', {n})");
+    let copy = |n: usize| format!("copy (select repeat('x', {n})) to stdout");
+    // The length word, the number of columns and the length of the value; the length word and the line end.
+    let (longest_row, longest_line) = (65_536 - 10, 65_536 - 5);
+    let batch = [
+        parse("", "insert into t (who, n) values ('batch', -1)", &[]),
+        bind("", "", &[]),
+        execute("", 0),
+        parse("", &row(longest_row + 1), &[]),
+        bind("", "", &[]),
+        execute("", 0),
+        parse("", "insert into t (who, n) values ('batch', -1)", &[]),
+        bind("", "", &[]),
+        execute("", 0),
+        sync(),
+    ];
+    let raise = |level: &str| format!("do $$ begin raise {level} '%', repeat('x', 70000); end $$");
+    let over = [
+        vec![query(&row(longest_row + 1))],
+        vec![query(&copy(longest_line + 1))],
+        vec![query(&raise("exception"))],
+        vec![query(&raise("notice"))],
+        batch.to_vec(),
+    ];
+    let mut lost = 0;
+    for in_transaction in [false, true] {
+        for sent in &over {
+            let mut c = env.login().await;
+            let passed = c.query(&row(longest_row)).await;
+            assert_eq!(values(&passed)[0].len(), longest_row);
+            assert_eq!(tags(&c.query(&copy(longest_line)).await), "HdcCZ");
+            if in_transaction {
+                c.query("begin").await;
+                c.query("insert into t (who, n) values ('lost', -1)").await;
+            }
+            c.send_all(sent).await;
+            let got = until_closed(&mut c).await;
+            assert_eq!(end_of(&got), "08006");
+            assert_eq!(error_fields(got.last().unwrap()).1, TOLD);
+            assert!(got.iter().all(|m| m.payload.len() < 1000), "{got:?}");
+            env.expect_lost_for("reply_too_large").await;
+            lost += 1;
+            // The place in the pool, which has one, is free again. An open transaction is rolled back; one that ends with
+            // the batch may have been committed before the connection was closed.
+            let left = other.query("select count(*) from t where n = -1").await;
+            if in_transaction {
+                assert_eq!(values(&left), ["0"]);
+            }
+            other.query("delete from t where n = -1").await;
+            let after = env.at_rest().await;
+            assert_eq!(after["server_lost_total"], lost);
+            assert_eq!(after["servers_idle"], 1);
+            assert_eq!(after["pool_memory_bytes"], 0);
         }
     }
 }

@@ -1151,6 +1151,7 @@ fn settings(config: &Config) -> Vec<(String, String)> {
         max_unauthenticated,
         shutdown_grace,
         memory_limit,
+        max_server_message,
         cancel_permits_per_pool,
     } = node;
     let mut all = Vec::new();
@@ -1176,6 +1177,7 @@ fn settings(config: &Config) -> Vec<(String, String)> {
         ("max_unauthenticated", max_unauthenticated.to_string()),
         ("shutdown_grace", duration(*shutdown_grace)),
         ("memory_limit", size(*memory_limit)),
+        ("max_server_message", size(*max_server_message)),
         (
             "cancel_permits_per_pool",
             cancel_permits_per_pool.to_string(),
@@ -1269,9 +1271,12 @@ fn duration(d: Duration) -> String {
 }
 
 fn size(bytes: usize) -> String {
+    const KIB: usize = 1 << 10;
     const MIB: usize = 1 << 20;
     if bytes.is_multiple_of(MIB) {
         format!("{}MiB", bytes / MIB)
+    } else if bytes.is_multiple_of(KIB) {
+        format!("{}KiB", bytes / KIB)
     } else {
         bytes.to_string()
     }

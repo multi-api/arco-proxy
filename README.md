@@ -102,8 +102,8 @@ trust, configure it.
 
 One TOML file. A pool's password, and `admin.password` and `http.password`, are each written as one of
 `{ env = "NAME" }`, `{ file = "/path" }` (trailing line ends are dropped) or `{ value = "..." }`; an empty one is
-refused. Durations are a whole number with `ms`, `s`, `m` or `h` (`"500ms"`, `"5m"`), sizes a whole number with `MiB`
-or `GiB`. A configuration with an error is refused as a whole.
+refused. Durations are a whole number with `ms`, `s`, `m` or `h` (`"500ms"`, `"5m"`), sizes a whole number with `KiB`,
+`MiB` or `GiB`. A configuration with an error is refused as a whole.
 
 The last column says what a reload does with a changed value: **yes**, it is in force at once; **restart**, the running
 value stays until the process is restarted; **new connections**, only server connections opened from then on have it.
@@ -124,6 +124,7 @@ value stays until the process is restarted; **new connections**, only server con
 | `node.max_unauthenticated` | `2000` | connections that have not finished authentication, at least 1 | yes |
 | `node.shutdown_grace` | `30s` | time running transactions get at shutdown; may be 0 | yes |
 | `node.memory_limit` | `256MiB` | client data the proxy holds, at least `64MiB`; see [Memory](#memory) | yes |
+| `node.max_server_message` | `64MiB` | the longest message taken from a server, such as a row of a result; from `64KiB` to `64MiB`. Lower it on a small instance: see [Memory](#memory) | yes, for each server connection from its next transaction on |
 | `node.cancel_permits_per_pool` | `4` | cancel requests on their way to servers for one pool, at least 1 | yes |
 | `node.tls.cert_file` | none | PEM certificate chain for clients; `[node.tls]` needs it and `key_file` | restart |
 | `node.tls.key_file` | none | PEM private key | restart |
@@ -188,7 +189,9 @@ sets the level of the log.
 - `memory_limit` is one budget for all pools, of which each pool can have at most half. What does not fit gets `53200`. See
   [Memory](#memory).
 - Each client may keep at most 10,000 named statements and 64 MiB of statement text.
-- A message larger than 64 MiB is refused in either direction.
+- A message of a client larger than 64 MiB is refused. One of a server, for example a row, is refused beyond
+  `max_server_message` (64 MiB unless it is set lower): it is not read, its server connection is closed, and the client gets
+  `FATAL 08006`, `the server connection was closed: a message of the reply exceeds max_server_message`.
 - **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user); an IPv6 source
   counts as its /64. A login with the right password never uses up that budget, but while a key is at its limit every
   login for it is refused with `53300`, the right password included. So one stale deployment with an old password behind
@@ -232,12 +235,26 @@ It is still not a ceiling on the memory of the process. Not counted, but bounded
 | What | At most |
 |---|---|
 | each client: messages up to 64 KiB, the buffers to read from it and write to it, its session settings and what its open transaction does to them, TLS | about 1 MiB if it makes the most of all of them; an idle client takes a few KB |
-| each server connection: one message of a reply, which the proxy holds twice while it passes it on | 128 MiB, for a single row or value of 64 MiB; otherwise twice the longest row, and 64 KiB |
+| each server connection: one message of a reply, which the proxy holds twice while it passes it on | 2 x `max_server_message`, and 64 KiB; otherwise twice the longest row, and 64 KiB |
 | each server connection: a batch of up to 256 messages that needs statements prepared again | 1 MiB |
 
-So the worst case for a node is `memory_limit` + `max_clients` x 1 MiB + the sum of `upstream_max` x 129 MiB, which takes
-clients that all do their worst at once. For sizing, use `memory_limit`, a few KB for each idle client, and for each server
-connection twice the longest row your applications read.
+So the worst case for a node is
+
+```
+memory_limit + max_clients x 1 MiB + the sum of upstream_max x (2 x max_server_message + 1 MiB)
+```
+
+which takes clients that all do their worst at once. For sizing, use `memory_limit`, a few KB for each idle client, and for
+each server connection twice the longest row your applications read.
+
+**Set `max_server_message` on a small instance.** The part of the replies, `upstream_max` x 2 x `max_server_message`, is the
+one a single tenant can bring about with a query: `select repeat('x', 60000000)` on each of its `pool_size` connections at the
+same time. With `upstream_max = 20` and the default of 64 MiB it is 2.5 GiB, and a process that is killed for want of memory
+takes all tenants with it. With `max_server_message = "4MiB"` it is 160 MiB, which with `memory_limit = "128MiB"` leaves room on
+an instance with 1 GiB. Choose it above the longest row, `COPY` line and value (a `bytea` or `json` column is sent as text, a
+`bytea` in twice its bytes) that your applications read: a longer one ends the client's connection with `08006`, each time it
+is asked for, and `server_lost` with the reason `reply_too_large` in the log. As with any lost connection, an open transaction
+is rolled back, but a statement or batch outside one may have been committed before.
 
 ## Timeouts and what a client sees
 
@@ -293,7 +310,7 @@ Errors the proxy itself sends (PostgreSQL's own errors are passed on unchanged, 
 
 | SQLSTATE | When |
 |---|---|
-| `08006` | a server connection could not be opened (the server is down, refuses the pool's password, or its certificate fails), or was lost while in use. The connection is closed. An opening that is merely slow ends in `53300` if `query_wait_timeout` comes first |
+| `08006` | a server connection could not be opened (the server is down, refuses the pool's password, or its certificate fails), or was lost while in use, or sent a message larger than `max_server_message`. The connection is closed. An opening that is merely slow ends in `53300` if `query_wait_timeout` comes first |
 | `08P01` | a message that is not valid, or larger than 64 MiB, from the client. The connection is closed |
 | `0A000` | the function call protocol; `COPY BOTH`; a `replication` startup parameter that asks for replication; an `options` parameter other than `-c name=value` and `--name=value`; a startup parameter that cannot be replayed, or that no `RESET` undoes (`role`, `seed`, `transaction_isolation`, ...) |
 | `25P02` | a command that the proxy answers itself, in a failed transaction |
@@ -550,7 +567,7 @@ Metrics of each pool, with the labels `database`, `user` and `upstream`:
 | `arco_proxy_wait_timeouts_total` | Waits that ended at `query_wait_timeout` |
 | `arco_proxy_server_connects_total` | Server connections opened |
 | `arco_proxy_server_connect_errors_total` | Attempts to open one that failed. **Not by itself proof that the upstream is down**: an attempt given up at `query_wait_timeout` counts too, and when a pool is saturated that can be a client that got its turn with almost no time left. The log has no `server_connect_failed` for such an attempt, only the client's `query_wait_timeout` |
-| `arco_proxy_server_lost_total` | Server connections closed because they broke, or could no longer be trusted, while a client was using them |
+| `arco_proxy_server_lost_total` | Server connections closed because they broke, could no longer be trusted, or sent a message larger than `max_server_message`, while a client was using them. The log has the reason |
 | `arco_proxy_login_failures_total`, `arco_proxy_login_limited_total` | Wrong passwords, and logins refused after too many of them |
 | `arco_proxy_client_timeouts_total{kind}` | Clients closed by a timeout: `write`, `idle_in_transaction`, `idle_session`, `message` (a long message took too long to arrive) |
 | `arco_proxy_stale_statements_total`, `arco_proxy_reprepared_total` | Prepared statements a server refused after a schema change, and batches repeated because of it unseen by the client |
@@ -619,7 +636,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `login_failed` | warn | `database`, `user`, `source`, `reason` (`wrong_password`, `unknown_pool`), `count` |
 | `login_limited` | warn | `database`, `user`, `source` (an IPv6 source is its /64), `reason` (`too_many_failures`), `count` |
 | `server_connect_failed` | error | `database`, `user`, `upstream`, `reason` (`resolve` when the host name cannot be resolved, `io`, `tls`, `tls_unknown_issuer`, `tls_name_mismatch`, `tls_expired`, `tls_not_supported`, `auth`, `auth_rejected`, `protocol`, `server_error`, `timeout`), `count`; `kind` (I/O), `errno` (I/O, and a failed lookup that has one), `sqlstate`, `message` or `detail` when there is one |
-| `server_lost` | warn | `database`, `user`, `reason` (`connection_failed`, `unexpected_reply`, `statements_changed`, `copy_both`), `count` |
+| `server_lost` | warn | `database`, `user`, `reason` (`connection_failed`, `unexpected_reply`, `reply_too_large`: a message larger than `max_server_message`, `statements_changed`, `copy_both`), `count` |
 | `query_wait_timeout` | warn | `database`, `user`, `count` |
 | `memory_limit` | warn | `count` |
 | `pool_added` | info | `database`, `user` |
@@ -718,6 +735,9 @@ Other limits that are easy to miss, each described where the link goes:
 - The CI workflow has never run.
 - A password change has no grace period: the old password stops working at the reload.
 - There is no limit on clients per pool; it is planned for a later milestone.
+- Replies of servers are bounded for each server connection (2 x `max_server_message`), not counted against `memory_limit` or
+  the pool's share of it. At the default of 64 MiB one tenant can make a small instance run out of memory: lower
+  `max_server_message` there ([Memory](#memory)).
 - The configuration comes only from a file.
 - [SECURITY.md](SECURITY.md) has no contact for reports yet.
 

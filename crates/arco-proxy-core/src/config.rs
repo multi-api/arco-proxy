@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::protocol::MAX_MESSAGE_LEN;
 use crate::secret::Secret;
 use crate::server::check_extra_ca;
 
@@ -65,6 +66,8 @@ pub struct NodeConfig {
     pub shutdown_grace: Duration,
     /// Bytes the proxy may hold in client batches and stored statement text, all clients together.
     pub memory_limit: usize,
+    /// The longest message taken from a server, as its length word counts it. Each server connection holds one, twice.
+    pub max_server_message: usize,
     /// Concurrent cancel connections per pool.
     pub cancel_permits_per_pool: usize,
 }
@@ -87,6 +90,7 @@ impl Default for NodeConfig {
             max_unauthenticated: 2000,
             shutdown_grace: Duration::from_secs(30),
             memory_limit: 256 * 1024 * 1024,
+            max_server_message: MAX_MESSAGE_LEN,
             cancel_permits_per_pool: 4,
         }
     }
@@ -552,6 +556,10 @@ impl Config {
             ("shutdown_grace", a.shutdown_grace != b.shutdown_grace),
             ("memory_limit", a.memory_limit != b.memory_limit),
             (
+                "max_server_message",
+                a.max_server_message != b.max_server_message,
+            ),
+            (
                 "cancel_permits_per_pool",
                 a.cancel_permits_per_pool != b.cancel_permits_per_pool,
             ),
@@ -636,7 +644,7 @@ impl Upstream {
 }
 
 impl NodeConfig {
-    /// The lower bounds. An idle timeout that is off (`None`) has none; `shutdown_grace` may be zero.
+    /// The lower bounds, and the upper one of `max_server_message`. An idle timeout that is off (`None`) has none; `shutdown_grace` may be zero.
     fn check_bounds(&self) -> Result<(), ConfigError> {
         let too_small = |name, min| Err(ConfigError::TooSmall { name, min });
         const MS: fn(u64) -> Duration = Duration::from_millis;
@@ -699,6 +707,15 @@ impl NodeConfig {
         }
         if self.memory_limit < 64 * 1024 * 1024 {
             return too_small("memory_limit", "64MiB");
+        }
+        if self.max_server_message < 64 * 1024 {
+            return too_small("max_server_message", "64KiB");
+        }
+        if self.max_server_message > MAX_MESSAGE_LEN {
+            return Err(ConfigError::setting(
+                "node.max_server_message",
+                "must be at most 64MiB",
+            ));
         }
         if self.cancel_permits_per_pool < 1 {
             return too_small("cancel_permits_per_pool", "1");
@@ -839,6 +856,7 @@ mod tests {
         assert_eq!(n.max_unauthenticated, 2000);
         assert_eq!(n.shutdown_grace, Duration::from_secs(30));
         assert_eq!(n.memory_limit, 256 * 1024 * 1024);
+        assert_eq!(n.max_server_message, 64 * 1024 * 1024);
         assert_eq!(n.cancel_permits_per_pool, 4);
     }
 
@@ -876,12 +894,15 @@ mod tests {
         }
 
         type SetSize = fn(&mut NodeConfig, usize);
-        let sizes: [(&str, &str, usize, SetSize); 3] = [
+        let sizes: [(&str, &str, usize, SetSize); 4] = [
             ("max_unauthenticated", "1", 1, |n, v| {
                 n.max_unauthenticated = v
             }),
             ("memory_limit", "64MiB", 64 * 1024 * 1024, |n, v| {
                 n.memory_limit = v
+            }),
+            ("max_server_message", "64KiB", 64 * 1024, |n, v| {
+                n.max_server_message = v
             }),
             ("cancel_permits_per_pool", "1", 1, |n, v| {
                 n.cancel_permits_per_pool = v
@@ -894,6 +915,11 @@ mod tests {
             set(&mut c.node, bound - 1);
             assert_too_small(&c, name, min);
         }
+
+        let mut c = config(vec![]);
+        c.node.max_server_message = 64 * 1024 * 1024 + 1;
+        let e = c.validate().unwrap_err();
+        assert_eq!(e.field(), Some("node.max_server_message"));
 
         let mut c = config(vec![]);
         c.node.shutdown_grace = Duration::ZERO;
@@ -1136,11 +1162,17 @@ mod tests {
         let mut new = old.clone();
         new.node.query_wait_timeout = Duration::from_secs(1);
         new.node.client_idle_timeout = None;
+        new.node.max_server_message = 1024 * 1024;
         new.node.prepared_cache_size = 7;
         new.upstreams.get_mut("main").unwrap().upstream_max = 11;
         assert_eq!(
             old.diff(&new).node.settings,
-            ["query_wait_timeout", "client_idle_timeout", "upstream_max"]
+            [
+                "query_wait_timeout",
+                "client_idle_timeout",
+                "max_server_message",
+                "upstream_max"
+            ]
         );
         assert_eq!(old.diff(&new).node.new_connections, ["prepared_cache_size"]);
     }

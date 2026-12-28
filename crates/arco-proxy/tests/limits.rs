@@ -84,6 +84,17 @@ async fn setup_two(test: &str, node: &str) -> Option<Env> {
 }
 
 async fn setup_pools(test: &str, node: &str, client_tls: bool, two: bool) -> Option<Env> {
+    setup_sized(test, node, client_tls, two, 1).await
+}
+
+/// [`setup_pools`] with pools of `size` connections.
+async fn setup_sized(
+    test: &str,
+    node: &str,
+    client_tls: bool,
+    two: bool,
+    size: usize,
+) -> Option<Env> {
     let Some(pg) = test_pg() else {
         skipped("ARCO_TEST_PG is not set");
         return None;
@@ -101,7 +112,7 @@ async fn setup_pools(test: &str, node: &str, client_tls: bool, two: bool) -> Opt
     let pool = |name: &str, pw: &str| {
         format!(
             "[[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\n\
-             password = {{ value = \"{pw}\" }}\npool_size = 1\n"
+             password = {{ value = \"{pw}\" }}\npool_size = {size}\n"
         )
     };
     let mut pools = pool(&name, &pw);
@@ -554,6 +565,61 @@ async fn a_crowd_of_large_queries_stays_within_the_limit() {
 async fn a_crowd_of_large_statements_stays_within_the_limit() {
     let frames = vec![big_parse("", 16), bind("", "", &[]), execute("", 0), sync()];
     crowd("crowdparse", frames, "12DCZ").await;
+}
+
+/// What `max_server_message` is for: the longest message of a reply is held twice for each server connection, and no
+/// tenant can make that more by what it selects.
+#[tokio::test]
+async fn a_crowd_of_large_replies_stays_within_the_limit() {
+    const CONNECTIONS: usize = 8;
+    /// For the buffers of 64 KiB of each connection and client, and what the allocator does not give back at once.
+    const MARGIN: usize = 8 * MIB;
+    if !Path::new("/proc/self/status").exists() {
+        return skipped("no /proc");
+    }
+    let node = "max_server_message = \"1MiB\"";
+    let Some(env) = setup_sized("crowdreply", node, false, false, CONNECTIONS).await else {
+        return;
+    };
+    let mut clients = Vec::new();
+    for _ in 0..CONNECTIONS {
+        let mut c = env.client().await;
+        // Holds its server connection, so that all are open.
+        assert_eq!(tags(&c.query("begin").await), "CZ");
+        clients.push(c);
+    }
+    let before = proxy_memory(&env, "VmHWM");
+    let mut tasks = tokio::task::JoinSet::new();
+    for mut c in clients {
+        tasks.spawn(async move {
+            // Rows that fit, and one that does not.
+            let rows = "select repeat('x', case when i = 30 then 16 else 1 end * 1024 * 1024 - 10) \
+                        from generate_series(1, 30) i";
+            c.send_query(rows).await;
+            let mut got = 0;
+            loop {
+                let m = c.recv().await;
+                match m.tag {
+                    b'T' => {}
+                    b'D' => got += 1,
+                    _ => {
+                        assert_eq!(error_fields(&m).0, "08006");
+                        break;
+                    }
+                }
+            }
+            got
+        });
+    }
+    let got = tasks.join_all().await;
+    let grown = proxy_memory(&env, "VmHWM") - before;
+    println!("grown by {} KiB", grown / 1024);
+    assert_eq!(got, [29; CONNECTIONS]);
+    assert!(
+        grown <= CONNECTIONS * 2 * MIB + MARGIN,
+        "grown by {grown} bytes"
+    );
+    assert_eq!(tags(&env.client().await.query("select 1").await), "TDCZ");
 }
 
 /// A batch of many small messages costs the proxy far more than their bytes, and that is counted.

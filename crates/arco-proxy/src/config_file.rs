@@ -59,6 +59,7 @@ struct RawNode {
     max_unauthenticated: Option<usize>,
     shutdown_grace: Option<String>,
     memory_limit: Option<String>,
+    max_server_message: Option<String>,
     cancel_permits_per_pool: Option<usize>,
 }
 
@@ -146,13 +147,22 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
     if let Some(v) = n.cancel_permits_per_pool {
         node.cancel_permits_per_pool = v;
     }
-    if let Some(s) = n.memory_limit {
-        node.memory_limit = parse_size(&s).ok_or_else(|| {
-            ConfigError::setting(
-                "node.memory_limit",
-                "expected a size like \"256MiB\" or \"1GiB\"",
-            )
-        })?;
+    for (name, src, dst) in [
+        ("node.memory_limit", n.memory_limit, &mut node.memory_limit),
+        (
+            "node.max_server_message",
+            n.max_server_message,
+            &mut node.max_server_message,
+        ),
+    ] {
+        if let Some(s) = src {
+            *dst = parse_size(&s).ok_or_else(|| {
+                ConfigError::setting(
+                    name,
+                    "expected a size like \"512KiB\", \"256MiB\" or \"1GiB\"",
+                )
+            })?;
+        }
     }
     for (name, src, dst) in [
         (
@@ -410,12 +420,13 @@ fn parse_duration(s: &str) -> Option<Duration> {
     }
 }
 
-/// `<integer><MiB|GiB>`, in bytes.
+/// `<integer><KiB|MiB|GiB>`, in bytes.
 fn parse_size(s: &str) -> Option<usize> {
     let split = s.find(|c: char| !c.is_ascii_digit())?;
     let (num, unit) = s.split_at(split);
     let n: usize = num.parse().ok()?;
     match unit {
+        "KiB" => n.checked_mul(1 << 10),
         "MiB" => n.checked_mul(1 << 20),
         "GiB" => n.checked_mul(1 << 30),
         _ => None,
@@ -638,7 +649,8 @@ pool_size = 20
         let c = with_node(
             "client_write_timeout = \"2s\"\nidle_in_transaction_timeout = \"1500ms\"\n\
              client_idle_timeout = \"2m\"\nstartup_timeout = \"3s\"\nmax_unauthenticated = 7\n\
-             shutdown_grace = \"0s\"\nmemory_limit = \"1GiB\"\ncancel_permits_per_pool = 2",
+             shutdown_grace = \"0s\"\nmemory_limit = \"1GiB\"\nmax_server_message = \"64KiB\"\n\
+             cancel_permits_per_pool = 2",
         )
         .unwrap();
         let n = c.node;
@@ -652,6 +664,7 @@ pool_size = 20
         assert_eq!(n.max_unauthenticated, 7);
         assert_eq!(n.shutdown_grace, Duration::ZERO);
         assert_eq!(n.memory_limit, 1024 * 1024 * 1024);
+        assert_eq!(n.max_server_message, 64 * 1024);
         assert_eq!(n.cancel_permits_per_pool, 2);
         assert!(c.admin.is_none() && c.http.is_none());
     }
@@ -695,6 +708,7 @@ pool_size = 20
 
     #[test]
     fn sizes_parse() {
+        assert_eq!(parse_size("64KiB"), Some(64 * 1024));
         assert_eq!(parse_size("64MiB"), Some(64 * 1024 * 1024));
         assert_eq!(parse_size("2GiB"), Some(2 * 1024 * 1024 * 1024));
         for bad in [

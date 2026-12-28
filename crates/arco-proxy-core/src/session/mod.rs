@@ -31,7 +31,8 @@
 //!
 //! Not reserved: messages up to that length outside a batch, the output buffer (at most [`FLUSH_AT`] bytes whenever no server
 //! connection is held) and the session parameters, all bounded for each client; and one message of a server for each server
-//! connection, of up to 64 MiB, with its copy in the output buffer.
+//! connection, of up to `max_server_message`, with its copy in the output buffer. A longer one is refused by its header: the
+//! connection is closed, as one that was lost, and the client told why.
 //!
 //! # Statements that went stale
 //!
@@ -136,6 +137,8 @@ const MESSAGE_OVERHEAD: usize = 64;
 
 const UPSTREAM_UNAVAILABLE: &str = "could not open a server connection";
 const SERVER_LOST: &str = "the server connection was lost";
+const REPLY_TOO_LARGE: &str =
+    "the server connection was closed: a message of the reply exceeds max_server_message";
 const NO_CONNECTION: &str = "no server connection available";
 pub(crate) const SHUTTING_DOWN: &str = "terminating connection because the proxy is shutting down";
 const POOL_REMOVED: &str =
@@ -965,13 +968,17 @@ where
         let limit = self.shared.config().node.query_wait_timeout;
         let start = Instant::now();
         self.client.waiting(start);
-        let taken = tokio::select! {
+        let mut taken = tokio::select! {
             biased;
             taken = self.pool.checkout_from(start, limit) => taken,
             () = reached(&mut self.shutdown, Phase::Draining) => Err(CheckoutError::ShuttingDown),
         };
-        match &taken {
-            Ok(conn) => self.client.active(conn.since()),
+        match &mut taken {
+            Ok(conn) => {
+                // Each time: a reload changes it for the connections that are open as well, and cuts no transaction.
+                conn.set_max_message(self.shared.config().node.max_server_message);
+                self.client.active(conn.since());
+            }
             Err(_) => self.client.idle(Instant::now()),
         }
         taken
@@ -1103,10 +1110,13 @@ where
         mut conn: Checkout<C>,
         e: ServerError,
     ) -> Result<(), SessionError> {
-        let ServerError::Fatal { sqlstate } = e else {
-            conn.discard();
-            self.client.idle(Instant::now());
-            return self.server_lost().await;
+        let sqlstate = match e {
+            ServerError::Fatal { sqlstate } => sqlstate,
+            e => {
+                conn.discard();
+                self.client.idle(Instant::now());
+                return self.server_failed(&e).await;
+            }
         };
         conn.session_mut().mark_dirty();
         self.client.idle(put_back(conn).await);
@@ -1209,7 +1219,7 @@ where
             let conn = self.checkout.as_mut().expect("relay needs a connection");
             let msg = match conn.recv().await {
                 Ok(m) => m,
-                Err(_) => return self.server_lost().await,
+                Err(e) => return self.server_failed(&e).await,
             };
             if clears_statements(&msg) {
                 self.statements.clear();
@@ -1496,8 +1506,9 @@ where
         }
         let mut closed = false;
         loop {
-            let Ok(msg) = conn.recv().await else {
-                return self.server_lost().await.map(|()| false);
+            let msg = match conn.recv().await {
+                Ok(m) => m,
+                Err(e) => return self.server_failed(&e).await.map(|()| false),
             };
             match msg.tag {
                 b'3' => closed = true,
@@ -1561,7 +1572,7 @@ where
             match conn.send_or_recv(&batch, &mut pos).await {
                 Ok(Some(msg)) => client_copy |= self.on_server(msg).await?,
                 Ok(None) => break,
-                Err(_) => return self.server_lost().await,
+                Err(e) => return self.server_failed(&e).await,
             }
         }
         // Written: the client's messages are freed now, however long the replies take.
@@ -1588,7 +1599,7 @@ where
             };
             let msg = match conn.recv().await {
                 Ok(m) => m,
-                Err(_) => return self.server_lost().await,
+                Err(e) => return self.server_failed(&e).await,
             };
             client_copy |= self.on_server(msg).await?;
         }
@@ -1701,7 +1712,7 @@ where
 
     /// The server sent a reply the batch does not allow: the connection is out of step and is closed.
     async fn desync(&mut self) -> Result<(), SessionError> {
-        self.lose_server("unexpected_reply").await
+        self.lose_server("unexpected_reply", SERVER_LOST).await
     }
 
     /// Flushes to the client. If that fails while a connection is held (the server may be mid-reply), the
@@ -1887,14 +1898,28 @@ where
     }
 
     async fn server_lost(&mut self) -> Result<(), SessionError> {
-        self.lose_server("connection_failed").await
+        self.lose_server("connection_failed", SERVER_LOST).await
     }
 
-    /// Closes the held connection for `reason`; the client gets FATAL and its session ends.
-    async fn lose_server(&mut self, reason: &'static str) -> Result<(), SessionError> {
+    /// Reading from the held connection failed, or a batch could not be written to it.
+    async fn server_failed(&mut self, e: &ServerError) -> Result<(), SessionError> {
+        match e {
+            ServerError::ReplyTooLarge => {
+                self.lose_server("reply_too_large", REPLY_TOO_LARGE).await
+            }
+            _ => self.server_lost().await,
+        }
+    }
+
+    /// Closes the held connection for `reason`; the client gets FATAL with `message` and its session ends.
+    async fn lose_server(
+        &mut self,
+        reason: &'static str,
+        message: &str,
+    ) -> Result<(), SessionError> {
         self.shared.events.server_lost(self.pool.counters(), reason);
         self.drop_connection();
-        self.farewell("08006", SERVER_LOST).await;
+        self.farewell("08006", message).await;
         Err(SessionError::Server("the server connection was lost"))
     }
 

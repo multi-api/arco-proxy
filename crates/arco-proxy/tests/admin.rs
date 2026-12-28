@@ -296,7 +296,7 @@ async fn show_clients_servers_and_stats() {
 #[tokio::test]
 async fn show_config_lists_every_setting_but_no_secret() {
     let door = Door::new();
-    let node = "query_wait_timeout = \"1500ms\"\nclient_idle_timeout = \"0\"\n";
+    let node = "query_wait_timeout = \"1500ms\"\nclient_idle_timeout = \"0\"\nmax_server_message = \"1088KiB\"\n";
     let _proxy = start(&(unreached(node) + &door.unix())).await;
     let c = door.console().await;
     let (columns, rows) = show(&c, "SHOW CONFIG").await;
@@ -307,6 +307,7 @@ async fn show_config_lists_every_setting_but_no_secret() {
         ("node.client_idle_timeout", "0s"),
         ("node.server_lifetime", "3600s"),
         ("node.memory_limit", "256MiB"),
+        ("node.max_server_message", "1088KiB"),
         ("node.tls", "false"),
         ("upstreams.main.port", "1"),
         ("upstreams.main.tls", "disable"),
