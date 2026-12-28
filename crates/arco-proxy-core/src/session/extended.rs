@@ -969,9 +969,8 @@ impl Replies {
         }
     }
 
-    /// Gives back the room of the slots, all answered.
+    /// Gives back the slots and their room: all are answered, or none will be.
     pub(crate) fn free(&mut self) {
-        debug_assert!(self.slots.is_empty());
         self.slots = VecDeque::new();
     }
 

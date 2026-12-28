@@ -999,10 +999,11 @@ where
         Ok(params)
     }
 
-    /// The held connection, whose transaction is over or will be with the connection.
+    /// The held connection, whose transaction is over or will be with the connection. Replies still owed will not come:
+    /// their slots go with the bytes counted for them, and not when the client has read why.
     fn end_transaction(&mut self) -> Option<Checkout<C>> {
         let conn = self.checkout.take()?;
-        self.replies_memory = None;
+        self.answered();
         self.pool.counters().transactions.inc();
         Some(conn)
     }
@@ -1748,7 +1749,7 @@ where
         }
     }
 
-    /// Nothing is owed any more for what was sent.
+    /// Nothing is owed any more for what was sent. Whether the server skips to the next `Sync` stays known.
     fn answered(&mut self) {
         self.replies.free();
         self.replies_memory = None;
@@ -4544,6 +4545,56 @@ mod tests {
             tags
         });
         (port, server)
+    }
+
+    /// The client is told that its server connection is lost, which can take a while if it does not read. What was kept to
+    /// put the replies of its batch in order goes before that: here a statement whose `Close` was not answered.
+    #[tokio::test]
+    async fn a_lost_batch_is_not_kept_for_the_farewell() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            read_startup(&mut s).await.unwrap();
+            let mut out = BytesMut::new();
+            write_message(&mut out, b'R', &0i32.to_be_bytes());
+            out.extend_from_slice(&backend_key_data(1, &[0; 4]));
+            out.extend_from_slice(&ready_for_query(b'I'));
+            s.write_all(&out).await.unwrap();
+            let mut buf = BytesMut::new();
+            // The first batch is answered, the second one is not.
+            while read_message(&mut s, &mut buf).await.unwrap().tag != b'S' {}
+            let mut out = BytesMut::new();
+            write_message(&mut out, b'1', &[]);
+            out.extend_from_slice(&ready_for_query(b'I'));
+            s.write_all(&out).await.unwrap();
+            while read_message(&mut s, &mut buf).await.unwrap().tag != b'S' {}
+        });
+        let shared = Shared::new(Arc::new(config(port)), UpstreamConnector);
+        let shared = Arc::new(shared.await.unwrap());
+        // Too small for the farewell.
+        let (mut c, server_side) = tokio::io::duplex(16);
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let admitted = shared.admit(peer).unwrap();
+        let session = tokio::spawn(serve_client(server_side, peer, shared.clone(), admitted));
+        login(&mut c).await;
+        let text = [&b"s\0select '"[..], &[b'x'; 20_000], b"'\0\0\0"].concat();
+        send(&mut c, b'P', &text).await;
+        send(&mut c, b'S', &[]).await;
+        assert_eq!(until_ready(&mut c).await, "1ZI");
+        let used = |s: &Shared<UpstreamConnector>| s.snapshot().node.memory_used;
+        assert!(used(&shared) > 20_000);
+        send(&mut c, b'E', &[0; 5]).await;
+        send(&mut c, b'C', b"Ss\0").await;
+        send(&mut c, b'S', &[]).await;
+        becomes(&shared, "lost", |s| s.node.upstreams[0].servers == 0).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !session.is_finished(),
+            "the client has not read the farewell"
+        );
+        assert_eq!(used(&shared), 0);
+        assert_eq!(error_of(&recv(&mut c).await).1, "08006");
     }
 
     /// A client that left in a transaction is not cut, though its connection is still being rolled back.
