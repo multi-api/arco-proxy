@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 bytes = "1"
-tokio = { version = "1", features = ["io-util", "net", "rt", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = "0.26"
 webpki-roots = "1"
 base64 = "0.22"
@@ -24,5 +24,5 @@ subtle = "2"
 zeroize = "1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["io-util", "rt", "macros", "time"] }
+tokio = { version = "1", features = ["io-util", "rt", "macros", "sync", "time", "test-util"] }
 test-support = { path = "../test-support" }
