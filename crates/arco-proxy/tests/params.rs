@@ -405,6 +405,34 @@ async fn startup_parameters_and_options_are_replayed() {
 }
 
 #[tokio::test]
+async fn replication_connections_are_refused() {
+    let Some(env) = setup("replication").await else {
+        return;
+    };
+    // What PostgreSQL reads as "true", "database", or cannot read at all.
+    for value in ["database", "true", "on", "1", "yes", "o", "", "nonsense"] {
+        let err = env
+            .raw_with(&[("replication", value)])
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("replication={value:?} accepted"));
+        let wanted = "the proxy does not support replication connections";
+        assert_eq!(err, ("0A000".into(), wanted.into()), "{value:?}");
+    }
+    env.proxy
+        .expect_log(&["\"client_refused\"", "\"reason\":\"protocol\""])
+        .await;
+    // What PostgreSQL reads as "not a replication connection" gets an ordinary session.
+    for value in ["false", "off", "0", "no", "FALSE", "f", "n", "of"] {
+        let mut c = env
+            .raw_with(&[("replication", value)])
+            .await
+            .unwrap_or_else(|e| panic!("replication={value:?}: {e:?}"));
+        assert_eq!(values(&c.query("select 1").await), ["1"], "{value:?}");
+    }
+}
+
+#[tokio::test]
 async fn rejected_startup_parameter_closes_the_client() {
     let Some(env) = setup("rejected").await else {
         return;

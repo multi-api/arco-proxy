@@ -853,6 +853,9 @@ async fn slow_or_huge_http_request_is_dropped() {
         for s in &mut spare {
             refused.push(read_response(s).await.map(|r| r.status));
         }
+        // Their places are free once they have left.
+        drop(spare);
+        tokio::time::sleep(Duration::from_millis(100)).await;
         // The health check has places of its own, and nothing else has.
         let mut answers = Vec::new();
         for path in ["/healthz", "/status", "/metrics", "/", "/healthz"] {
@@ -888,6 +891,51 @@ async fn slow_or_huge_http_request_is_dropped() {
         .await;
     assert_eq!(get(port, "/status", "").await.status, 200);
     assert_eq!(values(&client.query("select 1").await), ["1"]);
+}
+
+/// Takes every ordinary place with a connection that says nothing: what comes next gets a spare one.
+async fn occupy_places(port: u16) -> Vec<TcpStream> {
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+    }
+    held
+}
+
+#[tokio::test]
+async fn a_refused_head_request_gets_no_body_in_a_spare_place() {
+    let port = free_port();
+    let _proxy = start(&(unreached("") + &http(port, ""))).await;
+    let _held = occupy_places(port).await;
+    for path in ["/status", "/healthz"] {
+        let request = format!("HEAD {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let response = exchange(port, request.as_bytes()).await.expect("answer");
+        let status = if path == "/healthz" { 200 } else { 503 };
+        assert_eq!(
+            (response.status, response.body.as_str()),
+            (status, ""),
+            "{path}"
+        );
+    }
+}
+
+/// A socket closed with unread bytes is reset, and the client may lose the response: what still comes has to be read.
+#[tokio::test]
+async fn a_spare_place_reads_what_still_comes() {
+    let port = free_port();
+    let _proxy = start(&(unreached("") + &http(port, ""))).await;
+    let _held = occupy_places(port).await;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let head = b"POST /healthz HTTP/1.1\r\nContent-Length: 3000\r\n\r\n";
+    s.write_all(head).await.unwrap();
+    let response = read_response(&mut s).await.expect("answer");
+    assert_eq!(response.status, 503);
+    // The body comes after the response: against a closed socket the first piece draws a reset and the next one fails.
+    for piece in 0..3 {
+        let sent = s.write_all(&[b'x'; 1000]).await;
+        assert!(sent.is_ok(), "piece {piece}: {sent:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A page of another site whose name was made to lead here is of the same origin for the browser, which then sends no

@@ -285,17 +285,18 @@ async fn serve_health(mut stream: TcpStream, peer: SocketAddr, shared: &Node, st
         Ok(Head::Complete(len)) => Request::parse(&head[..*len]),
         Ok(Head::TooLarge) | Err(_) => None,
     };
-    let (response, with_body) = match request {
-        Some(request) if request.reads() && request.path == HEALTH => {
-            (health(shared), request.method != b"HEAD")
-        }
+    let with_body = request.as_ref().is_none_or(|r| r.method != b"HEAD");
+    let response = match request {
+        Some(request) if request.reads() && request.path == HEALTH => health(shared),
         _ => {
             state.refuse("busy", peer);
-            (Response::busy(), true)
+            Response::busy()
         }
     };
     let written = send(&mut stream, &response, with_body);
-    let _ = tokio::time::timeout(SPARE_TIMEOUT, written).await;
+    if let Ok(Ok(())) = tokio::time::timeout(SPARE_TIMEOUT, written).await {
+        linger(stream).await;
+    }
 }
 
 async fn send(stream: &mut TcpStream, response: &Response, with_body: bool) -> io::Result<()> {

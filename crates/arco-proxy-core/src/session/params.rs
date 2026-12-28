@@ -72,6 +72,7 @@ pub(crate) const RESET_SESSION: &str = "RESET SESSION AUTHORIZATION; RESET ALL; 
 pub(crate) const PARAMS_REJECTED: &str = "could not apply session parameters";
 pub(crate) const UNSUPPORTED_OPTIONS: &str =
     "only -c name=value and --name=value are supported in the options startup parameter";
+const REPLICATION_UNSUPPORTED: &str = "the proxy does not support replication connections";
 pub(crate) const UNSUPPORTED_PARAMETER: &str = "unsupported startup parameter";
 
 /// Parameters whose string values PostgreSQL quotes as identifiers in `SET` (`GUC_LIST_QUOTE`): a startup value is a
@@ -818,9 +819,23 @@ fn sets(msg: &Message) -> bool {
     msg.tag == b'C' && matches!(command_tag(msg), b"SET" | b"RESET")
 }
 
+/// Whether the startup parameter `replication` asks for an ordinary connection: PostgreSQL's spellings of "false".
+fn declines_replication(value: &str) -> bool {
+    let v = value.to_ascii_lowercase();
+    v == "0"
+        || (!v.is_empty() && ("false".starts_with(&v) || "no".starts_with(&v)))
+        || (v.len() > 1 && "off".starts_with(&v))
+}
+
 /// The client's parameters from its startup packet: every pair but `user`, `database`, `replication`, `options` and
 /// `_pq_.*`, after the pairs of `options` (later pairs win, as in PostgreSQL). `Err` is fixed text for FATAL 0A000.
 pub(crate) fn startup_state(params: &[(String, String)]) -> Result<ParamState, &'static str> {
+    if params
+        .iter()
+        .any(|(k, v)| k == "replication" && !declines_replication(v))
+    {
+        return Err(REPLICATION_UNSUPPORTED);
+    }
     let mut pairs = Vec::new();
     for (_, v) in params.iter().filter(|(k, _)| k == "options") {
         pairs.extend(parse_options(v).ok_or(UNSUPPORTED_OPTIONS)?);
@@ -1267,7 +1282,7 @@ mod tests {
         let s = startup_state(&pairs(&[
             ("user", "u"),
             ("database", "d"),
-            ("replication", "database"),
+            ("replication", "off"),
             ("_pq_.x", "1"),
             ("options", "-c statement_timeout=5 -c datestyle=SQL"),
             ("DateStyle", "ISO, MDY"),

@@ -826,8 +826,8 @@ const STARTUP_BAD: &str = "PostgreSQL judges the parameters of a login through t
     refuses an unknown name itself, and finds a bad value out at the first query.";
 const LOGIN: &str = "The proxy has the SQLSTATE of PostgreSQL for a wrong password, and the same answer whatever was wrong, so that \
     nobody can find out names. PgBouncer has 08P01 for all.";
-const REPLICATION: &str = "The proxy ignores the parameter: the client gets an ordinary session. PgBouncer makes a replication \
-    connection, for which this role has no right.";
+const REPLICATION: &str = "The proxy refuses replication connections itself. PgBouncer makes one, for which this role has no \
+    right.";
 
 /// Every step whose results differ, and why. An entry fails the test when it no longer matches.
 #[rustfmt::skip]
@@ -929,11 +929,8 @@ const KNOWN: &[Known] = &[
         &["refused 28P01"],
         &["refused 08P01"]),
     known("replication", "a: login", REPLICATION,
-        &["logged in", "DateStyle=ISO, MDY", "TimeZone=UTC", "application_name=", "client_encoding=UTF8", "standard_conforming_strings=on"],
+        &["refused 0A000"],
         &["refused 08P01"]),
-    known("replication", "a: (end)", REPLICATION,
-        &["T ?column?:\\x00\\x00\\x00\\x00\\x00\\x19\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00", "D \\x00\\x01\\x00\\x00\\x00\\x03end", "C SELECT 1\\x00", "Z I"],
-        &["(not there)"]),
 ];
 
 /// No connection of the tenant is left at the server, and the table `w` is empty.
