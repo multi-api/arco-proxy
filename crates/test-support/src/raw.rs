@@ -150,6 +150,9 @@ impl RawClient {
             .verify_server_final(&m.payload[4..])
             .expect("server signature");
         let m = c.recv().await;
+        if m.tag == b'E' {
+            return Err(error_fields(&m));
+        }
         assert_eq!(auth_code(&m), 0, "expected AuthenticationOk");
         loop {
             let m = c.recv().await;

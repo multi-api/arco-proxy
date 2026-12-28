@@ -325,6 +325,8 @@ async fn show_version_and_help() {
         (vec!["version".into()], vec![vec![version]])
     );
     let (_, rows) = show(&c, "\n show\thelp\n").await;
+    let all = rows.concat().concat();
+    assert!(all.contains("10 minutes") && all.contains("8 "), "{all}");
     for command in ["SHOW POOLS", "PAUSE [database]", "RELOAD"] {
         assert!(rows.iter().any(|r| r[0] == command), "{command}: {rows:?}");
     }
@@ -422,6 +424,131 @@ async fn pause_is_bounded_and_outlives_its_client() {
     assert!(paused().await);
     holder.query("commit").await;
     one.simple_query("PAUSE").await.expect("nothing is open");
+}
+
+/// `PAUSE` answers for the moment it answers in: a pool that was let go and paused again while it waited for another is
+/// waited for too.
+#[tokio::test]
+async fn pause_waits_for_a_pool_that_was_resumed_and_paused_again() {
+    let Some(pg) = skip() else { return };
+    let (a, b) = ("t13_again_a", "t13_again_b");
+    let (pw_a, pw_b) = (create_tenant(&pg, a).await, create_tenant(&pg, b).await);
+    let door = Door::new();
+    let toml = config(&pg, "", &[(a, &pw_a), (b, &pw_b)]) + &door.tcp(ADMIN_PW);
+    let proxy = start(&toml).await;
+    let (mut ca, mut cb) = (login(&proxy, a, &pw_a).await, login(&proxy, b, &pw_b).await);
+    cb.query("begin").await;
+
+    let (mut first, mut second) = (door.raw().await, door.raw().await);
+    first.send_query("PAUSE").await;
+    proxy
+        .expect_log(&["\"pool_paused\"", &format!("\"{a}\"")])
+        .await;
+    proxy
+        .expect_log(&["\"pool_paused\"", &format!("\"{b}\"")])
+        .await;
+    second.query(&format!("RESUME {a}")).await;
+    ca.query("begin").await;
+    let seen = proxy.stdout_lines().len();
+    second.send_query(&format!("PAUSE {a}")).await;
+    proxy
+        .expect_log_after(seen, &["\"pool_paused\"", &format!("\"{a}\"")], SOON)
+        .await;
+
+    cb.query("commit").await;
+    let early = tokio::time::timeout(Duration::from_millis(500), first.until_ready()).await;
+    assert!(early.is_err(), "a transaction is open: {early:?}");
+    ca.query("commit").await;
+    for c in [&mut first, &mut second] {
+        let done = tokio::time::timeout(SOON, c.until_ready()).await;
+        assert_eq!(tags(&done.expect("in time")), "CZ");
+    }
+}
+
+/// A pool that a reload removed and added again while `PAUSE` waited is another one, and serves.
+#[tokio::test]
+async fn pause_does_not_succeed_when_a_pool_was_added_again() {
+    let Some(pg) = skip() else { return };
+    let (a, b) = ("t13_new_a", "t13_new_b");
+    let (pw_a, pw_b) = (create_tenant(&pg, a).await, create_tenant(&pg, b).await);
+    let door = Door::new();
+    let both = config(&pg, "", &[(a, &pw_a), (b, &pw_b)]) + &door.tcp(ADMIN_PW);
+    let proxy = start(&both).await;
+    let mut cb = login(&proxy, b, &pw_b).await;
+    cb.query("begin").await;
+
+    let (mut first, mut second) = (door.raw().await, door.raw().await);
+    first.send_query("PAUSE").await;
+    proxy
+        .expect_log(&["\"pool_paused\"", &format!("\"{b}\"")])
+        .await;
+    for toml in [config(&pg, "", &[(b, &pw_b)]) + &door.tcp(ADMIN_PW), both] {
+        proxy.rewrite_config(&toml);
+        assert_eq!(tags(&second.query("RELOAD").await), "CZ");
+    }
+    cb.query("commit").await;
+    let reply = tokio::time::timeout(SOON, first.until_ready()).await;
+    let reply = reply.expect("in time");
+    assert_eq!(tags(&reply), "EZ", "{a} is not paused");
+    assert_eq!(error_fields(&reply[0]).0, "57014");
+}
+
+/// The password in force is the old one when the address changes with it, and the notice says so.
+#[tokio::test]
+async fn a_password_kept_with_the_address_is_named() {
+    let door = Door::new();
+    let proxy = start(&(unreached("") + &door.tcp(ADMIN_PW))).await;
+    let mut c = door.raw().await;
+    proxy.rewrite_config(&(unreached("") + &Door::new().tcp("marker-new")));
+    let reply = c.query("RELOAD").await;
+    let notices: Vec<_> = reply[..reply.len() - 2]
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
+        .collect();
+    assert_eq!(tags(&reply), "NNCZ", "{notices:?}");
+    assert!(notices[0].contains("admin.listen"), "{notices:?}");
+    assert!(notices[1].contains("admin.password"), "{notices:?}");
+    assert!(!notices.concat().contains("marker"));
+    door.raw().await;
+}
+
+/// Connections that have not logged in have places of their own.
+#[tokio::test]
+async fn silent_connections_take_no_place_of_a_session() {
+    let door = Door::new();
+    let _proxy = start(&(unreached("") + &door.tcp(ADMIN_PW))).await;
+    let silent = async || TcpStream::connect(("127.0.0.1", door.port)).await.unwrap();
+    let connect = async || {
+        let c = RawClient::connect(door.port, "arco", "arco", ADMIN_PW).await;
+        c.map_err(|(code, _)| code)
+    };
+    let mut quiet = Vec::new();
+    for _ in 0..7 {
+        quiet.push(silent().await);
+    }
+    let mut sessions = Vec::new();
+    for _ in 0..8 {
+        sessions.push(connect().await.expect("a place for a session"));
+    }
+    assert_eq!(connect().await.err(), Some("53300".into()));
+
+    // And the other way round: a place for a session is not one to log in with.
+    sessions.pop();
+    eventually("no place to log in", async || {
+        // The connection just refused may still have the last place: then this one is turned away, and another tried
+        // once that is over.
+        let eighth = silent().await;
+        // Two that arrive together are not served in the order they came.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let full = connect().await.err() == Some("53300".into());
+        if full {
+            quiet.push(eighth);
+        }
+        full
+    })
+    .await;
+    quiet.clear();
+    eventually("a free place", async || connect().await.is_ok()).await;
 }
 
 #[tokio::test]
@@ -665,6 +792,8 @@ async fn row_values_never_contain_a_secret() {
             seen += &String::from_utf8_lossy(&m.payload);
         }
     }
+    // The log is written by a thread of its own: what was done last has to be there.
+    proxy.expect_log(&["\"command\":\"SHOW HELP\""]).await;
     let log = proxy.stdout_lines().join("\n");
     // The cancel key, however it might be written.
     let key = &client.backend_key.1;
@@ -772,7 +901,11 @@ async fn shutdown_closes_the_console() {
         assert_eq!(told, ("57P01".into(), SHUTTING_DOWN.into()));
         assert!(c.try_recv().await.is_none());
     }
-    assert!(TcpStream::connect(("127.0.0.1", door.port)).await.is_err());
+    // The sessions and the listener learn of it at the same time, in no order.
+    eventually("nobody listens", async || {
+        TcpStream::connect(("127.0.0.1", door.port)).await.is_err()
+    })
+    .await;
     assert_eq!(tags(&holder.query("commit").await), "CZ");
     assert!(proxy.wait_exit(Duration::from_secs(3)).await);
     assert_eq!(proxy.exit_code(), Some(0));

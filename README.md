@@ -215,7 +215,9 @@ applies what changed. No transaction is cut, and pools that did not change are n
   open finish on the old one.
 - `node.listen`, `[node.tls]` (certificate and key), `admin.listen` and `http.listen` need a restart. A reload that
   changes them applies the rest, keeps the running values of these, and names them in `restart_required`, each time until
-  the restart. Environment variables are those the process was started with.
+  the restart. `[admin]` and `[http]` are each kept as a whole: **a password that changes together with the address of its
+  section does not change until the restart, and the old one stays in force**. `restart_required`, and the notices of
+  `RELOAD`, then name `admin.password`, `http.password` or `http.status_page` as well. Environment variables are those the process was started with.
 - Signals that arrive during a reload lead to one more after it, so the last content of the file wins. A `SIGHUP` before
   the log says `listening` is ignored.
 
@@ -225,7 +227,7 @@ A second listener for `psql`, to look at the proxy and to pause, resume and relo
 
 ```toml
 [admin]
-listen = "unix:/run/arco-proxy/.s.PGSQL.6432"   # or a loopback address: "127.0.0.1:6433"
+listen = "unix:/run/arco-proxy/.s.PGSQL.6432"   # preferred; or a loopback address: "127.0.0.1:6433"
 password = { env = "ARCO_ADMIN_PASSWORD" }      # optional on a Unix socket, required on an address
 ```
 
@@ -238,11 +240,19 @@ psql -h /run/arco-proxy -p 6432 -U arco arco -c 'SHOW POOLS'
   `-h`, so name it like that. The file has mode 0600 (only the user the proxy runs as, and root, can connect) and is
   removed at exit. One left behind by a killed process is replaced; one that something listens on is not, and the proxy
   does not start.
+- **Only the user the proxy runs as should be able to write in the socket's directory** (`install -d -m 0700 -o arco
+  /run/arco-proxy`, or `RuntimeDirectory=` with `RuntimeDirectoryMode=0700` in systemd). Whoever else can write there can
+  replace the socket with one of their own and read what is typed. Never use `/tmp`.
+- Prefer the socket to a loopback address: every user and program of the machine can connect to an address, take the
+  places to log in and guess at the password, and can listen there while the proxy does not run.
 - The user is always `arco`; the database can be anything. The password, if there is one, is asked with SCRAM-SHA-256 and
   has the limit of 10 failures per minute that clients have, counted apart from theirs. A reload can change it; who is
   logged in stays so. There is no TLS.
-- At most 8 connections at once (`53300` beyond that), 4 KiB per message (`54000`, and the connection is closed), and
-  `client_write_timeout` for a client that does not read its rows. When the proxy stops, they get `57P01` at once.
+- At most 8 sessions at once, and apart from them 8 connections that have not finished logging in, within
+  `startup_timeout` (`53300` beyond either); 4 KiB per message (`54000`, and the connection is closed); and
+  `client_write_timeout` for a client that does not read its rows. A session that sends nothing for 10 minutes is closed
+  with `57P05`, so that forgotten ones do not keep you from logging in to `RESUME`; one that waits for `PAUSE` or `RELOAD`
+  is not idle. When the proxy stops, all get `57P01` at once.
 - Nothing typed there is sent to a database. One command per query, in upper or lower case, with or without a `;` at its
   end. Anything else is `42601`; the extended query protocol is `0A000`.
 
@@ -254,7 +264,7 @@ psql -h /run/arco-proxy -p 6432 -U arco arco -c 'SHOW POOLS'
 | `SHOW STATS` | Counters since the start, one row per pool and a last one for the node, whose `database` and `user` are empty. See below |
 | `SHOW CONFIG` | `key` and `value` of every setting in force, except that passwords, certificates and keys are left out; `node.tls` and `ca_file` say `true` if there is one. A timeout of `0s` is off. Then `config_generation` (1 at the start, one more for each reload) and `config_error`, why the last reload was refused (empty if it was not) |
 | `SHOW VERSION`, `SHOW HELP` | The version, and the list of commands |
-| `PAUSE [database]` | Stops serving the pools of the database (all its users), or all pools, and answers when no server connection of theirs is open, which takes as long as their running transactions. After `query_wait_timeout` it gives up waiting with `57014`, and **the pools stay paused**: `PAUSE` again to go on waiting, or `RESUME`. They also stay paused if the client disconnects meanwhile, which is the way to stop waiting (Ctrl-C does nothing). If someone resumes one of them meanwhile, it ends with `57014` too |
+| `PAUSE [database]` | Stops serving the pools of the database (all its users), or all pools, and answers when no server connection of theirs is open, which takes as long as their running transactions. After `query_wait_timeout` it gives up waiting with `57014`, and **the pools stay paused**: `PAUSE` again to go on waiting, or `RESUME`. They also stay paused if the client disconnects meanwhile, which is the way to stop waiting (Ctrl-C does nothing). If someone resumes one of them meanwhile, or a reload adds one, it ends with `57014` too: `PAUSE` as the answer means that at that moment all of them are paused and none has a server connection |
 | `RESUME [database]` | Ends a pause |
 | `RELOAD` | Reads the configuration file again, as `SIGHUP` does and in turn with it, and answers when that is done. A file that is refused is the error `F0000` with the reason. A `NOTICE` names each setting that keeps its old value until a restart or that only new server connections have |
 
@@ -411,7 +421,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `accept_failed` | error | `kind`, `errno`, `count` |
 | `admin_connected` | info | `peer`, if not on a Unix socket |
 | `admin_command` | info; debug for `SHOW` | `command` (`SHOW POOLS`, `PAUSE` and so on), `database` if one was named that a pool has. Never what was typed otherwise |
-| `admin_refused` | warn | The console refused or closed a connection: `reason` (`too_many_connections`, `unknown_user`, `wrong_password`, `no_password`, `too_many_failures`, `startup_timeout`, `write_timeout`, `message_too_large`, `protocol`), `count`, `peer` |
+| `admin_refused` | warn | The console refused or closed a connection: `reason` (`too_many_connections`, `unknown_user`, `wrong_password`, `no_password`, `too_many_failures`, `startup_timeout`, `write_timeout`, `idle_timeout`, `message_too_large`, `protocol`), `count`, `peer` |
 | `client_connected` | debug | `peer`, `database`, `user` |
 | `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`, `pool_removed`, `shutdown`), `database` and `user` once logged in |
 | `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer` |

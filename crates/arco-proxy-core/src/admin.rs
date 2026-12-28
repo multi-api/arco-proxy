@@ -5,18 +5,16 @@
 //! it is not sent, logged or shown again. The rows show what [`Shared::snapshot`] and the configuration have, without
 //! passwords and keys.
 //!
-//! Everything a connection can take is bounded: their number, the size of a message, the time of the login, of a write
-//! and of a `PAUSE`. Rows are made from a copy, so a client that reads them slowly holds nothing a session needs.
+//! Everything a connection can take is bounded: their number, the size of a message, the time of the login, of a write,
+//! of a `PAUSE` and between commands. Rows are made from a copy, so a client that reads them slowly holds nothing a session needs.
 
 use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
-use std::task::Poll;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -47,8 +45,10 @@ use crate::stats::{ClientRow, ClientState, NodeSnapshot, PoolSnapshot, ServerRow
 const USER: &str = "arco";
 /// Stands for the console in the limiter of failed logins. No client can name such a database: names end at a NUL.
 const LIMITER_DATABASE: &str = "\0admin";
-/// Connections served at once.
-const MAX_CONNECTIONS: usize = 8;
+/// Logged-in sessions at once.
+const MAX_SESSIONS: usize = 8;
+/// Connections at once that have not finished logging in. Apart from the sessions, so that they cannot take their places.
+const MAX_LOGGING_IN: usize = 8;
 /// Connections beyond those that are told so at once; the others are closed without a word.
 const MAX_REFUSING: usize = 8;
 /// Longest time for telling them.
@@ -58,6 +58,10 @@ const MAX_MESSAGE: usize = 4096;
 /// One line per window for each reason of `admin_refused`.
 const REFUSED_EVERY: Duration = Duration::from_secs(1);
 
+/// A session that sends nothing for this long, while nothing is done for it, is closed. [`IDLE`] says it too.
+const IDLE_LIMIT: Duration = Duration::from_secs(600);
+
+const IDLE: &str = "terminating connection because the console was idle for 10 minutes";
 const WRONG_USER: &str = "the only user of the admin console is \"arco\"";
 const WRONG_PASSWORD: &str = "password authentication failed for user \"arco\"";
 const TOO_MANY_FAILURES: &str = "too many failed login attempts";
@@ -69,11 +73,13 @@ const NO_DATABASE: &str = "no pool has this database";
 const NO_EXTENDED: &str = "the admin console supports only the simple query protocol";
 const PAUSE_UNFINISHED: &str = "transactions are still open after query_wait_timeout; the pools stay paused: \
                                 PAUSE again to go on waiting, or RESUME";
-const PAUSE_RESUMED: &str = "the pause was ended by a RESUME";
+const NOT_PAUSED: &str =
+    "not all of the pools are paused: one was resumed, or added by a reload, meanwhile";
 
 /// What the console keeps between connections.
 pub(crate) struct State {
-    connections: Arc<AtomicUsize>,
+    sessions: Arc<AtomicUsize>,
+    logging_in: Arc<AtomicUsize>,
     refusing: Arc<AtomicUsize>,
     /// Of the password in the configuration it was last looked up for.
     verifier: tokio::sync::Mutex<Option<(Weak<Config>, Arc<ScramVerifier>)>>,
@@ -83,7 +89,8 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            connections: Arc::default(),
+            sessions: Arc::default(),
+            logging_in: Arc::default(),
             refusing: Arc::default(),
             verifier: tokio::sync::Mutex::default(),
             refused: Throttle::new(REFUSED_EVERY, usize::MAX),
@@ -293,7 +300,7 @@ pub async fn serve<S, C, R, F>(
 {
     let state = &shared.admin;
     let shutdown = shared.shutdown_begun();
-    let Some(_place) = Place::take(&state.connections, MAX_CONNECTIONS) else {
+    let Some(place) = Place::take(&state.logging_in, MAX_LOGGING_IN) else {
         state.refuse("too_many_connections", peer);
         if let Some(_place) = Place::take(&state.refusing, MAX_REFUSING) {
             tokio::select! {
@@ -310,6 +317,7 @@ pub async fn serve<S, C, R, F>(
         writing: false,
         skipping: false,
         peer,
+        _place: place,
         shared: shared.clone(),
         reload,
     };
@@ -374,6 +382,8 @@ struct Console<S, C: Connector, R> {
     /// After an error in the extended protocol: everything up to `Sync` is ignored.
     skipping: bool,
     peer: Option<SocketAddr>,
+    /// Among those that log in, then among the sessions.
+    _place: Place,
     shared: Arc<Shared<C>>,
     reload: R,
 }
@@ -396,7 +406,11 @@ where
         log::event(Level::Info, "admin_connected", &peer);
         loop {
             self.flush().await?;
-            let message = match self.reader.read(&mut self.stream, MAX_MESSAGE).await {
+            let read = self.reader.read(&mut self.stream, MAX_MESSAGE);
+            let Ok(read) = tokio::time::timeout(IDLE_LIMIT, read).await else {
+                return self.fatal("57P05", IDLE, "idle_timeout").await;
+            };
+            let message = match read {
                 Ok(Some(message)) => message,
                 Ok(None) | Err(CodecError::Io(_)) => return Err(Closed(None)),
                 Err(CodecError::TooLarge { .. }) => {
@@ -446,6 +460,12 @@ where
             }
             None => {}
         }
+        let Some(place) = Place::take(&self.shared.admin.sessions, MAX_SESSIONS) else {
+            return self
+                .fatal("53300", TOO_MANY_CONNECTIONS, "too_many_connections")
+                .await;
+        };
+        self._place = place;
         auth_request(&mut self.out, 0, &[]);
         for (name, value) in [
             ("server_version", env!("CARGO_PKG_VERSION")),
@@ -542,20 +562,17 @@ where
                 }
             }
             Command::Pause(database) | Command::Resume(database) => {
-                let mut pools = self.shared.registry.pools();
-                pools.retain(|pool| {
-                    let wanted = database.as_ref().is_none_or(|d| *d == pool.key().database);
-                    wanted && !pool.is_retired()
-                });
+                let database = database.as_deref();
+                let pools = self.pools(database);
                 if database.is_some() && pools.is_empty() {
                     write_command(Level::Info, word, None);
                     self.error("3D000", NO_DATABASE);
                     return Ok(());
                 }
-                write_command(Level::Info, word, database.as_deref());
+                write_command(Level::Info, word, database);
                 if word == "RESUME" {
                     pools.iter().for_each(|pool| pool.resume());
-                } else if let Err(why) = self.pause(pools).await? {
+                } else if let Err(why) = self.pause(pools, database).await? {
                     self.error("57014", why);
                     return Ok(());
                 }
@@ -568,41 +585,52 @@ where
         Ok(())
     }
 
-    /// Pauses all `pools` at once and waits until none has a server connection open, for at most `query_wait_timeout`
-    /// and as long as the client is there. They stay paused in any case. `Ok(Err(why))`: not, or no longer, all of them.
+    /// The pools of `database`, or all, as they are now.
+    fn pools(&self, database: Option<&str>) -> Vec<Arc<Pool<C>>> {
+        let mut pools = self.shared.registry.pools();
+        pools
+            .retain(|pool| database.is_none_or(|d| d == pool.key().database) && !pool.is_retired());
+        pools
+    }
+
+    /// Pauses all `pools`, those of `database`, at once and waits until none has a server connection open, for at most
+    /// `query_wait_timeout` and as long as the client is there. They stay paused in any case. `Ok(Err(why))`: not, or no
+    /// longer, all of them.
     async fn pause(
         &mut self,
-        pools: Vec<Arc<Pool<C>>>,
+        mut pools: Vec<Arc<Pool<C>>>,
+        database: Option<&str>,
     ) -> Result<Result<(), &'static str>, Closed> {
         let limit = self.shared.config().node.query_wait_timeout;
-        let mut pauses: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
-        for pool in &pools {
-            let pool = pool.clone();
-            pauses.push(Box::pin(async move { pool.pause().await }));
-        }
-        // The first poll of each pauses its pool: none waits for the transactions of another.
-        std::future::poll_fn(|cx| {
-            pauses.retain_mut(|pause| pause.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        let all = async {
-            for pause in pauses {
-                pause.await;
+        let deadline = tokio::time::Instant::now() + limit;
+        pools.iter().for_each(|pool| pool.begin_pause());
+        loop {
+            let all = async {
+                for pool in &pools {
+                    pool.until_drained().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                done = tokio::time::timeout_at(deadline, all) => if done.is_err() {
+                    return Ok(Err(PAUSE_UNFINISHED));
+                },
+                () = self.reader.until_closed(&mut self.stream, MAX_MESSAGE) => return Err(Closed(None)),
             }
-        };
-        let in_time = tokio::select! {
-            biased;
-            done = tokio::time::timeout(limit, all) => done.is_ok(),
-            () = self.reader.until_closed(&mut self.stream, MAX_MESSAGE) => return Err(Closed(None)),
-        };
-        Ok(if !in_time {
-            Err(PAUSE_UNFINISHED)
-        } else if pools.iter().all(|p| p.is_paused() || p.is_retired()) {
-            Ok(())
-        } else {
-            Err(PAUSE_RESUMED)
-        })
+            // While it waited for one, another may have been resumed, or removed and added again. One that was removed
+            // counts as long as it has connections.
+            for pool in self.pools(database) {
+                if !pools.iter().any(|known| Arc::ptr_eq(known, &pool)) {
+                    pools.push(pool);
+                }
+            }
+            if pools.iter().any(|p| !p.is_paused() && !p.is_retired()) {
+                return Ok(Err(NOT_PAUSED));
+            }
+            if pools.iter().all(|pool| pool.is_drained()) {
+                return Ok(Ok(()));
+            }
+        }
     }
 
     async fn show(&mut self, what: Show) -> Result<(), Closed> {
@@ -1091,6 +1119,11 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("RESUME [database]", "end a PAUSE"),
     ("RELOAD", "read the configuration file again, as on SIGHUP"),
+    (
+        "(limits)",
+        "at most 8 sessions, and 8 connections that are logging in; a session without a command for 10 minutes is \
+         closed with 57P05, unless it waits for PAUSE or RELOAD",
+    ),
 ];
 
 /// Every setting by the name it has in the file, without passwords, certificates and keys. The patterns name every
@@ -1394,54 +1427,203 @@ mod tests {
         assert!(state.verifier(Arc::new(c)).await.is_none());
     }
 
-    /// 5,000 clients are listed to someone who reads one row and stops. Meanwhile clients come, go and are counted: what
-    /// a session needs is not held.
-    #[tokio::test]
-    async fn a_slow_reader_holds_no_lock() {
+    /// Connections without a server behind them.
+    struct Fake;
+
+    impl Connector for Fake {
+        type Conn = ();
+        fn belongs_to(_: &(), _: &PoolKey) -> bool {
+            true
+        }
+        async fn connect(
+            &self,
+            _: &Upstream,
+            _: &PoolConfig,
+            _: crate::pool::ServerSettings,
+        ) -> Result<(), crate::server::ServerError> {
+            Ok(())
+        }
+    }
+
+    /// A console on a Unix socket, as far as it knows, with `password`.
+    async fn shared(password: Option<&str>) -> Arc<Shared<Fake>> {
         let mut c = config();
-        c.admin.as_mut().unwrap().password = None;
-        let shared = Arc::new(Shared::new(Arc::new(c), UpstreamConnector).await.unwrap());
-        let counters = shared.registry.pools()[0].counters().clone();
-        let client = || {
-            let peer = "127.0.0.1:9".parse().unwrap();
-            let now = tokio::time::Instant::now();
-            let client = stats::Client::new(counters.clone(), peer, false, now);
-            shared.cancels.register(4, Arc::new(client))
+        c.node.query_wait_timeout = 2 * IDLE_LIMIT;
+        c.admin.as_mut().unwrap().password = password.map(|p| Secret::new(p.into()));
+        Arc::new(Shared::new(Arc::new(c), Fake).await.unwrap())
+    }
+
+    /// The client's end of a console, with its buffer.
+    struct Client(tokio::io::DuplexStream, BytesMut);
+
+    impl Client {
+        /// Connects and sends the startup packet. `RELOAD` takes longer than a session may be idle.
+        async fn new(shared: &Arc<Shared<Fake>>) -> Self {
+            let (mut near, far) = tokio::io::duplex(1024);
+            let reload = || async {
+                tokio::time::sleep(IDLE_LIMIT * 3 / 2).await;
+                Err(ConfigError::NoPools)
+            };
+            tokio::spawn(serve(far, None, shared.clone(), reload));
+            let body = b"\0\x03\0\0user\0arco\0\0";
+            let len = (body.len() as u32 + 4).to_be_bytes();
+            near.write_all(&[&len[..], body].concat()).await.unwrap();
+            Self(near, BytesMut::new())
+        }
+
+        async fn send(&mut self, tag: u8, payload: &[u8]) {
+            let mut out = BytesMut::new();
+            write_message(&mut out, tag, payload);
+            self.0.write_all(&out).await.unwrap();
+        }
+
+        async fn recv(&mut self) -> Message {
+            read_message(&mut self.0, &mut self.1).await.unwrap()
+        }
+
+        /// The tags up to and including `last`, and the message that was the last.
+        async fn until(&mut self, last: u8) -> (String, Message) {
+            let mut tags = String::new();
+            loop {
+                let m = self.recv().await;
+                tags.push(m.tag.into());
+                if m.tag == last {
+                    return (tags, m);
+                }
+            }
+        }
+
+        async fn is_closed(&mut self) -> bool {
+            read_message(&mut self.0, &mut self.1).await.is_err()
+        }
+    }
+
+    fn holds(m: &Message, text: &str) -> bool {
+        String::from_utf8_lossy(&m.payload).contains(text)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forgotten_session_is_closed() {
+        let shared = shared(None).await;
+        let mut c = Client::new(&shared).await;
+        c.until(b'Z').await;
+        // Each command starts the time again.
+        for _ in 0..3 {
+            tokio::time::sleep(IDLE_LIMIT - Duration::from_secs(1)).await;
+            c.send(b'Q', b"SHOW VERSION\0").await;
+            c.until(b'Z').await;
+        }
+        let since = tokio::time::Instant::now();
+        let told = tokio::time::timeout(2 * IDLE_LIMIT, c.until(b'E')).await;
+        let (_, m) = told.expect("closed");
+        assert_eq!(since.elapsed().as_secs(), IDLE_LIMIT.as_secs());
+        assert!(holds(&m, "FATAL") && holds(&m, "57P05") && holds(&m, IDLE));
+        assert!(c.is_closed().await);
+    }
+
+    /// Whoever waits for `PAUSE` or `RELOAD` is not idle, however long it takes; the time starts when it is done.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_waits_is_not_idle() {
+        let shared = shared(None).await;
+        let mut c = Client::new(&shared).await;
+        c.until(b'Z').await;
+        c.send(b'Q', b"RELOAD\0").await;
+        assert_eq!(c.until(b'Z').await.0, "EZ");
+
+        let pool = shared.registry.pools().remove(0);
+        let held = pool.checkout(Duration::from_secs(1)).await.unwrap();
+        c.send(b'Q', b"PAUSE\0").await;
+        tokio::time::sleep(IDLE_LIMIT * 3 / 2).await;
+        held.release();
+        assert_eq!(c.until(b'Z').await.0, "CZ");
+        tokio::time::sleep(IDLE_LIMIT - Duration::from_secs(1)).await;
+        c.send(b'Q', b"RESUME\0").await;
+        assert_eq!(c.until(b'Z').await.0, "CZ");
+    }
+
+    #[tokio::test]
+    async fn text_that_is_not_text_is_no_command() {
+        let shared = shared(None).await;
+        let mut c = Client::new(&shared).await;
+        c.until(b'Z').await;
+        for sql in [&b"SHOW POOLS\xff\0"[..], b"PAUSE \xc3\0", b"\xf0\x9f\0"] {
+            c.send(b'Q', sql).await;
+            let (tags, m) = c.until(b'E').await;
+            assert!(tags == "E" && holds(&m, "42601"), "{sql:?}: {m:?}");
+            assert_eq!(c.until(b'Z').await.0, "Z");
+        }
+        // What follows a NUL would be hidden from whoever reads the first part.
+        c.send(b'Q', b"SHOW POOLS\0PAUSE\0").await;
+        let (tags, m) = c.until(b'E').await;
+        assert!(tags == "E" && holds(&m, "FATAL") && holds(&m, "08P01"));
+        assert!(c.is_closed().await);
+        assert!(!shared.registry.pools()[0].is_paused());
+    }
+
+    /// The right proof of a password that a reload replaced since the exchange began.
+    #[tokio::test]
+    async fn a_password_replaced_during_the_login_is_refused() {
+        for replaced in [false, true] {
+            let shared = shared(Some("marker-old")).await;
+            let mut c = Client::new(&shared).await;
+            c.until(b'R').await;
+            let mut scram = crate::auth::ScramClient::new(&Secret::new("marker-old".into()));
+            let first = scram.client_first();
+            let mut initial = b"SCRAM-SHA-256\0".to_vec();
+            initial.extend_from_slice(&(first.len() as u32).to_be_bytes());
+            initial.extend_from_slice(&first);
+            c.send(b'p', &initial).await;
+            let (_, server_first) = c.until(b'R').await;
+            if replaced {
+                let mut new = Config::clone(&shared.config());
+                new.admin.as_mut().unwrap().password = Some(Secret::new("marker-new".into()));
+                shared.reload(new).await.unwrap();
+            }
+            let proof = scram.handle_server_first(&server_first.payload[4..]);
+            c.send(b'p', &proof.unwrap()).await;
+            let m = c.recv().await;
+            if replaced {
+                assert!(m.tag == b'E' && holds(&m, "28P01"), "{m:?}");
+                assert!(c.is_closed().await);
+            } else {
+                assert_eq!(m.tag, b'R');
+                c.until(b'Z').await;
+            }
+        }
+    }
+
+    /// 5,000 clients are listed to someone who reads one row and stops. Meanwhile clients come, go and are counted: what
+    /// a session needs is not held. On threads of their own, so that a lock that is held fails the test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_reader_holds_no_lock() {
+        let shared = shared(None).await;
+        let client = {
+            let shared = shared.clone();
+            move || {
+                let counters = shared.registry.pools()[0].counters().clone();
+                let peer = "127.0.0.1:9".parse().unwrap();
+                let now = tokio::time::Instant::now();
+                let client = stats::Client::new(counters, peer, false, now);
+                shared.cancels.register(4, Arc::new(client))
+            }
         };
         let clients: Vec<_> = (0..5000).map(|_| client()).collect();
 
-        let (mut near, far) = tokio::io::duplex(1024);
-        let no_reload = || async { Err(ConfigError::NoPools) };
-        let served = tokio::spawn(serve(far, None, shared.clone(), no_reload));
-        let body = b"\0\x03\0\0user\0arco\0\0";
-        let len = (body.len() as u32 + 4).to_be_bytes();
-        near.write_all(&[&len[..], body].concat()).await.unwrap();
-        let mut query = BytesMut::new();
-        write_message(&mut query, b'Q', b"SHOW CLIENTS\0");
-        near.write_all(&query).await.unwrap();
-        let mut buf = BytesMut::new();
-        while read_message(&mut near, &mut buf).await.unwrap().tag != b'D' {}
+        let mut c = Client::new(&shared).await;
+        c.until(b'Z').await;
+        c.send(b'Q', b"SHOW CLIENTS\0").await;
+        c.until(b'D').await;
 
-        let work = async {
+        let counted = shared.clone();
+        let work = tokio::task::spawn_blocking(move || {
             drop(client());
-            tokio::task::yield_now().await;
-            shared.snapshot().clients.len()
-        };
+            counted.snapshot().clients.len()
+        });
         let seen = tokio::time::timeout(Duration::from_secs(5), work).await;
-        assert_eq!(seen.expect("not blocked"), 5000);
-        assert!(!served.is_finished());
+        assert_eq!(seen.expect("not blocked").unwrap(), 5000);
         // The rows are those of the moment of the command.
         drop(clients);
-        let mut rows = 1;
-        loop {
-            match read_message(&mut near, &mut buf).await.unwrap().tag {
-                b'D' => rows += 1,
-                b'Z' => break,
-                _ => {}
-            }
-        }
-        assert_eq!(rows, 5000);
-        drop(near);
-        served.await.unwrap();
+        let (rest, _) = c.until(b'Z').await;
+        assert_eq!(rest.matches('D').count(), 4999);
     }
 }

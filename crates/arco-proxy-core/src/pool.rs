@@ -1601,6 +1601,12 @@ impl<C: Connector> Pool<C> {
     /// is removed serves nobody anyway: this then only waits for its connections. Does nothing until it is awaited; if
     /// it is dropped then, the pool stays paused.
     pub async fn pause(&self) {
+        self.begin_pause();
+        self.until_drained().await;
+    }
+
+    /// The first step of [`Self::pause`], which waits for nothing.
+    pub(crate) fn begin_pause(&self) {
         let evicted = self.with_books(|st, i, _| {
             if st.pools[i].paused {
                 return None;
@@ -1611,11 +1617,16 @@ impl<C: Connector> Pool<C> {
             evicted.extend(st.redistribute());
             Some(evicted)
         });
-        let retired = evicted.is_none();
         if let Some(Some(evicted)) = evicted {
             close_all::<C>(evicted);
             log::event(Level::Info, "pool_paused", &pool_fields(&self.key));
         }
+    }
+
+    /// The rest of [`Self::pause`]: waits until no connection of this (database, user) is open, or the pool is not
+    /// paused. By the time the caller goes on, it may have been resumed and paused again: see [`Self::is_drained`].
+    pub(crate) async fn until_drained(&self) {
+        let retired = self.is_retired();
         // One after the other: what is closed stays closed, as long as nobody resumes.
         let closed = async {
             for load in std::iter::once(&self.load).chain(&self.former) {
@@ -1632,6 +1643,15 @@ impl<C: Connector> Pool<C> {
             _ = closed => {}
             _ = resumed => {}
         }
+    }
+
+    /// Whether the pool serves nobody and no connection of this (database, user) is open, at this moment.
+    pub(crate) fn is_drained(&self) -> bool {
+        let retired = self.is_retired();
+        let load = *self.load.borrow();
+        (load.paused || retired)
+            && load.units == 0
+            && self.former.iter().all(|l| l.borrow().units == 0)
     }
 
     /// Ends a pause: the queue is served in order.

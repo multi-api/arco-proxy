@@ -143,7 +143,9 @@ pub struct ConfigDiff {
     pub changed: Vec<(PoolKey, PoolChange)>,
     pub node: NodeChange,
     /// Sections that changed and keep their old content until the process is restarted: `node.listen`, `node.tls` (the
-    /// certificate, its key, or whether there is one), `admin.listen` and `http.listen`.
+    /// certificate, its key, or whether there is one), `admin.listen` and `http.listen`. If something else changed in the
+    /// section of one of the last two, which is kept as well, that is named too: `admin.password`, `http.password`,
+    /// `http.status_page`.
     pub restart_required: Vec<&'static str>,
 }
 
@@ -171,6 +173,9 @@ const LISTEN: &str = "node.listen";
 const TLS: &str = "node.tls";
 const ADMIN_LISTEN: &str = "admin.listen";
 const HTTP_LISTEN: &str = "http.listen";
+const ADMIN_PASSWORD: &str = "admin.password";
+const HTTP_PASSWORD: &str = "http.password";
+const STATUS_PAGE: &str = "http.status_page";
 
 /// Never carries a password: the texts are built by the loader and name settings. Not the file or variable that a
 /// setting names either: someone may have written the password itself there.
@@ -458,20 +463,51 @@ impl Config {
         )
     }
 
+    fn admin_password(&self) -> Option<&Secret> {
+        self.admin.as_ref()?.password.as_ref()
+    }
+
+    fn http_password(&self) -> Option<&Secret> {
+        self.http.as_ref()?.password.as_ref()
+    }
+
+    fn status_page(&self) -> Option<bool> {
+        self.http.as_ref().map(|h| h.status_page)
+    }
+
     fn restart_required(&self, new: &Config) -> Vec<&'static str> {
         let same_tls = match (&self.node.client_tls, &new.node.client_tls) {
             (Some(a), Some(b)) => a.cert_pem == b.cert_pem && a.key_pem.same(&b.key_pem),
             (a, b) => a.is_none() && b.is_none(),
         };
-        let admin = |c: &Config| c.admin.as_ref().map(|a| a.listen.clone());
-        let http = |c: &Config| c.http.as_ref().map(|h| h.listen);
-        let sections = [
+        let listen = |c: &Config| {
+            let admin = c.admin.as_ref().map(|a| a.listen.clone());
+            (admin, c.http.as_ref().map(|h| h.listen))
+        };
+        let ((admin, http), (new_admin, new_http)) = (listen(self), listen(new));
+        let (admin_moved, http_moved) = (admin != new_admin, http != new_http);
+        // Whoever changes a password must learn that the old one stays. Only if there was a section and still is.
+        let admin_kept = admin_moved && admin.is_some() && new_admin.is_some();
+        let http_kept = http_moved && http.is_some() && new_http.is_some();
+        let same = same_password;
+        names_of([
             (LISTEN, self.node.listen != new.node.listen),
             (TLS, !same_tls),
-            (ADMIN_LISTEN, admin(self) != admin(new)),
-            (HTTP_LISTEN, http(self) != http(new)),
-        ];
-        names_of(sections)
+            (ADMIN_LISTEN, admin_moved),
+            (HTTP_LISTEN, http_moved),
+            (
+                ADMIN_PASSWORD,
+                admin_kept && !same(self.admin_password(), new.admin_password()),
+            ),
+            (
+                HTTP_PASSWORD,
+                http_kept && !same(self.http_password(), new.http_password()),
+            ),
+            (
+                STATUS_PAGE,
+                http_kept && self.status_page() != new.status_page(),
+            ),
+        ])
     }
 
     /// The settings that differ, without the sections that keep their old content.
@@ -479,17 +515,7 @@ impl Config {
         let (a, b) = (&self.node, &new.node);
         let live = |section, changed: bool| changed && !restart.contains(&section);
         let tls_required = |c: &Config| c.node.client_tls.as_ref().map(|t| t.required);
-        let password_changed = |old: Option<&Secret>, new: Option<&Secret>| match (old, new) {
-            (Some(old), Some(new)) => !old.same(new),
-            (old, new) => old.is_some() != new.is_some(),
-        };
-        fn admin(c: &Config) -> Option<&Secret> {
-            c.admin.as_ref()?.password.as_ref()
-        }
-        fn http(c: &Config) -> Option<&Secret> {
-            c.http.as_ref()?.password.as_ref()
-        }
-        let status_page = |c: &Config| c.http.as_ref().map(|h| h.status_page);
+        let same = same_password;
         let upstream_max = self.upstreams.iter().any(|(name, old)| {
             let new = new.upstreams.get(name);
             new.is_some_and(|new| new.upstream_max != old.upstream_max)
@@ -535,16 +561,22 @@ impl Config {
                 live(TLS, tls_required(self) != tls_required(new)),
             ),
             (
-                "admin.password",
-                live(ADMIN_LISTEN, password_changed(admin(self), admin(new))),
+                ADMIN_PASSWORD,
+                live(
+                    ADMIN_LISTEN,
+                    !same(self.admin_password(), new.admin_password()),
+                ),
             ),
             (
-                "http.password",
-                live(HTTP_LISTEN, password_changed(http(self), http(new))),
+                HTTP_PASSWORD,
+                live(
+                    HTTP_LISTEN,
+                    !same(self.http_password(), new.http_password()),
+                ),
             ),
             (
-                "http.status_page",
-                live(HTTP_LISTEN, status_page(self) != status_page(new)),
+                STATUS_PAGE,
+                live(HTTP_LISTEN, self.status_page() != new.status_page()),
             ),
         ]);
         let new_connections = names_of([(
@@ -578,6 +610,13 @@ impl Config {
             }
         }
         Arc::new(config)
+    }
+}
+
+fn same_password(a: Option<&Secret>, b: Option<&Secret>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same(b),
+        (a, b) => a.is_none() && b.is_none(),
     }
 }
 
@@ -1055,6 +1094,26 @@ mod tests {
         assert_eq!(kept.node.listen, old.node.listen);
         assert!(kept.node.client_tls.is_none() && kept.admin.is_none() && kept.http.is_none());
         assert_eq!(kept.node.max_clients, 7);
+
+        // What is kept with an address that both have is named: the old password stays in force.
+        let mut moved = new.clone();
+        moved.admin = admin(4);
+        moved.http = http(5);
+        let kept = ["admin.listen", "http.listen"];
+        assert_eq!(new.diff(&moved).restart_required, kept);
+        moved.admin.as_mut().unwrap().password = Some(Secret::new("marker-moved".into()));
+        moved.http.as_mut().unwrap().password = Some(Secret::new("marker-moved".into()));
+        moved.http.as_mut().unwrap().status_page = false;
+        let diff = new.diff(&moved);
+        let kept = [
+            "admin.listen",
+            "http.listen",
+            "admin.password",
+            "http.password",
+            "http.status_page",
+        ];
+        assert_eq!(diff.restart_required, kept);
+        assert!(diff.node.settings.is_empty());
 
         // Another key needs a restart; what does not concern the listeners takes effect.
         let mut newer = new.clone();
