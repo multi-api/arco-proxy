@@ -61,6 +61,12 @@ pub enum ServerError {
     Protocol(&'static str),
     /// A message of a reply announced more than `max_server_message`. Its body was not read.
     ReplyTooLarge,
+    /// The rows of a query of the proxy's own ([`ServerConn::rows`]) held more bytes than it allows. The reply was
+    /// read to its end: the connection stays usable.
+    QueryReplyTooLarge {
+        bytes: usize,
+        max_bytes: usize,
+    },
     /// The server answered with an ErrorResponse (after authentication). `sqlstate` is its code.
     Fatal {
         sqlstate: String,
@@ -79,6 +85,10 @@ impl fmt::Display for ServerError {
             Self::ReplyTooLarge => {
                 f.write_str("a message of the upstream exceeds max_server_message")
             }
+            Self::QueryReplyTooLarge { bytes, max_bytes } => write!(
+                f,
+                "the reply of an internal query was larger than allowed: {bytes} bytes, at most {max_bytes}"
+            ),
             Self::Fatal { sqlstate } => write!(f, "upstream server error {sqlstate}"),
             Self::Timeout => f.write_str("timed out connecting to the upstream server"),
         }
@@ -556,6 +566,49 @@ impl ServerConn {
     /// Runs `sql` as a simple query up to ReadyForQuery. If the server reports an error the connection is still read to
     /// ReadyForQuery (so it stays usable) and `Fatal { sqlstate }` is returned afterwards.
     pub async fn simple(&mut self, sql: &str) -> Result<(), ServerError> {
+        self.query(sql, |_| {}).await
+    }
+
+    /// Runs `sql`, a query of the proxy's own, as [`Self::simple`] does, and returns the rows of all its statements in
+    /// order: each value as the server wrote it, `None` for NULL. The values of all rows together may have
+    /// `max_bytes`. With more, as with an error of the server, what remains of the reply is read and discarded and the
+    /// error returned after ReadyForQuery.
+    pub async fn rows(
+        &mut self,
+        sql: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<Vec<Option<Bytes>>>, ServerError> {
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        let mut malformed = false;
+        self.query(sql, |payload| match data_row(payload) {
+            Some(row) => {
+                let size: usize = row.iter().flatten().map(Bytes::len).sum();
+                bytes = bytes.saturating_add(size);
+                if bytes <= max_bytes {
+                    rows.push(row);
+                } else {
+                    rows = Vec::new();
+                }
+            }
+            None => malformed = true,
+        })
+        .await?;
+        if malformed {
+            return Err(ServerError::Protocol("malformed DataRow"));
+        }
+        if bytes > max_bytes {
+            return Err(ServerError::QueryReplyTooLarge { bytes, max_bytes });
+        }
+        Ok(rows)
+    }
+
+    /// What [`Self::simple`] and [`Self::rows`] share. `data_row` is given the payload of every DataRow.
+    async fn query(
+        &mut self,
+        sql: &str,
+        mut data_row: impl FnMut(Bytes),
+    ) -> Result<(), ServerError> {
         if sql.as_bytes().contains(&0) {
             return Err(ServerError::Protocol("query contains a NUL byte"));
         }
@@ -570,6 +623,7 @@ impl ServerConn {
             let msg = self.recv().await?;
             match msg.tag {
                 b'Z' => break,
+                b'D' => data_row(msg.payload),
                 b'E' if failure.is_none() => failure = Some(parse_error(&msg.payload).0),
                 _ => {}
             }
@@ -579,6 +633,22 @@ impl ServerConn {
             None => Ok(()),
         }
     }
+}
+
+/// The values of a DataRow, `None` if it is not one.
+fn data_row(mut payload: Bytes) -> Option<Vec<Option<Bytes>>> {
+    let count = payload.try_get_u16().ok()?;
+    let mut row = Vec::new();
+    for _ in 0..count {
+        row.push(match payload.try_get_i32().ok()? {
+            -1 => None,
+            len => {
+                let len = usize::try_from(len).ok().filter(|&n| n <= payload.len())?;
+                Some(payload.split_to(len))
+            }
+        });
+    }
+    payload.is_empty().then_some(row)
 }
 
 #[cfg(test)]

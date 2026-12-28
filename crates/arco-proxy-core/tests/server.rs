@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use arco_proxy_core::Secret;
 use arco_proxy_core::config::{PoolConfig, PoolKey, Upstream, UpstreamTls};
 use arco_proxy_core::server::{ServerConn, ServerError};
+use bytes::Bytes;
 use test_support::{
     TEST_CA, TestPg, assert_upstream_encryption, create_tenant, create_tenant_md5, plain_pg,
     skipped, superuser_password, test_pg, test_pg_tls,
@@ -253,6 +254,131 @@ async fn connect_timeout_fires() {
         .expect_err("must time out");
     assert!(matches!(err, ServerError::Timeout), "got {err:?}");
     assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+/// A connection of a tenant of its own, made anew.
+async fn tenant_conn(pg: &TestPg, tenant: &str) -> ServerConn {
+    let pw = create_tenant(pg, tenant).await;
+    ServerConn::connect(&chosen(pg), &pool(tenant, tenant, &pw), &[], TIMEOUT)
+        .await
+        .expect("connect")
+}
+
+/// A row as [`ServerConn::rows`] gives it.
+fn row(values: &[Option<&'static str>]) -> Vec<Option<Bytes>> {
+    values.iter().map(|v| v.map(Bytes::from)).collect()
+}
+
+#[tokio::test]
+async fn rows_come_back() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t9_rows").await;
+    let got = conn
+        .rows("values ('one', null), ('', 'two')", 1000)
+        .await
+        .expect("rows");
+    assert_eq!(
+        got,
+        [row(&[Some("one"), None]), row(&[Some(""), Some("two")])]
+    );
+    // Several statements: the rows of all of them, in order. One that returns none adds none.
+    let got = conn
+        .rows(
+            "select 'a'; set application_name = 'x'; select 'b', 'c'",
+            1000,
+        )
+        .await
+        .expect("rows");
+    assert_eq!(got, [row(&[Some("a")]), row(&[Some("b"), Some("c")])]);
+    // What the server reports on the way is recorded, as with `simple`.
+    assert_eq!(conn.params["application_name"], "x");
+}
+
+#[tokio::test]
+async fn an_error_leaves_the_connection_usable() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t9_error").await;
+    let err = conn
+        .rows("select 1/0", 1000)
+        .await
+        .expect_err("division by zero");
+    assert!(
+        matches!(&err, ServerError::Fatal { sqlstate } if sqlstate == "22012"),
+        "got {err:?}"
+    );
+    let got = conn.rows("select 1", 1000).await.expect("still usable");
+    assert_eq!(got, [row(&[Some("1")])]);
+    assert_eq!(conn.tx_status(), b'I');
+}
+
+#[tokio::test]
+async fn too_many_bytes_is_an_error_after_the_end() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t9_bytes").await;
+    let err = conn
+        .rows("select repeat('x', 200000)", 1000)
+        .await
+        .expect_err("over the limit");
+    assert!(
+        matches!(
+            err,
+            ServerError::QueryReplyTooLarge {
+                bytes: 200_000,
+                max_bytes: 1000
+            }
+        ),
+        "got {err:?}"
+    );
+    let got = conn.rows("select 1", 1000).await.expect("still usable");
+    assert_eq!(got, [row(&[Some("1")])]);
+    assert_eq!(conn.tx_status(), b'I');
+
+    // The values of all rows count together, and only the values: exactly the limit is allowed, one more is not.
+    let sql = "values ('abc', null), ('de', '')";
+    assert_eq!(conn.rows(sql, 5).await.expect("just fits").len(), 2);
+    let err = conn.rows(sql, 4).await.expect_err("one too many");
+    assert!(
+        matches!(
+            err,
+            ServerError::QueryReplyTooLarge {
+                bytes: 5,
+                max_bytes: 4
+            }
+        ),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_error_does_not_show_the_statement() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t9_quiet").await;
+    // The server's message quotes the value.
+    let refused = conn
+        .rows("select 'sesame'::int", 1000)
+        .await
+        .expect_err("not a number");
+    let too_large = conn
+        .rows("select 'sesame'", 1)
+        .await
+        .expect_err("over the limit");
+    for err in [refused, too_large] {
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains("sesame"), "{text}");
+        assert!(!text.contains("select"), "{text}");
+    }
 }
 
 /// Over TLS: nothing left from the handshake makes a fresh or used connection look dead, and a killed one is seen.

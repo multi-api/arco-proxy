@@ -209,8 +209,10 @@ fn connect_reason(e: &ServerError) -> &'static str {
         }
         ServerError::Auth(m) if class_28(m).is_some() => "auth_rejected",
         ServerError::Auth(_) => "auth",
-        // The second cannot be: only a connection that is open has that limit.
-        ServerError::Protocol(_) | ServerError::ReplyTooLarge => "protocol",
+        // The last two cannot be: only a connection that is open has those limits.
+        ServerError::Protocol(_)
+        | ServerError::ReplyTooLarge
+        | ServerError::QueryReplyTooLarge { .. } => "protocol",
         ServerError::Fatal { .. } => "server_error",
         ServerError::Timeout => "timeout",
     }
@@ -263,7 +265,8 @@ fn connect_fields<'a>(
         ServerError::Fatal { .. }
         | ServerError::Tls(_)
         | ServerError::Timeout
-        | ServerError::ReplyTooLarge => {}
+        | ServerError::ReplyTooLarge
+        | ServerError::QueryReplyTooLarge { .. } => {}
     }
     fields
 }
