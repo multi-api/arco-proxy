@@ -525,7 +525,8 @@ async fn settings_come_back_as_they_were() {
         (r#"SET search_path = "$user", public"#, &["search_path"]),
         ("SET DateStyle = 'German, DMY'", &["datestyle"]),
         ("SET TimeZone = '<-08>+08'", &["timezone"]),
-        ("SET seq_page_cost = 1.10", &["seq_page_cost"]),
+        // Shown, and so kept, in six digits.
+        ("SET seq_page_cost = 1.23456789", &["seq_page_cost"]),
         ("SET app.tenant = 'two\nlines'", &["app.tenant"]),
         ("SET app.tenant = 'a\\b\\\\c'", &["app.tenant"]),
         ("SET statement_timeout = '90s'", &["statement_timeout"]),

@@ -20,6 +20,7 @@ use crate::stats::{ClientState, PoolSnapshot, ServerState, Snapshot};
 
 mod copy;
 mod counters;
+mod doubt;
 mod errors;
 mod login;
 mod memory;

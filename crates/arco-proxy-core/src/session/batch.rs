@@ -495,9 +495,6 @@ where
         }
         self.params
             .on_batch_reply(&msg, conn.session_mut(), &self.replies);
-        if msg.tag == b'Z' && conn.tx_status() == b'I' {
-            self.params.tell_restored(&mut self.out);
-        }
         let event = self.replies.on_server(
             &msg,
             &mut self.out,
@@ -543,6 +540,10 @@ where
                 let idle = conn.tx_status() == b'I';
                 self.answered();
                 if idle {
+                    // It was written last, and nothing more is owed: what is still to be told goes before it.
+                    let ready = self.out.split_off(self.out.len() - 5 - msg.payload.len());
+                    self.settle_params().await?;
+                    self.out.unsplit(ready);
                     self.release_and_flush().await?;
                 } else {
                     self.client.in_transaction();

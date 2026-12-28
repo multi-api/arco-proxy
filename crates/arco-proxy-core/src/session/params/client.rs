@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 
-use super::super::extended::{Replies, Request};
+use super::super::extended::{Replies, Request, query_text};
 use super::super::statements::{ClientStatements, split_cstr};
 use super::acts::Acts;
+use super::ask::answer;
 use super::classify::tracks;
 use super::startup::e_literal;
 use super::state::Touched;
@@ -14,6 +15,7 @@ use super::{
     ParamState, ServerSession, SetStmt, classify_bytes,
 };
 use crate::protocol::{Message, parameter_status, write_message};
+use crate::server::IN_HOT_STANDBY;
 
 /// What each `Execute` of a batch does, in order.
 pub(crate) struct Tags {
@@ -31,6 +33,9 @@ pub(crate) struct SessionParams {
     held: Vec<Held>,
     /// Bytes of names and values in `held`.
     held_bytes: usize,
+    /// The first of them is what a `DISCARD ALL` left, and nothing else ran since. It counted at once, and all that is not
+    /// known is what the server reported of it.
+    discarded: bool,
     /// There were too many of them: none counts.
     too_many: bool,
     /// An error was reported since the last ReadyForQuery.
@@ -42,6 +47,10 @@ pub(crate) struct SessionParams {
     /// The unnamed prepared statement of this transaction, classified. The next one may find another client's: a `SET` run
     /// from it then is one the proxy does not know.
     unnamed: Option<Arc<SetStmt>>,
+    /// The unnamed statement was prepared in this transaction.
+    unnamed_ours: bool,
+    /// One that was not was bound in this transaction: what it set may be another client's value.
+    foreign: bool,
     /// The portals of a `SET` or `RESET`, and the bytes of their names and statements. However many share a statement, each
     /// counts it.
     portals: HashMap<Vec<u8>, Arc<SetStmt>>,
@@ -55,12 +64,19 @@ pub(crate) struct SessionParams {
     mixed: bool,
     /// A parameter went back to what it was at login since the client was last outside a transaction.
     restored: bool,
-    /// A `SET datestyle` was committed whose whole value is not known yet.
-    half_datestyle: bool,
+    /// What this transaction made of the settings is not known. The connection is marked too.
+    doubt: bool,
+    /// A `SET` that the proxy cannot read ran in this transaction.
+    unreadable: bool,
     /// The names this transaction's statements may have set, run or not.
     touched: Touched,
     /// `client` as it was before this transaction first changed it.
     before: Option<ParamState>,
+    /// What the client had been told, before this transaction, of the parameters it was told anew since. `None` after a
+    /// `DISCARD ALL`: that is not what it goes back to.
+    told_before: Option<BTreeMap<String, String>>,
+    /// The same, once the record has gone back: the client is still to be told.
+    undone: BTreeMap<String, String>,
 }
 
 /// A tracked statement whose transaction has not ended.
@@ -87,11 +103,14 @@ impl SessionParams {
             startup,
             held: Vec::new(),
             held_bytes: 0,
+            discarded: false,
             too_many: false,
             failed: false,
             savepoint: false,
             query: None,
             unnamed: None,
+            unnamed_ours: false,
+            foreign: false,
             portals: HashMap::new(),
             portal_bytes: 0,
             acts: Acts::default(),
@@ -99,9 +118,12 @@ impl SessionParams {
             login: BTreeMap::new(),
             mixed: false,
             restored: false,
-            half_datestyle: false,
+            doubt: false,
+            unreadable: false,
             touched: Touched::default(),
             before: None,
+            told_before: Some(BTreeMap::new()),
+            undone: BTreeMap::new(),
         }
     }
 
@@ -132,18 +154,32 @@ impl SessionParams {
             Some((name, value)) if self.told.get(name).map(String::as_str) == Some(value) => {}
             // Not remembered, so it is told again if it is still so.
             Some((name, value)) if value.len() > MAX_PARAM_BYTES => {
+                self.keep_told(name);
                 self.told.remove(name);
                 out.extend_from_slice(&parameter_status(name, value));
             }
             Some((name, value)) => {
+                self.keep_told(name);
                 self.told.insert(name.to_string(), value.to_string());
                 out.extend_from_slice(&parameter_status(name, value));
             }
             // Not readable as text: passed on as it came. The client has to be told again whatever comes next.
             None => {
-                name.map(|name| self.told.remove(name));
+                if let Some(name) = name {
+                    self.keep_told(name);
+                    self.told.remove(name);
+                }
                 write_message(out, msg.tag, &msg.payload);
             }
+        }
+    }
+
+    /// The client is about to be told of `name` anew.
+    fn keep_told(&mut self, name: &str) {
+        if let (Some(before), Some(value)) = (&mut self.told_before, self.told.get(name))
+            && !before.contains_key(name)
+        {
+            before.insert(name.to_string(), value.clone());
         }
     }
 
@@ -166,9 +202,17 @@ impl SessionParams {
         }
     }
 
-    /// To be called at a ReadyForQuery outside a transaction, before it is written. `RESET` gives the server's default,
-    /// but the client's next statement runs with what it gave at login: it is told that now, in time to write it.
+    /// To be called at a ReadyForQuery outside a transaction, before it is written. The client is told what its next
+    /// statement will find where that is not what the connection has now, in time to write it: what it had before the
+    /// transaction, if its record went back to that; and what it gave at login, where `RESET` gives the server's default.
     pub(crate) fn tell_restored(&mut self, out: &mut BytesMut) {
+        for (name, value) in std::mem::take(&mut self.undone) {
+            // The role of the server is nothing a client changes.
+            if name != IN_HOT_STANDBY && self.told.get(&name) != Some(&value) {
+                out.extend_from_slice(&parameter_status(&name, &value));
+                self.told.insert(name, value);
+            }
+        }
         if !std::mem::take(&mut self.restored) {
             return;
         }
@@ -212,8 +256,6 @@ impl SessionParams {
 
     /// What to ask the server about: the names in the client's record before the transaction and now, and those of
     /// the statements bound or sent in it. `None` if they are more, or longer, than a record holds.
-    // Nothing asks yet: Task 12 of the plan does.
-    #[allow(dead_code)]
     pub(crate) fn names_in_question(&self) -> Option<BTreeSet<String>> {
         if self.touched.over {
             return None;
@@ -223,6 +265,86 @@ impl SessionParams {
         names.extend(records.flat_map(|r| r.0.keys().cloned()));
         let bytes: usize = names.iter().map(String::len).sum();
         (names.len() <= MAX_PARAMS && bytes <= MAX_PARAM_BYTES).then_some(names)
+    }
+
+    /// At the end of a transaction: `names` are those whose last reported value is not the one that goes with the record
+    /// of the connection. What a function gave a parameter the client has set is the client's.
+    pub(crate) fn compared(&mut self, names: &[String]) {
+        if !names.is_empty() {
+            let asked = self.names_in_question();
+            let has = |n: &String| {
+                asked
+                    .as_ref()
+                    .is_none_or(|a| a.contains(&n.to_ascii_lowercase()))
+            };
+            self.doubt |= names.iter().any(has);
+        }
+    }
+
+    /// At a ReadyForQuery `I`, after `settle` and the comparison with what the server reported: whether the record is to
+    /// be what the server says, because the proxy cannot be certain of it. Not if there is nothing to ask about, nor for
+    /// a `SET` alone that the proxy cannot read, whose name it does not know.
+    pub(crate) fn in_doubt(&self) -> bool {
+        let touched = self.touched.over || !self.touched.names.is_empty();
+        (self.doubt || (self.unreadable && touched))
+            && self.names_in_question().is_none_or(|n| !n.is_empty())
+    }
+
+    /// Whether what the server says is the client's. It may not be if the transaction ran an unnamed statement of an
+    /// earlier one, which can be another client's by now.
+    pub(crate) fn may_ask(&self) -> bool {
+        !self.foreign
+    }
+
+    /// What the client's record becomes by the server's answer about `names`, if it is one.
+    pub(crate) fn record_of(
+        &self,
+        names: &BTreeSet<String>,
+        rows: Vec<Vec<Option<Bytes>>>,
+    ) -> Option<ParamState> {
+        answer(names, rows, &self.startup).ok()
+    }
+
+    /// The server said what the settings are.
+    pub(crate) fn answered(&mut self, record: ParamState) {
+        self.client = record;
+        // Some may be the login's again.
+        self.restored = true;
+        self.transaction_over();
+    }
+
+    /// The record goes back to what it was before the transaction.
+    pub(crate) fn unanswered(&mut self) {
+        if let Some(before) = self.before.take() {
+            self.client = before;
+        }
+        self.undone = self.told_before.take().unwrap_or_default();
+        self.transaction_over();
+    }
+
+    /// The transaction is over, and its record is settled: what was kept to ask about it goes.
+    pub(crate) fn transaction_over(&mut self) {
+        self.touched = Touched::default();
+        self.before = None;
+        self.told_before = Some(BTreeMap::new());
+        self.doubt = false;
+        self.unreadable = false;
+        self.foreign = false;
+    }
+
+    /// What this transaction does to the settings is no longer known. The server is asked when it ends, and the
+    /// connection reset.
+    fn lose_track(&mut self, server: &mut ServerSession) {
+        server.mark_dirty();
+        self.doubt = true;
+    }
+
+    /// The same for the held changes, if there are any that did not count yet.
+    fn lose_held(&mut self, server: &mut ServerSession) {
+        if !self.held.is_empty() {
+            server.mark_dirty();
+            self.doubt |= self.held.len() > usize::from(self.discarded);
+        }
     }
 
     /// A simple Query is about to be relayed.
@@ -235,7 +357,9 @@ impl SessionParams {
 
     /// A server message relayed for a simple Query.
     pub(crate) fn on_query_reply(&mut self, msg: &Message, server: &mut ServerSession) {
-        let stmt = if sets(msg) { self.query.clone() } else { None };
+        // Of a query of several statements none is known, nor any name.
+        let unread = || SetStmt::Unreadable.record();
+        let stmt = sets(msg).then(|| self.query.clone().unwrap_or_else(unread));
         self.on_reply(msg, server, stmt);
     }
 
@@ -284,11 +408,13 @@ impl SessionParams {
                     self.mixed |= mixes;
                     begins = !mixes && set.is_none();
                     self.unnamed = set;
+                    self.unnamed_ours = true;
                     self.acts.unnamed = act;
                 }
                 Request::Bind { stmt, msg } => {
                     let (s, act) = if stmt.is_empty() {
                         self.mixed |= !tracks(self.unnamed.as_deref()) && !begins;
+                        self.foreign |= !self.unnamed_ours;
                         (self.unnamed.clone(), self.acts.unnamed)
                     } else {
                         let effect = parsed.get(&stmt[..]).copied();
@@ -325,6 +451,12 @@ impl SessionParams {
                     });
                     acts.push(self.acts.of(portal));
                     executes.push(set);
+                }
+                // It ends the batch. What it sets is not followed, but it can be asked about.
+                Request::Query(msg) => {
+                    if let Some(stmt) = classify_bytes(query_text(msg)) {
+                        self.touched.add(&stmt);
+                    }
                 }
                 _ => {}
             }
@@ -384,6 +516,7 @@ impl SessionParams {
     /// Hands out the held changes, and whether there were too many. There are none afterwards.
     fn take_held(&mut self) -> (Vec<Held>, bool) {
         self.held_bytes = 0;
+        self.discarded = false;
         let too_many = std::mem::take(&mut self.too_many);
         (std::mem::take(&mut self.held), too_many)
     }
@@ -394,17 +527,12 @@ impl SessionParams {
         self.failed = false;
         self.savepoint = false;
         self.unnamed = None;
+        self.unnamed_ours = false;
         self.forget_portals();
         self.mixed = false;
         self.restored = false;
-        self.half_datestyle = false;
-        self.forget_touched();
-    }
-
-    /// The transaction is over: what was kept to ask about it goes.
-    fn forget_touched(&mut self) {
-        self.touched = Touched::default();
-        self.before = None;
+        self.undone = BTreeMap::new();
+        self.transaction_over();
     }
 
     /// Changes the client's record, keeping what it was before its transaction's first change.
@@ -453,14 +581,14 @@ impl SessionParams {
     /// The held changes were rolled back. A `DISCARD ALL` counted at once, and what it left was not seen. With `mixed`
     /// something that ran since the last ReadyForQuery may have committed them first: a procedure can.
     fn roll_back(&mut self, server: &mut ServerSession) {
-        let committed = self.mixed && !self.held.is_empty();
-        if committed || self.held.iter().any(|h| *h.stmt == SetStmt::ResetAll) {
-            server.mark_dirty();
+        if self.mixed || self.held.iter().any(|h| *h.stmt == SetStmt::ResetAll) {
+            self.lose_held(server);
         }
         self.take_held();
     }
 
-    /// `stmt`: what the statement that a CommandComplete `SET`/`RESET` answers does (`None` if unknown).
+    /// `stmt`: what the statement that a CommandComplete `SET`/`RESET` answers does; `None` if it ran through a portal
+    /// that is not remembered.
     fn on_reply(&mut self, msg: &Message, server: &mut ServerSession, stmt: Option<Arc<SetStmt>>) {
         match msg.tag {
             b'C' => {
@@ -469,15 +597,21 @@ impl SessionParams {
                         Some(stmt) if *stmt == SetStmt::Local => {}
                         Some(stmt) if *stmt == SetStmt::TooMany => {
                             self.too_many = true;
+                            self.lose_track(server);
+                        }
+                        Some(stmt) if *stmt == SetStmt::Unreadable => {
+                            self.unreadable = true;
                             server.mark_dirty();
                         }
-                        Some(stmt) if *stmt != SetStmt::Unreadable => {
+                        Some(stmt) => {
                             if self.hold(stmt) {
                                 return;
                             }
-                            server.mark_dirty();
+                            self.lose_track(server);
                         }
-                        _ => server.mark_dirty(),
+                        // Nothing says that the value is the client's to keep.
+                        None if self.foreign => server.mark_dirty(),
+                        None => self.lose_track(server),
                     },
                     // Triggers put off until now may have run, and with `AND CHAIN` more may follow.
                     b"COMMIT" => {
@@ -486,38 +620,45 @@ impl SessionParams {
                     }
                     b"ROLLBACK" => {
                         // A ROLLBACK TO SAVEPOINT has the same tag and leaves the block open.
-                        if self.savepoint && !self.held.is_empty() {
-                            server.mark_dirty();
+                        if self.savepoint {
+                            self.lose_held(server);
                         }
                         self.roll_back(server);
                     }
                     b"SAVEPOINT" => self.savepoint = true,
                     b"PREPARE TRANSACTION" => {
-                        if !self.held.is_empty() {
-                            server.mark_dirty();
-                        }
+                        self.lose_held(server);
                         self.take_held();
                     }
                     b"DISCARD ALL" => {
-                        self.set_record(self.startup.clone());
+                        self.client = self.startup.clone();
                         self.restored = true;
-                        self.half_datestyle = false;
+                        // Whatever was in doubt is no more, and nothing of before comes back.
+                        self.before = None;
+                        self.told_before = None;
+                        self.doubt = false;
+                        self.unreadable = false;
                         server.state = ParamState::default();
                         server.dirty = false;
                         // For the values it leaves.
                         self.take_held();
                         self.hold(Arc::new(SetStmt::ResetAll));
+                        self.discarded = true;
                         return;
                     }
                     // It may have ended transactions, with the changes before it committed or rolled back.
-                    b"CALL" | b"DO" if !self.held.is_empty() => server.mark_dirty(),
+                    b"CALL" | b"DO" => self.lose_held(server),
                     b"BEGIN" | b"START TRANSACTION" => return,
                     _ => {}
                 }
                 self.mixed = true;
+                self.discarded = false;
             }
             // A portal that ran in part.
-            b's' => self.mixed = true,
+            b's' => {
+                self.mixed = true;
+                self.discarded = false;
+            }
             b'E' => self.failed = true,
             b'Z' => {
                 self.settle();
@@ -528,18 +669,10 @@ impl SessionParams {
                     } else {
                         self.commit(server);
                     }
-                    if std::mem::take(&mut self.half_datestyle)
-                        && self.client.get("datestyle").is_some()
-                        && let Some(whole) = self.told.get("DateStyle").and_then(|v| e_literal(v))
-                    {
-                        let mut next = self.client.clone();
-                        next.0.insert("datestyle".into(), whole);
-                        self.set_record(next);
-                    }
                     self.savepoint = false;
                     self.unnamed = None;
+                    self.unnamed_ours = false;
                     self.forget_portals();
-                    self.forget_touched();
                 }
                 self.failed = false;
                 self.mixed = false;
@@ -550,45 +683,28 @@ impl SessionParams {
 
     fn commit(&mut self, server: &mut ServerSession) {
         self.settle();
+        let discarded = self.discarded;
         let (held, too_many) = self.take_held();
         if too_many {
-            // Not some of them: the client goes on with what it had before the transaction, and is told what differs.
-            server.mark_dirty();
-            self.restored = true;
+            // Not some of them.
+            self.lose_track(server);
             return;
         }
-        for Held { stmt, gives } in held {
+        for (i, Held { stmt, gives }) in held.into_iter().enumerate() {
             let mut stmt = Arc::unwrap_or_clone(stmt);
-            // A `SET` may name one half of it; the record needs both.
+            // A `SET` may name one half of it; the record needs both. If they are not known the server is asked.
             if let SetStmt::Set { name, value } = &mut stmt
                 && name == "datestyle"
+                && let Gives::Seen(seen) = &gives
+                && let Some(whole) = seen.first().and_then(|(_, v)| e_literal(v))
             {
-                match &gives {
-                    Gives::Seen(seen) => {
-                        if let Some(whole) = seen.first().and_then(|(_, v)| e_literal(v)) {
-                            *value = whole;
-                        }
-                        self.half_datestyle = false;
-                    }
-                    // The connection is marked below; the client's value is known when all is reported.
-                    Gives::Open | Gives::Unknown => self.half_datestyle = true,
-                }
+                *value = whole;
             }
-            match &stmt {
-                SetStmt::Reset { name } => {
-                    self.restored = true;
-                    self.half_datestyle &= name != "datestyle";
-                }
-                SetStmt::ResetAll => {
-                    self.restored = true;
-                    self.half_datestyle = false;
-                }
-                _ => {}
-            }
+            self.restored |= matches!(stmt, SetStmt::Reset { .. } | SetStmt::ResetAll);
             let mut next = self.client.clone();
             next.apply_over(&stmt, &self.startup);
             if !next.within_limits() {
-                server.mark_dirty();
+                self.lose_track(server);
                 continue;
             }
             self.set_record(next);
@@ -600,8 +716,10 @@ impl SessionParams {
                         .extend(values.into_iter().map(|(k, v)| (k, Some(v))));
                 }
                 Gives::Open | Gives::Unknown => {
-                    if !self.reported_of(&stmt).is_empty() {
+                    if discarded && i == 0 {
                         server.mark_dirty();
+                    } else if !self.reported_of(&stmt).is_empty() {
+                        self.lose_track(server);
                     }
                 }
             }

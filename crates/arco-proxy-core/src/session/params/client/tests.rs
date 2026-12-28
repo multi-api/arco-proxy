@@ -47,11 +47,16 @@ fn arrives(m: &Message, srv: &mut ServerSession, reported: &mut BTreeMap<String,
     }
 }
 
-/// Feeds a simple Query `sql` and its replies.
+/// Feeds a simple Query `sql` and its replies. As with the session, what is kept of a transaction goes at its end, unless
+/// it is in doubt.
 fn run(p: &mut SessionParams, server: &mut ServerSession, sql: &str, replies: &[Message]) {
     p.start_query(sql.as_bytes());
     for m in replies {
         p.on_query_reply(m, server);
+    }
+    let idle = |m: &Message| m.tag == b'Z' && m.payload[..] == b"I"[..];
+    if replies.last().is_some_and(idle) && !p.in_doubt() {
+        p.transaction_over();
     }
 }
 
@@ -648,6 +653,9 @@ fn run_batch(
     status.iter().cloned().for_each(&mut answer);
     answer(rfq(b'I'));
     assert!(replies.is_empty());
+    if !p.in_doubt() {
+        p.transaction_over();
+    }
 }
 
 /// As with simple queries: not with the first of them, whose last word may have been a `RESET` that is not known.
@@ -672,7 +680,8 @@ fn too_many_changes_in_a_batch_are_unknown() {
             batch.push("reset x.a".into());
             p.relay_status(&status("Asia/Tokyo"), &mut BytesMut::new());
             run_batch(&mut p, &mut srv, named, &batch, &[]);
-            assert!(srv.is_dirty());
+            assert!(srv.is_dirty() && p.in_doubt());
+            p.unanswered();
             assert_eq!(p.client.get("x.a"), Some("0"), "named: {named}");
             assert_eq!(p.client.get("timezone"), Some("E'UTC'"));
             let mut told = BytesMut::new();
@@ -794,7 +803,8 @@ fn too_many_changes_in_a_transaction_are_unknown() {
         }
         assert!(p.held_bytes <= 2 * MAX_PARAM_BYTES && p.held.len() <= MAX_HELD);
         run(&mut p, &mut srv, "commit", &[cc("COMMIT"), rfq(b'I')]);
-        assert!(srv.is_dirty());
+        assert!(srv.is_dirty() && p.in_doubt());
+        p.unanswered();
         assert_eq!(p.client.get("x.a"), Some("0"));
         assert_eq!(p.client.get("timezone"), Some("E'UTC'"));
         let mut told = BytesMut::new();
@@ -1046,7 +1056,7 @@ fn names_end_with_the_transaction() {
         p.start_query(format!("reset x.p{i}").as_bytes());
     }
     assert_eq!(p.names_in_question(), None);
-    p.on_query_reply(&rfq(b'I'), &mut srv);
+    run(&mut p, &mut srv, "select 1", &[cc("SELECT 1"), rfq(b'I')]);
     assert!(asked(&p).is_empty());
 }
 
@@ -1077,10 +1087,242 @@ fn the_record_before_is_kept_until_the_end() {
 
     // `DISCARD ALL` counts at once.
     run(&mut p, &mut srv, "set x.b = 1", &[cc("SET"), rfq(b'I')]);
-    let before = p.client.clone();
+    run(&mut p, &mut srv, "begin", &[cc("BEGIN"), rfq(b'T')]);
+    run(&mut p, &mut srv, "reset x.b", &[cc("RESET"), rfq(b'T')]);
+    run(&mut p, &mut srv, "commit and chain", &chain);
+    assert!(p.before.is_some());
     run(&mut p, &mut srv, "discard all", &[cc("DISCARD ALL")]);
-    assert_eq!(p.before.as_ref(), Some(&before));
-    assert_eq!(asked(&p), ["x.b", "x.login"]);
+    assert!(p.before.is_none(), "that does not come back");
+    assert_eq!(asked(&p), ["x.b", "x.login"], "it was sent");
     p.forget_transaction();
-    assert!(p.before.is_none());
+    assert_eq!(asked(&p), ["x.login"]);
+}
+
+/// Every place where the proxy loses track is one where the server is asked, and no other is.
+#[test]
+fn what_is_in_doubt() {
+    let (idle, open) = (rfq(b'I'), rfq(b'T'));
+    let long = format!("set x.long = '{}'", "v".repeat(MAX_PARAM_BYTES - 4));
+    // Each statement with the tags of its replies, up to a ReadyForQuery.
+    type Step<'a> = (&'a str, &'a [&'a str]);
+    let begin: Step = ("begin", &["BEGIN"]);
+    let set: Step = ("set x.a = 1", &["SET"]);
+    let savepoint: Step = ("savepoint s", &["SAVEPOINT"]);
+    let back: Step = ("rollback to s", &["ROLLBACK"]);
+    let call: Step = ("call p()", &["CALL"]);
+    let unread: Step = ("/* c */ set x.b = 1", &["SET"]);
+    let commit: Step = ("commit", &["COMMIT"]);
+    let rollback: Step = ("rollback", &["ROLLBACK"]);
+    let cases: [(&str, &[Step], bool); 13] = [
+        ("commit", &[begin, set, commit], false),
+        ("rollback", &[begin, set, rollback], false),
+        (
+            "released",
+            &[begin, set, savepoint, ("release s", &["RELEASE"]), commit],
+            false,
+        ),
+        (
+            "chain",
+            &[begin, set, ("commit and chain", &["COMMIT"]), commit],
+            false,
+        ),
+        ("nothing set", &[begin, savepoint, back, commit], false),
+        ("called before", &[begin, call, set, commit], false),
+        ("back to", &[begin, set, savepoint, back, commit], true),
+        ("and all of it", &[begin, set, savepoint, rollback], true),
+        ("called after", &[begin, set, call, commit], true),
+        ("too long", &[begin, (&long, &["SET"]), commit], true),
+        // Nothing to ask about.
+        ("unreadable", &[begin, unread, commit], false),
+        (
+            "several in a query",
+            &[begin, ("set x.b = 1; set x.b = 2", &["SET", "SET"]), commit],
+            false,
+        ),
+        ("one that is not", &[begin, set, unread, commit], true),
+    ];
+    for (what, steps, doubt) in cases {
+        let mut p = SessionParams::new(ParamState::default());
+        let mut srv = ServerSession::default();
+        for (i, (sql, tags)) in steps.iter().enumerate() {
+            let mut replies: Vec<Message> = tags.iter().map(|t| cc(t)).collect();
+            let last = i + 1 == steps.len();
+            replies.push(if last { idle.clone() } else { open.clone() });
+            run(&mut p, &mut srv, sql, &replies);
+        }
+        assert_eq!(p.in_doubt(), doubt, "{what}");
+        assert!(srv.is_dirty() || !doubt, "{what}: the connection is reset");
+    }
+    // Through a portal that is not known. Its name is.
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    tag(&mut p, vec![parse_of("", "set x.a = 1"), bind_of("a", "")]);
+    p.on_batch_reply(&cc("SET"), &mut srv, &Replies::default());
+    assert!(p.in_doubt() && srv.is_dirty());
+    // Without a name there is nothing to ask.
+    let mut p = SessionParams::new(ParamState::default());
+    p.on_batch_reply(&cc("SET"), &mut srv, &Replies::default());
+    assert!(!p.in_doubt());
+}
+
+/// A reported value that is not the one of the record matters if the client has set the parameter.
+#[test]
+fn a_reported_value_that_differs_is_in_doubt() {
+    let mut p = SessionParams::new(state(&[("timezone", "E'UTC'")]));
+    p.compared(&[]);
+    assert!(!p.in_doubt());
+    p.compared(&["DateStyle".into()]);
+    assert!(!p.in_doubt(), "nobody set it");
+    p.compared(&["DateStyle".into(), "TimeZone".into()]);
+    assert!(p.in_doubt());
+    p.transaction_over();
+    assert!(!p.in_doubt());
+}
+
+/// A client told `TimeZone` anew in a transaction in doubt that has come to its end.
+fn doubtful(startup: &ParamState) -> (SessionParams, ServerSession) {
+    let mut p = SessionParams::new(startup.clone());
+    p.told_at_login(&pairs(&[("TimeZone", "UTC"), ("in_hot_standby", "on")]));
+    let mut srv = ServerSession::default();
+    let open = rfq(b'T');
+    run(&mut p, &mut srv, "set x.a = 1", &[cc("SET"), rfq(b'I')]);
+    run(&mut p, &mut srv, "begin", &[cc("BEGIN"), open.clone()]);
+    run(&mut p, &mut srv, "set x.a = 2", &[cc("SET"), open.clone()]);
+    for (name, value) in [
+        ("TimeZone", "Asia/Tokyo"),
+        ("TimeZone", "Europe/Rome"),
+        ("in_hot_standby", "off"),
+    ] {
+        let payload = format!("{name}\0{value}\0").into_bytes().into();
+        p.relay_status(&Message { tag: b'S', payload }, &mut BytesMut::new());
+    }
+    run(&mut p, &mut srv, "do x", &[cc("DO"), open.clone()]);
+    // It lasts through a failed block and a chain.
+    run(&mut p, &mut srv, "select 1/0", &[err(), rfq(b'E')]);
+    let chain = [cc("ROLLBACK"), open.clone()];
+    run(&mut p, &mut srv, "rollback and chain", &chain);
+    assert!(p.in_doubt());
+    run(&mut p, &mut srv, "set x.b = 2", &[cc("SET"), open]);
+    run(&mut p, &mut srv, "commit", &[cc("COMMIT"), rfq(b'I')]);
+    assert!(p.in_doubt());
+    assert_eq!(p.client.get("x.b"), Some("2"));
+    (p, srv)
+}
+
+#[test]
+fn doubt_lasts_until_the_transaction_is_settled() {
+    let told = |p: &mut SessionParams| {
+        let mut out = BytesMut::new();
+        p.tell_restored(&mut out);
+        out
+    };
+    let utc = parameter_status("TimeZone", "UTC");
+    let login = state(&[("timezone", "E'UTC'")]);
+    for startup in [&ParamState::default(), &login] {
+        let of_login = if startup.is_empty() { b"" } else { &utc[..] };
+        // As it was before all of it, and the client is told so, but not whether the server is a standby.
+        let (mut p, _) = doubtful(startup);
+        p.unanswered();
+        assert!(!p.in_doubt());
+        assert_eq!(p.client.get("x.a"), Some("1"));
+        assert_eq!(p.client.get("x.b"), None);
+        assert_eq!(told(&mut p), utc);
+        assert!(told(&mut p).is_empty(), "once");
+
+        // What the server says replaces all of it, and the client was told what is in force.
+        let (mut p, _) = doubtful(startup);
+        let said = state(&[("x.c", "3")]);
+        p.answered(said.clone());
+        assert!(!p.in_doubt());
+        assert_eq!(p.client, said);
+        assert!(told(&mut p).is_empty());
+
+        // The login's value comes back with the next transaction.
+        let (mut p, _) = doubtful(startup);
+        p.answered(startup.clone());
+        assert_eq!(told(&mut p)[..], *of_login);
+
+        // Nothing of before is left after a DISCARD ALL, and no doubt either.
+        let (mut p, mut srv) = doubtful(startup);
+        run(&mut p, &mut srv, "discard all", &[cc("DISCARD ALL")]);
+        assert!(!p.in_doubt() && !srv.is_dirty());
+        p.on_query_reply(&cc("DO"), &mut srv);
+        p.on_query_reply(&rfq(b'I'), &mut srv);
+        assert!(p.in_doubt());
+        p.unanswered();
+        assert_eq!(p.client, *startup);
+        assert_eq!(told(&mut p)[..], *of_login);
+    }
+}
+
+/// A simple Query that ends a batch, and a statement prepared in an earlier one.
+#[test]
+fn names_of_a_query_in_a_batch_and_of_a_stored_statement() {
+    use crate::session::extended::decode;
+    use crate::session::statements::{ParseBody, StatementKey};
+    let key = StatementKey::from_bytes([1; 32]);
+    let query = Message {
+        tag: b'Q',
+        payload: Bytes::from_static(b"set x.a = 1\0"),
+    };
+    let mut p = SessionParams::new(ParamState::default());
+    tag(&mut p, vec![query]);
+    assert_eq!(asked(&p), ["x.a"]);
+
+    let mut stored = ClientStatements::new();
+    let body = ParseBody::decode(&parse_of("s", "reset x.b").payload, &key, None);
+    stored.insert(b"s", body.unwrap().1);
+    let bind = decode(bind_of("", "s"), &key, None).unwrap();
+    p.tag_batch(&[bind], &stored);
+    assert_eq!(asked(&p), ["x.a", "x.b"]);
+}
+
+/// A `DISCARD ALL` counts at once, whatever comes with it: there is nothing to ask unless something can have set a value
+/// since.
+#[test]
+fn after_a_discard_all_only_what_followed_is_in_doubt() {
+    let login = state(&[("timezone", "E'UTC'"), ("x.a", "'1'")]);
+    for (tags, doubt) in [
+        (&["DISCARD ALL"][..], false),
+        (&["SELECT 1", "DISCARD ALL"], false),
+        (&["DISCARD ALL", "DISCARD ALL"], false),
+        (&["DISCARD ALL", "COMMIT"], false),
+        (&["DISCARD ALL", "ROLLBACK"], false),
+        (&["DISCARD ALL", "SELECT 1"], true),
+        (&["DISCARD ALL", "DO"], true),
+        (&["DISCARD ALL", "DO", "ROLLBACK"], true),
+    ] {
+        let mut p = SessionParams::new(login.clone());
+        p.told_at_login(&pairs(&[("TimeZone", "UTC")]));
+        let mut srv = ServerSession::default();
+        tag(&mut p, vec![parse_of("", "discard all"), bind_of("", "")]);
+        for t in tags {
+            p.on_batch_reply(&cc(t), &mut srv, &Replies::default());
+        }
+        p.on_batch_reply(&rfq(b'I'), &mut srv, &Replies::default());
+        assert_eq!(p.in_doubt(), doubt, "{tags:?}");
+        assert!(srv.is_dirty(), "{tags:?}: what was reported is not known");
+        assert_eq!(p.client, login);
+    }
+}
+
+/// The unnamed statement of an earlier transaction may be another client's: what it set is nothing to ask for.
+#[test]
+fn a_statement_of_another_client_is_not_asked_about() {
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    let parse = || parse_of("", "set x.a = 1");
+    tag(&mut p, vec![parse()]);
+    assert!(p.may_ask());
+    tag(&mut p, vec![bind_of("", "")]);
+    assert!(p.may_ask(), "its own");
+    p.on_batch_reply(&rfq(b'I'), &mut srv, &Replies::default());
+    p.transaction_over();
+    tag(&mut p, vec![bind_of("", "")]);
+    p.on_batch_reply(&cc("SET"), &mut srv, &Replies::default());
+    assert!(srv.is_dirty() && !p.in_doubt() && !p.may_ask());
+    p.on_batch_reply(&rfq(b'I'), &mut srv, &Replies::default());
+    p.transaction_over();
+    tag(&mut p, vec![parse(), bind_of("", "")]);
+    assert!(p.may_ask());
 }

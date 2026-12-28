@@ -347,9 +347,15 @@ impl ServerConn {
         &mut self.session
     }
 
+    /// See [`Self::set_max_message`].
+    pub(crate) fn max_message(&self) -> usize {
+        self.max_message
+    }
+
     /// Outside a transaction: marks the session parameters unless what the server last reported goes with their record.
-    pub(crate) fn compare_session(&mut self) {
-        self.session.compare(&self.params);
+    /// Returns the names of those that do not.
+    pub(crate) fn compare_session(&mut self) -> Vec<String> {
+        self.session.compare(&self.params)
     }
 
     /// Writes `out` to the server and flushes.

@@ -494,36 +494,39 @@ async fn transactions_during(
     xact_commits(admin, &env.name).await - before
 }
 
-/// Two clients with equal parameters (same text: values are compared as text, so the same value spelled
-/// differently would cost a replay) share the backend without any replay.
-///
-/// Three-try fallback: `xact_commit` is database-wide, and an autovacuum worker visiting the database can add a
-/// commit inside the window. The exact count is accepted on any one of three tries; a proxy that replays adds at
-/// least one transaction on every try, so it fails all three.
-#[tokio::test]
-async fn equal_state_costs_no_round_trip() {
-    let Some(env) = setup("equalstate").await else {
-        return;
-    };
-    // Autovacuum runs transactions in the database too; keep it off the tenant's table.
+/// A superuser on another database, and none of the tenant's autovacuum, which runs transactions in the database too. `None`
+/// before PostgreSQL 15: the measure needs `pg_stat_force_next_flush()`, since without it the statistics reach
+/// `pg_stat_database` late and in batches. What is tested does not depend on the server version.
+async fn counting(env: &Env) -> Option<Client> {
     admin_client(&env.pg, &env.name)
         .await
         .batch_execute("ALTER TABLE t SET (autovacuum_enabled = false)")
         .await
         .unwrap();
     let admin = admin_client(&env.pg, "postgres").await;
-    let version: i32 = first(&admin, "show server_version_num")
-        .await
-        .parse()
-        .unwrap();
-    if version < 150_000 {
-        // The measure needs pg_stat_force_next_flush(); before 15 the statistics reach pg_stat_database late and
-        // in batches. What is tested does not depend on the server version.
+    let version = first(&admin, "show server_version_num").await;
+    if version.parse::<i32>().unwrap() < 150_000 {
         skipped(&format!(
             "this measure needs PostgreSQL 15 or later (server_version_num {version})"
         ));
-        return;
+        return None;
     }
+    Some(admin)
+}
+
+/// Two clients with equal parameters (same text: values are compared as text, so the same value spelled
+/// differently would cost a replay) share the backend without any replay.
+///
+/// `xact_commit` is database-wide, and an autovacuum worker visiting the database can add a commit inside a window. So
+/// each of three windows must have the exact count, and all of it is done again, twice at most, if one has not.
+#[tokio::test]
+async fn equal_state_costs_no_round_trip() {
+    let Some(env) = setup("equalstate").await else {
+        return;
+    };
+    let Some(admin) = counting(&env).await else {
+        return;
+    };
     let a = env.client().await;
     let b = env.client().await;
     let c = env.client().await;
@@ -536,25 +539,24 @@ async fn equal_state_costs_no_round_trip() {
     c.batch_execute("set search_path to pg_catalog")
         .await
         .unwrap();
-    // The three-try fallback (see the doc comment).
-    let mut seen = Vec::new();
-    for _ in 0..3 {
-        let n = transactions_during(&env, &admin, &a, async || {
-            for _ in 0..5 {
-                a.simple_query("select 1").await.unwrap();
-                b.simple_query("select 1").await.unwrap();
-            }
-        })
-        .await;
-        seen.push(n);
-        if n == 11 {
-            break;
+    let mut runs = Vec::new();
+    while runs.len() < 3 && runs.last() != Some(&[11; 3]) {
+        let mut seen = [0; 3];
+        for n in &mut seen {
+            *n = transactions_during(&env, &admin, &a, async || {
+                for _ in 0..5 {
+                    a.simple_query("select 1").await.unwrap();
+                    b.simple_query("select 1").await.unwrap();
+                }
+            })
+            .await;
         }
+        runs.push(seen);
     }
     assert_eq!(
-        seen.last(),
-        Some(&11),
-        "10 statements and one flush, nothing else: {seen:?}"
+        runs.last(),
+        Some(&[11; 3]),
+        "10 statements and one flush, nothing else: {runs:?}"
     );
     // The measure sees replays: alternating with a client of another search_path costs one per switch.
     let n = transactions_during(&env, &admin, &a, async || {
@@ -565,6 +567,75 @@ async fn equal_state_costs_no_round_trip() {
     })
     .await;
     assert!(n >= 20, "replays are counted: {n}");
+}
+
+/// What a client costs when another takes over the server connection after each of its transactions, and it takes it back.
+/// The question runs at the end of the transaction in doubt, before that client's ReadyForQuery, and the reset right after
+/// it: the next one pays for neither, and finds nothing to undo.
+#[tokio::test]
+async fn what_the_next_client_pays() {
+    let Some(mut env) = setup("takeover").await else {
+        return;
+    };
+    let Some(admin) = counting(&env).await else {
+        return;
+    };
+    let doubt = [
+        "begin",
+        "set lock_timeout = 111",
+        "savepoint s",
+        "rollback to s",
+        "commit",
+    ];
+    // A list as a function takes it, which the client then has in another spelling.
+    let list = [
+        "begin",
+        "set search_path = a",
+        "savepoint s",
+        "rollback to s",
+        "select set_config('search_path', 'App,b', false)",
+        "commit",
+    ];
+    let one = ["select 1"];
+    // What runs once, then the one transaction of each round, and what is added to it.
+    let cases: [(&str, &[&str], &[&str], i64); 5] = [
+        ("nothing set", &[], &one, 0),
+        (
+            "set for the transaction",
+            &[],
+            &["begin", "set local lock_timeout = 111", "commit"],
+            0,
+        ),
+        // The next client's reset of it, and its replay.
+        ("set before", &["set lock_timeout = 111"], &one, 2),
+        ("a list of a function", &list, &one, 2),
+        // The question and the reset, and the replay.
+        ("in doubt", &doubt, &doubt, 3),
+    ];
+    for (what, before, round, added) in cases {
+        let expected = 10 * (2 + added) + 1;
+        let mut seen = Vec::new();
+        // As in `what_is_free_stays_free`.
+        while seen.len() < 3 && seen.last() != Some(&expected) {
+            env.proxy = pool_proxy(&env.pg, &env.name, &env.pw, "").await;
+            let (mut a, mut next) = (env.raw().await, env.raw().await);
+            for sql in before.iter().chain(round) {
+                assert!(!tags(&a.query(sql).await).contains('E'), "{sql}");
+            }
+            next.query(FLUSH).await;
+            let start = xact_commits(&admin, &env.name).await;
+            for _ in 0..10 {
+                for sql in round {
+                    a.query(sql).await;
+                }
+                next.query("select 1").await;
+            }
+            next.query(FLUSH).await;
+            seen.push(xact_commits(&admin, &env.name).await - start);
+        }
+        eprintln!("{what}: {seen:?} for {expected}");
+        assert_eq!(seen.last(), Some(&expected), "{what}: {seen:?}");
+    }
 }
 
 /// One round of a case: what a client sends, one group of frames for each ReadyForQuery.
@@ -580,7 +651,7 @@ fn extended(sql: &[&str]) -> Exchanges {
     sql.iter().map(|s| one_batch(&[s])).collect()
 }
 
-/// Transactions of ten rounds by `c`, counted as by [`transactions_during`], and the tags of all it was told. `c`
+/// Transactions of thirty rounds by `c`, counted as by [`transactions_during`], and the tags of all it was told. `c`
 /// flushes the statistics itself: only its own backend can, and another client would have other parameters. The
 /// first flush, outside the count, also takes off the server what the client before left there.
 async fn transactions_of_rounds(
@@ -592,7 +663,7 @@ async fn transactions_of_rounds(
     assert_eq!(tags(&c.query(FLUSH).await), "TDCZ");
     let before = xact_commits(admin, &env.name).await;
     let mut told = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..30 {
         for frames in round {
             told.push(tags(&c.exchange(frames).await));
         }
@@ -601,7 +672,7 @@ async fn transactions_of_rounds(
     (xact_commits(admin, &env.name).await - before, told)
 }
 
-/// What ten rounds cost in each of three tries, on a direct connection and through the proxy.
+/// What thirty rounds cost in each of three tries, on a direct connection and through the proxy.
 async fn three_tries(env: &Env, admin: &Client, round: &[Vec<Frame>]) -> ([i64; 3], [i64; 3]) {
     let (mut direct, mut proxied) = ([0; 3], [0; 3]);
     for (direct, proxied) in direct.iter_mut().zip(&mut proxied) {
@@ -629,24 +700,9 @@ async fn what_is_free_stays_free() {
     let Some(mut env) = setup("free").await else {
         return;
     };
-    // Autovacuum runs transactions in the database too; keep it off the tenant's table.
-    admin_client(&env.pg, &env.name)
-        .await
-        .batch_execute("ALTER TABLE t SET (autovacuum_enabled = false)")
-        .await
-        .unwrap();
-    let admin = admin_client(&env.pg, "postgres").await;
-    let version: i32 = first(&admin, "show server_version_num")
-        .await
-        .parse()
-        .unwrap();
-    if version < 150_000 {
-        // As in `equal_state_costs_no_round_trip`.
-        skipped(&format!(
-            "this measure needs PostgreSQL 15 or later (server_version_num {version})"
-        ));
+    let Some(admin) = counting(&env).await else {
         return;
-    }
+    };
 
     let mut cases: Vec<(String, Exchanges)> = Vec::new();
     for set in [
@@ -964,16 +1020,16 @@ const TO_UTC: &str = "select set_config('TimeZone', 'UTC', false)";
 const TO_TOKYO: &str = "set timezone = 'Asia/Tokyo'";
 const BACK_TO_TOKYO: &str = "select set_config('TimeZone', 'Asia/Tokyo', false)";
 
-/// One batch with more `SET`s than are remembered, and what undoes them at its end: the client goes on as before.
+/// One batch with more `SET`s than are remembered, and what undoes them at its end, along with what was set before.
 #[tokio::test]
 async fn a_batch_with_too_many_sets_leaves_the_client_as_it_was() {
     let Some(env) = setup("setmany").await else {
         return;
     };
     let mut c = env.raw().await;
-    c.query("set statement_timeout = 1234").await;
     for name in ["search_path", "statement_timeout"] {
-        let before = show(&mut c, name).await;
+        let default = show(&mut c, name).await;
+        c.query(&format!("set {name} = 1234")).await;
         let sets: Vec<_> = (0..1100).map(|i| format!("set {name} = {i}")).collect();
         let sets: Vec<_> = sets
             .iter()
@@ -985,7 +1041,7 @@ async fn a_batch_with_too_many_sets_leaves_the_client_as_it_was() {
         let reply = c.exchange(&one_batch(&sql)).await;
         assert!(tags(&reply).ends_with('Z') && !tags(&reply).contains('E'));
         let r = c.query(&format!("show {name}")).await;
-        assert_eq!(values(&r), [before], "{name}");
+        assert_eq!(values(&r), [default], "{name}");
     }
     // Many that end with their transaction take no room from one that does not.
     let locals: Vec<_> = (0..1100)
@@ -1362,11 +1418,8 @@ async fn a_set_committed_by_a_procedure_reaches_nobody_else() {
         return;
     };
     let (mut a, mut b) = (env.raw().await, env.raw().await);
-    for how in ["commit", "rollback"] {
-        let create =
-            format!("create procedure {how}s() language plpgsql as $$ begin {how}; end $$");
-        assert_eq!(tags(&a.query(&create).await), "CZ");
-    }
+    let create = "create procedure commits() language plpgsql as $$ begin commit; end $$";
+    assert_eq!(tags(&a.query(create).await), "CZ");
     // PostgreSQL 18 refuses the CALL there, and then all of it is rolled back.
     let batch = one_batch(&[
         "set statement_timeout = 4321",
@@ -1377,18 +1430,208 @@ async fn a_set_committed_by_a_procedure_reaches_nobody_else() {
     println!("the batch was answered {replies}");
     assert!(replies.contains('E'), "{replies}");
     assert_eq!(show(&mut b, "statement_timeout").await, "0");
+}
 
-    // The other way round the SET is undone without a word, but the client was told it had worked: it keeps it.
+/// The other way round the `SET` is undone without a word: the client has what a session of its own would have, though
+/// it was told that the `SET` had worked.
+#[tokio::test]
+async fn a_procedure_that_rolls_back_undoes_the_set() {
+    let Some(env) = setup("setundone").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    let create = "create procedure rollbacks() language plpgsql as $$ begin rollback; end $$";
+    assert_eq!(tags(&a.query(create).await), "CZ");
+    // PostgreSQL 18 refuses the CALL there, which undoes the SET too.
     let batch = one_batch(&["set statement_timeout = 4321", "call rollbacks()"]);
     let replies = tags(&a.exchange(&batch).await);
-    let kept = if replies.contains('E') { "0" } else { "4321ms" };
-    assert_eq!(show(&mut a, "statement_timeout").await, kept, "{replies}");
+    println!("the batch was answered {replies}");
+    assert_eq!(show(&mut a, "statement_timeout").await, "0", "{replies}");
     assert_eq!(show(&mut b, "statement_timeout").await, "0");
+}
+
+/// More portals than the proxy remembers, and what undoes them all at the end.
+#[tokio::test]
+async fn sets_through_many_portals_keep_their_reset() {
+    let Some(env) = setup("setportals").await else {
+        return;
+    };
+    let own = [("statement_timeout", "71234")];
+    let mut a = env.raw_with(&own).await.expect("log in");
+    let mut b = env.raw().await;
+    let before = show(&mut a, "statement_timeout").await;
+    assert_eq!(before, "71234ms");
+    let mut frames = Vec::new();
+    let sets = (0..1100).map(|i| format!("set statement_timeout = {}", 60_000 + i));
+    for (i, sql) in sets.chain(["reset statement_timeout".into()]).enumerate() {
+        let portal = format!("p{i}");
+        frames.extend([
+            parse("", &sql, &[]),
+            bind(&portal, "", &[]),
+            execute(&portal, 0),
+        ]);
+    }
+    frames.push(sync());
+    let reply = tags(&a.exchange(&frames).await);
+    assert_eq!(reply, format!("{}Z", "12C".repeat(1101)));
+    assert_eq!(show(&mut a, "statement_timeout").await, before);
+    assert_eq!(show(&mut b, "statement_timeout").await, "0");
+}
+
+#[tokio::test]
+async fn a_rolled_back_savepoint_keeps_what_was_before_it() {
+    let Some(env) = setup("setsavepoint").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    // `lock_timeout` rather than `statement_timeout`, which would bound the proxy's question as well.
+    for sql in [
+        "begin",
+        "set lock_timeout = 111",
+        "savepoint s",
+        "set lock_timeout = 222",
+        "rollback to s",
+        "commit",
+    ] {
+        assert_eq!(tags(&a.query(sql).await), "CZ", "{sql}");
+    }
+    assert_eq!(show(&mut a, "lock_timeout").await, "111ms");
+    assert_eq!(show(&mut b, "lock_timeout").await, "0");
+}
+
+/// The client is told as in a session of its own, and what it was told stays true.
+#[tokio::test]
+async fn a_function_changes_a_reported_setting_of_the_client() {
+    let Some(env) = setup("setadopted").await else {
+        return;
+    };
+    let mut b = env.raw().await;
+    let login = [("TimeZone", "Asia/Tokyo")];
+    for given in [&[][..], &login] {
+        let mut a = env.raw_with(given).await.expect("log in");
+        if given.is_empty() {
+            a.query(TO_TOKYO).await;
+        }
+        let mut told = Told::of(&a);
+        let reply = a.query(TO_ROME).await;
+        told.absorb(&reply);
+        assert_eq!(tags(&reply), "TDCSZ", "told before ReadyForQuery");
+        assert_eq!(told.get("TimeZone"), "Europe/Rome");
+        assert_eq!(show(&mut b, "timezone").await, "UTC");
+        assert_eq!(show(&mut a, "timezone").await, "Europe/Rome");
+        // It is the client's own from now on: `RESET` undoes it.
+        a.query("reset timezone").await;
+        let now = first_value(&mut a, "timezone").await;
+        let back = given.first().map_or("UTC", |(_, value)| value);
+        assert_eq!(now, back);
+    }
+}
+
+/// Whatever a function set, only names that the client has set itself become its own, and nobody else gets them.
+#[tokio::test]
+async fn a_function_sets_a_name_nobody_touched() {
+    let Some(env) = setup("setforeign").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    a.query("set lock_timeout = 111").await;
+    a.query(TO_ROME).await;
+    assert_eq!(first_value(&mut a, "timezone").await, "UTC");
+    assert_eq!(show(&mut a, "lock_timeout").await, "111ms");
+    // The same where the server is asked for another reason.
+    for sql in [
+        "begin",
+        "set lock_timeout = 222",
+        "savepoint s",
+        "rollback to s",
+        TO_ROME,
+        "select set_config('statement_timeout', '60001', false)",
+        "commit",
+    ] {
+        assert!(!tags(&a.query(sql).await).contains('E'), "{sql}");
+    }
+    assert_eq!(first_value(&mut b, "timezone").await, "UTC");
+    assert_eq!(show(&mut b, "statement_timeout").await, "0");
+    assert_eq!(first_value(&mut a, "timezone").await, "UTC");
+    assert_eq!(show(&mut a, "statement_timeout").await, "0");
+    assert_eq!(show(&mut a, "lock_timeout").await, "222ms");
+}
+
+/// Where the server does not say what the settings are, the client goes on with those it had before the transaction. The
+/// connection is reset, not closed, and nobody hears of it.
+#[tokio::test]
+async fn without_an_answer_the_client_has_what_it_had_before() {
+    let big = format!("set app.big = '{}'", "x".repeat(40_000));
+    let cases = [
+        // An alias of `work_mem`: it can be set, but `pg_settings` does not have it.
+        ("setalias", "", "set sort_mem = '2MB'", "select 1"),
+        // Refused, but asked about: the role may not read it either.
+        (
+            "setsecret",
+            "",
+            "select 1",
+            "set dynamic_library_path = 'x'",
+        ),
+        // Two digits for each byte do not fit in a message, which would cost the connection.
+        ("setbig", "max_server_message = \"64KiB\"", &big, "select 1"),
+    ];
+    for (test, node, before, after) in cases {
+        let Some(env) = setup_with(test, node).await else {
+            return;
+        };
+        let (mut a, mut b) = (env.raw().await, env.raw().await);
+        a.query("set lock_timeout = 111").await;
+        let pid = values(&a.query("select pg_backend_pid()").await);
+        for sql in [
+            "begin",
+            "set lock_timeout = 222",
+            before,
+            "savepoint s",
+            after,
+            "rollback to s",
+        ] {
+            a.query(sql).await;
+        }
+        assert_eq!(tags(&a.query("commit").await), "CZ", "{test}");
+        assert_eq!(show(&mut a, "lock_timeout").await, "111ms", "{test}");
+        for name in ["lock_timeout", "work_mem"] {
+            let default = if name == "work_mem" { "4MB" } else { "0" };
+            assert_eq!(show(&mut b, name).await, default, "{test}");
+        }
+        let after = values(&b.query("select pg_backend_pid()").await);
+        assert_eq!(after, pid, "{test}: the same connection");
+    }
+}
+
+/// `RESET` gives the server's default, and the login's value comes back with the client's next transaction. A custom name
+/// has no default: the server says that it is empty, and that is all the proxy knows of it then.
+#[tokio::test]
+async fn a_reset_of_a_login_value_in_doubt() {
+    let Some(env) = setup("setlogin").await else {
+        return;
+    };
+    let login = [("TimeZone", "Asia/Tokyo"), ("app.tenant", "login")];
+    let mut a = env.raw_with(&login).await.expect("log in");
+    let mut told = Told::of(&a);
+    for sql in [
+        "begin",
+        "reset timezone",
+        "reset app.tenant",
+        "savepoint s",
+        "rollback to s",
+        "commit",
+    ] {
+        told.absorb(&a.query(sql).await);
+    }
+    assert_eq!(told.get("TimeZone"), "Asia/Tokyo", "before it is used");
+    assert_eq!(told.show(&mut a, "TimeZone").await, "Asia/Tokyo");
+    assert_eq!(show(&mut a, "app.tenant").await, "");
 }
 
 /// The parameters of the random test: one PostgreSQL reports, two it does not (`search_path` is reported from
 /// PostgreSQL 18 on), and a custom one.
 const NAMES: [&str; 4] = ["TimeZone", "statement_timeout", "search_path", "app.tenant"];
+const PATH: usize = 2;
 const TENANT: usize = 3;
 
 /// Values of each of [`NAMES`]: as written after `SET name = `, and as the argument of `set_config()`.
@@ -1446,6 +1689,8 @@ impl Forms {
 #[derive(Clone, Copy, PartialEq)]
 enum Does {
     Nothing,
+    /// A value for the transaction only.
+    Local(usize),
     /// A `SET` or `RESET` for the session, written as the proxy reads them.
     Set(usize, usize),
     Reset(usize),
@@ -1474,10 +1719,15 @@ fn stmt(sql: impl Into<String>, does: Does) -> Stmt {
     }
 }
 
-/// Whether `SHOW` of [`NAMES`]`[p]` says the same: PostgreSQL itself cannot tell an empty custom value from none.
+/// Whether `SHOW` of [`NAMES`]`[p]` says the same: PostgreSQL itself cannot tell an empty custom value from none. And a
+/// list of no schema that a function gave is set for the client as a list of one empty name, which finds as much.
 fn same(p: usize, a: &str, b: &str) -> bool {
-    let none = |v: &str| v.is_empty() || v == UNKNOWN;
-    a == b || (p == TENANT && none(a) && none(b))
+    let none = |v: &str| match p {
+        TENANT => v.is_empty() || v == UNKNOWN,
+        PATH => v.is_empty() || v == "\"\"",
+        _ => false,
+    };
+    a == b || (none(a) && none(b))
 }
 
 /// What happened in a round, for one difference between the client and its reference. Only what the reference ran
@@ -1499,129 +1749,225 @@ struct History {
     base: [String; 4],
     /// The value at the start of the round.
     start: [String; 4],
-    /// Before the round the reference had no value of its own for it. Asked only when a function sets one that is
-    /// reported.
-    unset: [bool; 4],
-    /// The values that `SET` and `RESET` gave in the round, as `SHOW` puts them.
+    /// What was given in the round, and as it was when the transaction in hand began.
+    given: Given,
+    begun: Given,
+    /// How many of the values of functions, and of `SET`s the proxy cannot read, are of earlier transactions: a value that
+    /// the client lost then does not come back.
+    lost: [(usize, usize); 4],
+    /// Of this transaction: a `SET` or `RESET` whose end has not come, those of each parameter whether undone or not, and a
+    /// savepoint.
+    held: bool,
+    touched: [bool; 4],
+    savepoint: bool,
+    /// The proxy is certain to ask the server when it ends, or at least to reset the connection.
+    asks: bool,
+    resets: bool,
+}
+
+/// Values as `SHOW` puts them. What a transaction gave goes when it is rolled back, but not what a `ROLLBACK TO` undoes.
+#[derive(Clone, Default)]
+struct Given {
+    /// By `SET` and `RESET`.
     written: [Vec<String>; 4],
     reset: [bool; 4],
-    /// The values that functions and `DO` blocks gave, and `SET`s the proxy cannot read.
+    /// There was a `SET LOCAL` of it.
+    local: [bool; 4],
+    /// The client has a value of its own, which it set.
+    own: [bool; 4],
+    /// By functions and `DO` blocks, and by `SET`s the proxy cannot read.
     by_function: [Vec<String>; 4],
     unreadable: [Vec<String>; 4],
-    savepoint: bool,
-    rolled_back_to: bool,
-    ends_itself: bool,
-    /// More `SET`s, or more bytes of values, than the proxy holds for a transaction.
-    bound: bool,
+    /// Those of functions that may still be on the server connection.
+    left: [Vec<String>; 4],
 }
 
 impl History {
     fn note(&mut self, does: Does, forms: &Forms) {
+        let given = &mut self.given;
         match does {
             Does::Nothing => {}
-            Does::Set(p, v) => self.written[p].push(forms.set[p][v].clone()),
-            Does::Reset(p) => {
-                self.reset[p] = true;
-                self.written[p].push(self.base[p].clone());
+            Does::Local(p) => given.local[p] = true,
+            Does::Set(p, v) => {
+                given.written[p].push(forms.set[p][v].clone());
+                given.own[p] = true;
+                self.touched[p] = true;
+                self.held = true;
             }
-            Does::ResetAll => (0..4).for_each(|p| self.note(Does::Reset(p), forms)),
-            Does::Called(p, v) => self.by_function[p].push(forms.called[p][v].clone()),
-            Does::Done(p, v) => self.by_function[p].push(forms.set[p][v].clone()),
-            Does::Unreadable(p, v) => self.unreadable[p].push(forms.set[p][v].clone()),
-            Does::Ends => self.ends_itself = true,
+            Does::Reset(p) => {
+                given.reset[p] = true;
+                given.own[p] = false;
+                given.written[p].push(self.base[p].clone());
+                self.touched[p] = true;
+                self.held = true;
+            }
+            Does::ResetAll => {
+                // It names none of them.
+                let touched = self.touched;
+                (0..4).for_each(|p| self.note(Does::Reset(p), forms));
+                self.touched = touched;
+            }
+            Does::Called(p, v) => given.by_function(p, &forms.called[p][v]),
+            Does::Done(p, v) => {
+                given.by_function(p, &forms.set[p][v]);
+                // It might have ended a transaction.
+                self.asks |= self.held;
+            }
+            Does::Unreadable(p, v) => {
+                given.unreadable[p].push(forms.set[p][v].clone());
+                self.resets = true;
+            }
+            Does::Ends => {
+                self.asks |= self.held;
+                // What came before it was committed, or may have been.
+                self.begun = given.clone();
+            }
             Does::Savepoint => self.savepoint = true,
-            Does::RollbackTo => self.rolled_back_to |= self.savepoint,
+            Does::RollbackTo => {
+                self.asks |= self.held && self.savepoint;
+                self.held = false;
+            }
         }
     }
 
     /// One query of several statements: the proxy reads none of the `SET`s in it.
     fn note_joined(&mut self, does: Does, forms: &Forms) {
         match does {
-            Does::Set(p, v) => self.unreadable[p].push(forms.set[p][v].clone()),
+            Does::Set(p, v) => self.note(Does::Unreadable(p, v), forms),
             Does::Reset(p) => {
-                self.reset[p] = true;
-                self.unreadable[p].push(self.base[p].clone());
+                self.given.reset[p] = true;
+                self.given.unreadable[p].push(self.base[p].clone());
+                self.resets = true;
             }
             Does::ResetAll => (0..4).for_each(|p| self.note_joined(Does::Reset(p), forms)),
             other => self.note(other, forms),
         }
     }
 
-    /// Notes the first `run` of `statements`: those that were answered.
+    /// Notes those of `statements` that were answered as done, and the end of each transaction. `joined`: they were one
+    /// query.
     fn ran<'a>(
         &mut self,
         statements: impl IntoIterator<Item = &'a Stmt>,
-        run: usize,
+        joined: bool,
+        replies: &[Message],
         forms: &Forms,
     ) {
-        for s in statements.into_iter().take(run) {
-            self.note(s.does, forms);
+        for (s, tag) in statements.into_iter().zip(done(replies)) {
+            match tag {
+                // Also of a `COMMIT` after an error.
+                b"ROLLBACK" if s.does != Does::RollbackTo => {
+                    self.given = self.begun.clone();
+                    self.held = false;
+                }
+                b"COMMIT" => {
+                    self.begun = self.given.clone();
+                    self.held = false;
+                }
+                b"DISCARD ALL" => {
+                    self.note(s.does, forms);
+                    // Clean, and there is nothing to ask about. It is never undone.
+                    self.given.left = Default::default();
+                    self.begun = self.given.clone();
+                    (self.asks, self.resets, self.held) = (false, false, false);
+                }
+                _ if joined => self.note_joined(s.does, forms),
+                _ => self.note(s.does, forms),
+            }
         }
+        if replies.last().is_some_and(|m| m.payload[..] == b"I"[..]) {
+            self.over(replies.iter().any(|m| m.tag == b'E'));
+        }
+    }
+
+    /// The server is outside a transaction, and the connection goes back. An implicit transaction with an error in it is
+    /// rolled back.
+    fn over(&mut self, failed: bool) {
+        if failed {
+            self.given = self.begun.clone();
+        }
+        self.asks |= self.resets && self.touched.contains(&true);
+        if self.asks {
+            // Whatever gave it, the client has the value that a parameter it named has.
+            for p in (0..4).filter(|p| self.touched[*p]) {
+                self.given.by_function[p].truncate(self.lost[p].0);
+                self.given.unreadable[p].truncate(self.lost[p].1);
+            }
+        }
+        // What is reported of a parameter that the client gave at login, or has set, tells of a function.
+        for p in (0..4).filter(|p| self.reported[*p]) {
+            if self.login[p] || self.touched[p] || self.given.own[p] {
+                self.given.by_function[p].truncate(self.lost[p].0);
+            }
+        }
+        for (p, lost) in self.lost.iter_mut().enumerate() {
+            *lost = (
+                self.given.by_function[p].len(),
+                self.given.unreadable[p].len(),
+            );
+        }
+        if self.asks || self.resets {
+            self.given.left = Default::default();
+        }
+        self.begun = self.given.clone();
+        self.touched = [false; 4];
+        (self.held, self.savepoint) = (false, false);
+        (self.asks, self.resets) = (false, false);
+    }
+}
+
+impl Given {
+    fn by_function(&mut self, p: usize, value: &str) {
+        self.by_function[p].push(value.into());
+        self.left[p].push(value.into());
     }
 }
 
 const EMPTY_CUSTOM: &str = "the empty custom value";
 
 /// The only differences from a session of its own that a client of the proxy may show, each with its reason. Each
-/// says which value the client may show instead of the reference's.
+/// says which value the client may show instead of the reference's. All are permanent: section 5.2 of the design leaves
+/// them as they are.
 fn accepted(name: &str, history: &History) -> Option<&'static str> {
     let p = NAMES.iter().position(|n| *n == name).expect("a name");
     let [mine, theirs] = [&history.shown[0], &history.shown[1]];
+    let given = &history.given;
     let is = |values: &[String], v: &str| values.iter().any(|x| same(p, x, v));
     // What the proxy may still have for the client: the value before the round, or one that a `SET` or `RESET` of it
     // gave.
-    let before = same(p, &history.start[p], mine) || is(&history.written[p], mine);
+    let before = same(p, &history.start[p], mine) || is(&given.written[p], mine);
     // The reference has what a function gave, and the proxy does not.
-    let without_function = is(&history.by_function[p], theirs) && before;
+    let without_function = is(&given.by_function[p], theirs) && before;
 
-    // Permanent: what section 5.2 of the design leaves as it is.
     if !history.reported[p] {
         if without_function {
             return Some("an unreported parameter set by a function");
         }
         // What a function gave the client that went away is still on the server connection.
-        if history.fresh && is(&history.by_function[p], mine) && same(p, theirs, &history.base[p]) {
+        if history.fresh && is(&given.left[p], mine) && same(p, theirs, &history.base[p]) {
             return Some("an unreported parameter set by a function");
         }
     }
-    if history.in_transaction
+    // It lasts if the server is asked: of a custom name it says that it is empty, and of another, after a `SET LOCAL`, that
+    // the value is one of the session.
+    let lasts = given.local[p] || (p == TENANT && mine.is_empty());
+    if (history.in_transaction || lasts)
         && history.login[p]
-        && history.reset[p]
+        && given.reset[p]
         && same(p, mine, &history.default[p])
         && same(p, theirs, &history.base[p])
     {
         return Some("RESET of a login value, inside the transaction that resets it");
     }
-    if is(&history.unreadable[p], theirs) && before {
+    if is(&given.unreadable[p], theirs) && before {
         return Some("a SET the proxy cannot read");
     }
-    if p == TENANT && same(p, mine, theirs) {
+    // Some client has set it on the server connection, which knows the name from then on.
+    if p == TENANT && mine.is_empty() && theirs == UNKNOWN {
         return Some(EMPTY_CUSTOM);
     }
-    if history.reported[p]
-        && history.unset[p]
-        && !history.login[p]
-        && history.written[p].is_empty()
-        && same(p, mine, &history.default[p])
-        && is(&history.by_function[p], theirs)
-    {
-        return Some("a function set a name nobody set, which is never adopted");
-    }
-
-    // UNTIL_ASKED: what only the attribution of statements one by one gets wrong. It goes when the proxy asks the
-    // server. In each the proxy has a value from before.
-    let lost = before && !history.written[p].is_empty();
-    if history.rolled_back_to && lost {
-        return Some("UNTIL_ASKED: ROLLBACK TO SAVEPOINT drops every SET of the block");
-    }
-    if history.ends_itself && lost {
-        return Some("UNTIL_ASKED: a CALL or DO ended a transaction with a SET in it");
-    }
-    if history.bound && lost {
-        return Some("UNTIL_ASKED: more SETs or bytes than are held for a transaction");
-    }
     if history.reported[p] && without_function {
-        return Some("UNTIL_ASKED: a function set a reported parameter the client had set");
+        return Some("a function set a name nobody set, which is never adopted");
     }
     None
 }
@@ -1676,7 +2022,14 @@ impl Pair {
     async fn exchange(&mut self, frames: &[Frame]) -> Vec<Message> {
         let mine = self.proxied.exchange(frames).await;
         let theirs = self.reference.direct.exchange(frames).await;
-        let (a, b) = (summary(&mine), summary(&theirs));
+        self.compare(&mine, &theirs);
+        self.status = theirs.last().expect("ReadyForQuery").payload[0];
+        theirs
+    }
+
+    /// Keeps where the client was answered otherwise than its reference.
+    fn compare(&mut self, mine: &[Message], theirs: &[Message]) {
+        let (a, b) = (summary(mine), summary(theirs));
         if a != b {
             let at = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
             let from = |v: &[String]| v[at.saturating_sub(3)..v.len().min(at + 6)].join(" ");
@@ -1687,8 +2040,6 @@ impl Pair {
                 from(&b)
             ));
         }
-        self.status = theirs.last().expect("ReadyForQuery").payload[0];
-        theirs
     }
 
     async fn query(&mut self, sql: &str) -> Vec<Message> {
@@ -1753,9 +2104,21 @@ fn summary(replies: &[Message]) -> Vec<String> {
         .collect()
 }
 
-/// How many statements were answered as done.
-fn completed(replies: &[Message]) -> usize {
-    replies.iter().filter(|m| m.tag == b'C').count()
+/// The command tags of the statements that were answered as done.
+fn done(replies: &[Message]) -> impl Iterator<Item = &[u8]> {
+    let done = replies.iter().filter(|m| m.tag == b'C');
+    done.map(|m| &m.payload[..m.payload.len() - 1])
+}
+
+/// What answers `n` statements that no Sync follows: up to the last of them, or to an error, after which nothing more
+/// comes.
+async fn answers(c: &mut RawClient, n: usize) -> Vec<Message> {
+    let mut replies = Vec::new();
+    while done(&replies).count() < n && replies.last().is_none_or(|m: &Message| m.tag != b'E') {
+        let next = tokio::time::timeout(Duration::from_secs(10), c.recv()).await;
+        replies.push(next.expect("an answer to each statement"));
+    }
+    replies
 }
 
 async fn shown_value(c: &mut RawClient, show: &str) -> String {
@@ -1800,7 +2163,7 @@ fn statements(r: &mut StdRng) -> Vec<Stmt> {
         stmt(format!("set {name} to default"), Does::Reset(p)),
         stmt(format!("reset {name}"), Does::Reset(p)),
         stmt("reset all", Does::ResetAll),
-        stmt(format!("set local {name} = {value}"), Does::Nothing),
+        stmt(format!("set local {name} = {value}"), Does::Local(p)),
     ];
     let beside = [
         stmt(format!("set {other} = {second}"), Does::Set(q, w)),
@@ -1829,7 +2192,7 @@ fn statements(r: &mut StdRng) -> Vec<Stmt> {
     let call = |local: bool| format!("select set_config('{name}', '{argument}', {local})");
     let functions = [
         stmt(call(false), Does::Called(p, v)),
-        stmt(call(true), Does::Nothing),
+        stmt(call(true), Does::Local(p)),
         stmt(
             format!("do $$ begin set {name} = {value}; end $$"),
             Does::Done(p, v),
@@ -1884,23 +2247,21 @@ async fn send(
     let framing = r.random_range(0..100);
     if framing < 8 && now.len() > 1 {
         round.sent.push(format!("in one query: {texts:?}"));
-        let run = completed(&a.query(&texts.join("; ")).await);
-        for s in &now[..run] {
-            history.note_joined(s.does, forms);
-        }
+        let replies = a.query(&texts.join("; ")).await;
+        history.ran(now, true, &replies, forms);
         return;
     }
     match framing {
         ..40 => {
             round.sent.push(format!("in one batch: {texts:?}"));
-            let run = completed(&a.exchange(&one_batch(&texts)).await);
-            history.ran(now, run, forms);
+            let replies = a.exchange(&one_batch(&texts)).await;
+            history.ran(now, false, &replies, forms);
         }
         40..65 => {
             round.sent.push(format!("each by itself: {texts:?}"));
             for s in now {
-                let run = completed(&a.query(&s.sql).await);
-                history.ran([s], run, forms);
+                let replies = a.query(&s.sql).await;
+                history.ran([s], false, &replies, forms);
             }
         }
         65..80 => {
@@ -1917,8 +2278,8 @@ async fn send(
             }
             frames.push(sync());
             round.sent.push(format!("as named statements: {texts:?}"));
-            let run = completed(&a.exchange(&frames).await);
-            history.ran(now, run, forms);
+            let replies = a.exchange(&frames).await;
+            history.ran(now, false, &replies, forms);
             while a.prepared.len() > 8 {
                 let (name, _) = a.prepared.remove(0);
                 a.exchange(&[close(b'S', &name), sync()]).await;
@@ -1950,8 +2311,8 @@ async fn send(
             }
             binds.extend(runs);
             binds.push(sync());
-            let run = completed(&a.exchange(&binds).await);
-            history.ran(order, run, forms);
+            let replies = a.exchange(&binds).await;
+            history.ran(order, false, &replies, forms);
         }
     }
 }
@@ -2015,21 +2376,21 @@ async fn pass_a_bound(
         }
     }
     frames.push(sync());
-    let run = completed(&a.exchange(&frames).await);
-    history.bound = run > 0;
+    let replies = a.exchange(&frames).await;
+    let run = done(&replies).count();
     if let Some(value) = long {
         if run > 0 {
-            history.written[TENANT].push(value);
+            history.given.written[TENANT].push(value);
+            history.touched[TENANT] = true;
         }
         // `'b'` is the second of the values of `app.tenant`, and the last statement of the batch.
-        if run > 18 {
-            history.note(Does::Set(TENANT, 1), forms);
-        }
-        return;
+        does = vec![Does::Nothing; 18];
+        does.push(Does::Set(TENANT, 1));
     }
-    for does in does.into_iter().take(run) {
-        history.note(does, forms);
-    }
+    // All of it, or none in a transaction that had failed.
+    history.asks |= run == does.len();
+    let does: Vec<Stmt> = does.into_iter().map(|d| stmt("", d)).collect();
+    history.ran(&does, false, &replies, forms);
 }
 
 /// One difference of a `SHOW`.
@@ -2199,7 +2560,9 @@ async fn random_transactions_leave_every_client_its_own() {
             .iter()
             .any(|s| matches!(s.does, Does::Called(p, _) | Does::Done(p, _) if reported[p]))
         {
-            history.unset = a.unset().await;
+            let unset = a.unset().await;
+            history.given.own = unset.map(|unset| !unset);
+            history.begun = history.given.clone();
         }
         // Values of its own to begin with, for what follows to change or to leave alone.
         for (p, name) in NAMES.iter().enumerate() {
@@ -2207,15 +2570,15 @@ async fn random_transactions_leave_every_client_its_own() {
                 let v = r.random_range(0..VALUES[p].len());
                 let own = format!("set {name} = {}", VALUES[p][v].0);
                 round.sent.push(own.clone());
-                let run = completed(&a.query(&own).await);
-                history.ran([&stmt(own, Does::Set(p, v))], run, &forms);
+                let replies = a.query(&own).await;
+                history.ran([&stmt(own, Does::Set(p, v))], false, &replies, &forms);
             }
         }
         // It runs only as the first statement outside a transaction.
         if r.random_bool(0.1) {
             round.sent.push("discard all".into());
-            let run = completed(&a.query("discard all").await);
-            history.ran([&stmt("", Does::ResetAll)], run, &forms);
+            let replies = a.query("discard all").await;
+            history.ran([&stmt("", Does::ResetAll)], false, &replies, &forms);
         }
         if r.random_bool(0.6) {
             round.sent.push("begin".into());
@@ -2241,18 +2604,10 @@ async fn random_transactions_leave_every_client_its_own() {
                         let frames = unsynced(&texts);
                         a.proxied.send_all(&frames).await;
                         a.reference.direct.send_all(&frames).await;
-                        // The reference's answers say what ran: after an error nothing more comes.
-                        let mut run = 0;
-                        while run < now.len() {
-                            match a.reference.direct.recv().await.tag {
-                                b'C' => run += 1,
-                                b'E' => break,
-                                _ => {}
-                            }
-                        }
-                        history.ran(now, run, &forms);
-                        let quiet = Duration::from_millis(10);
-                        while tokio::time::timeout(quiet, a.proxied.recv()).await.is_ok() {}
+                        let theirs = answers(&mut a.reference.direct, now.len()).await;
+                        let mine = answers(&mut a.proxied, now.len()).await;
+                        a.compare(&mine, &theirs);
+                        history.ran(now, false, &theirs, &forms);
                     }
                     end = "gone";
                     break;
@@ -2263,8 +2618,8 @@ async fn random_transactions_leave_every_client_its_own() {
                     let (name, s) = a.prepared[r.random_range(0..a.prepared.len())].clone();
                     round.sent.push(format!("bound again: {:?}", s.sql));
                     let again = [bind("", &name, &[]), execute("", 0), sync()];
-                    let run = completed(&a.exchange(&again).await);
-                    history.ran([&s], run, &forms);
+                    let replies = a.exchange(&again).await;
+                    history.ran([&s], false, &replies, &forms);
                 }
                 // Now and then asked before the transaction is over.
                 if a.status != b'I' && r.random_bool(0.1) {
@@ -2273,7 +2628,7 @@ async fn random_transactions_leave_every_client_its_own() {
                     let p = r.random_range(0..TENANT);
                     let shown = a.show(p).await;
                     round.sent.push(format!("show {}", NAMES[p]));
-                    if shown[0] != shown[1] {
+                    if !same(p, &shown[0], &shown[1]) {
                         history.in_transaction = true;
                         history.shown = shown;
                         let found = Found {
@@ -2308,6 +2663,11 @@ async fn random_transactions_leave_every_client_its_own() {
             leave(gone.proxied, how).await;
             leave(gone.reference.direct, how).await;
             pairs.insert(i, Pair::open(&env, login).await);
+            // Of a transaction that was not over, some may have been committed: the proxy sends the Sync that is missing.
+            let mut left = history.given.left;
+            if history.asks || history.resets {
+                left = Default::default();
+            }
             // A client that has just logged in has nothing of the one before it, but for what stays on the server
             // connection.
             history = History {
@@ -2317,19 +2677,24 @@ async fn random_transactions_leave_every_client_its_own() {
                 default: defaults.clone(),
                 base: pairs[i].base.clone(),
                 start: pairs[i].base.clone(),
-                by_function: history.by_function,
+                given: Given {
+                    left,
+                    ..Given::default()
+                },
                 ..History::default()
             };
         } else {
             round.sent.push(end.into());
-            pairs[i].query(end).await;
+            let replies = pairs[i].query(end).await;
+            history.ran([&stmt(end, Does::Nothing)], false, &replies, &forms);
         }
         let a = &mut pairs[i];
         // A difference that stays with the client, or with what it has prepared.
         let mut differs = false;
         for (p, name) in NAMES.iter().enumerate() {
             let shown = a.show(p).await;
-            if shown[0] == shown[1] {
+            // The two spellings of no custom value are counted.
+            if shown[0] == shown[1] || (p != TENANT && same(p, &shown[0], &shown[1])) {
                 continue;
             }
             history.shown = shown;
@@ -2366,7 +2731,8 @@ async fn random_transactions_leave_every_client_its_own() {
                 let expected = own[p].as_ref().unwrap_or(&defaults[p]);
                 // What a function gave an unreported parameter stays on the server connection, as the README says:
                 // the next client sees it, also one that set a value of its own, which the proxy believes is there.
-                let left = !reported[p] && history.by_function[p].iter().any(|v| same(p, v, &seen));
+                // Not if the server was asked, or the connection reset for another reason.
+                let left = !reported[p] && history.given.left[p].iter().any(|v| same(p, v, &seen));
                 if left && !same(p, &seen, expected) {
                     let reason = match own[p] {
                         None => "another client saw what a function left",
@@ -2389,7 +2755,7 @@ async fn random_transactions_leave_every_client_its_own() {
         }
         // What a function left is cleared now, so that it is not there in the rounds after it; and after a difference
         // the client begins anew, so that it is not counted again.
-        if (0..4).any(|p| !reported[p] && !history.by_function[p].is_empty()) {
+        if (0..4).any(|p| !reported[p] && !history.given.left[p].is_empty()) {
             if end == "gone" {
                 plain.query("discard all").await;
             } else {

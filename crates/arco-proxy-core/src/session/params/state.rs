@@ -164,15 +164,17 @@ impl ServerSession {
 
     /// To be called when the connection is in no transaction, with what it last reported: marks it unless that is what
     /// goes with the record. Every connection passes here on its way back to its pool, however its transaction ended.
-    pub(crate) fn compare(&mut self, reported: &BTreeMap<String, String>) {
+    /// Returns the names, as reported, whose values are other ones.
+    pub(crate) fn compare(&mut self, reported: &BTreeMap<String, String>) -> Vec<String> {
         let due = std::mem::take(&mut self.due);
         // The client may know of a parameter that only another server reports.
-        let differs = |(name, value): (&String, &Option<String>)| {
-            reported
-                .get(name)
-                .is_some_and(|now| Some(now) != value.as_ref())
+        let differs = |(name, value): (String, Option<String>)| {
+            let now = reported.get(&name)?;
+            (value.as_ref() != Some(now)).then_some(name)
         };
-        self.dirty |= std::mem::take(&mut self.unreadable) || due.iter().any(differs);
+        let names: Vec<String> = due.into_iter().filter_map(differs).collect();
+        self.dirty |= std::mem::take(&mut self.unreadable) || !names.is_empty();
+        names
     }
 }
 

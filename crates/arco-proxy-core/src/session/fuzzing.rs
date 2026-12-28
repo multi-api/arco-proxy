@@ -102,7 +102,7 @@ pub(crate) const CLASSIFIERS: [Classifier; 4] = [
 pub(crate) const SETTINGS_ANSWER_BYTES: usize = params::MAX_ANSWER_BYTES;
 
 pub(crate) fn settings_question(names: &BTreeSet<String>) -> Option<String> {
-    params::question(names)
+    params::question(names, crate::protocol::MAX_MESSAGE_LEN)
 }
 
 pub(crate) fn settings_answer(

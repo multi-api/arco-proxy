@@ -30,6 +30,19 @@ pub(crate) const MAX_ANSWER_BYTES: usize = 2 * MAX_PARAM_BYTES
         * (size_of::<Vec<Option<Bytes>>>() + 4 * size_of::<Option<Bytes>>() + 3 + 20 + 5)
     + 2 * 63;
 
+/// What a row of an answer takes in a message besides the hex of the value: the length word (4), the number of columns
+/// (2), the length of each of the four (16), an index of up to 3 digits, a source of up to 20 bytes and a length of up to 5
+/// digits.
+const ROW_REST: usize = 4 + 2 + 16 + 3 + 20 + 5;
+
+/// Settings that have a value, are not in `pg_settings` and accept no other value, if any: two of older versions, and one
+/// that says who the user is. There is nothing to carry.
+const FIXED: [&str; 3] = [
+    "default_with_oids",
+    "is_superuser",
+    "ssl_renegotiation_limit",
+];
+
 /// The server did not say what the settings are. It tells nothing of their names or values.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Unanswered;
@@ -56,8 +69,9 @@ impl fmt::Display for Unanswered {
 /// names are folded as in English, whatever the language of the database (`IntervalStyle` in Turkish).
 ///
 /// The third column is the length of the value, and one too long for a record is not sent: the proxy would have to hold it
-/// all before it could refuse it.
-pub(crate) fn question(names: &BTreeSet<String>) -> Option<String> {
+/// all before it could refuse it. Neither is one whose row would be longer than `max_message`, the longest message the
+/// proxy takes from the server: that would cost the connection.
+pub(crate) fn question(names: &BTreeSet<String>, max_message: usize) -> Option<String> {
     let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'.';
     if names.is_empty() || !names.iter().all(|n| !n.is_empty() && n.bytes().all(plain)) {
         return None;
@@ -70,9 +84,10 @@ pub(crate) fn question(names: &BTreeSet<String>) -> Option<String> {
         .map(|(i, name)| format!("({i}, '{name}')"))
         .collect();
     const VALUE: &str = "pg_catalog.current_setting(v.n, true)";
+    let longest = MAX_PARAM_BYTES.min(max_message.saturating_sub(ROW_REST) / 2);
     Some(format!(
         "SELECT v.i, s.source, pg_catalog.octet_length({VALUE}), \
-         CASE WHEN pg_catalog.octet_length({VALUE}) OPERATOR(pg_catalog.>) {MAX_PARAM_BYTES} THEN NULL \
+         CASE WHEN pg_catalog.octet_length({VALUE}) OPERATOR(pg_catalog.>) {longest} THEN NULL \
          ELSE pg_catalog.encode(pg_catalog.convert_to({VALUE}, 'UTF8'), 'hex') END \
          FROM (VALUES {}) AS v(i, n) \
          LEFT JOIN pg_catalog.pg_settings AS s \
@@ -113,8 +128,8 @@ pub(crate) fn answer(
         let value = match (source.as_deref(), value) {
             (Some(b"session"), Some(value)) => Some(set(&value)?),
             (Some(b"session"), None) => return Err(Unanswered),
-            // Nobody can set it, but the `SET` that failed is asked about too.
-            (None, _) if name == "is_superuser" => None,
+            // The `SET` of it that failed is asked about too.
+            (None, _) if FIXED.contains(&name.as_str()) => None,
             // A custom name, which the catalogue does not list. Where its value comes from is not known: it may be a
             // default of the role. So an empty one is recorded too, since it may hide such a default.
             (None, Some(value)) if name.contains('.') => Some(set(&value)?),
@@ -239,6 +254,22 @@ mod tests {
         answer(&names(&[name]), vec![row(0, source, value)], login)
     }
 
+    fn question(names: &BTreeSet<String>) -> Option<String> {
+        super::question(names, usize::MAX)
+    }
+
+    /// A row with the longest value the question lets through is no longer than the message that may hold it.
+    #[test]
+    fn a_value_too_long_for_a_message_is_not_asked_for() {
+        let app = names(&["app.a"]);
+        let of = |max| super::question(&app, max).unwrap();
+        let limit = |n: usize| format!("OPERATOR(pg_catalog.>) {n} THEN NULL");
+        // The least that `max_server_message` can be: 50 + 2 * 32,743 = 65,536.
+        assert!(of(65_536).contains(&limit(32_743)));
+        assert!(of(131_122).contains(&limit(MAX_PARAM_BYTES)));
+        assert!(of(131_121).contains(&limit(MAX_PARAM_BYTES - 1)));
+    }
+
     #[test]
     fn the_question() {
         assert_eq!(
@@ -360,7 +391,9 @@ mod tests {
     #[test]
     fn what_nobody_can_set_is_not_recorded() {
         let none = ParamState::default();
-        assert!(one("is_superuser", None, Some("off"), &none) == Ok(none));
+        for name in FIXED {
+            assert!(one(name, None, Some("off"), &none) == Ok(none.clone()));
+        }
     }
 
     #[test]

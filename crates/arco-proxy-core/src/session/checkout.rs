@@ -8,7 +8,7 @@ use crate::stats::Refusal;
 
 use super::batch::sync;
 use super::error::SessionError;
-use super::params::{PARAMS_REJECTED, RESET_SESSION, SessionParams};
+use super::params::{MAX_ANSWER_BYTES, PARAMS_REJECTED, RESET_SESSION, SessionParams, question};
 use super::shared::{Phase, reached};
 use super::{
     CLIENT_WRITE_TIMEOUT, NO_CONNECTION, POOL_REMOVED, REPLY_TOO_LARGE, RESET_FLUSH_TIMEOUT,
@@ -184,6 +184,66 @@ where
         self.farewell(if valid { &sqlstate } else { "XX000" }, PARAMS_REJECTED)
             .await;
         Err(SessionError::Server(PARAMS_REJECTED))
+    }
+
+    /// Settles the client's record at the end of a transaction and tells it what its next statement will find. To be called
+    /// before a ReadyForQuery `I` is written, by `relay` and `on_server` alike, with everything else that is owed to the
+    /// client in its output buffer already.
+    ///
+    /// Where the proxy cannot be certain of the record, the server is asked. The client's transaction was answered, so it
+    /// never gets an error for that: without an answer its record goes back to what it was before the transaction. The
+    /// connection may be gone afterwards. If it is not, it is marked, and reset on its way back to its pool.
+    pub(super) async fn settle_params(&mut self) -> Result<(), SessionError> {
+        let Some(conn) = self.checkout.as_mut() else {
+            return Ok(());
+        };
+        self.params.compared(&conn.compare_session());
+        if !self.params.in_doubt() {
+            self.params.transaction_over();
+            self.params.tell_restored(&mut self.out);
+            return Ok(());
+        }
+        debug_assert!(conn.session().is_dirty());
+        let usable = self.ask_params().await;
+        self.params.tell_restored(&mut self.out);
+        if !usable {
+            self.drop_connection();
+        }
+        Ok(())
+    }
+
+    /// Asks the server for the settings the client's record is made of. Returns whether the connection can go on: not if
+    /// a cancel of the client may still land on it, or if the server did not answer in time or not to the end.
+    async fn ask_params(&mut self) -> bool {
+        let conn = self.checkout.as_mut().expect("a connection to ask");
+        let names = self.params.names_in_question();
+        let asked = names.and_then(|n| question(&n, conn.max_message()).map(|sql| (n, sql)));
+        // If it is poisoned its replies were not those planned for. It is closed anyway.
+        let may_ask = !self.poisoned && self.params.may_ask();
+        let Some((names, sql)) = asked.filter(|_| may_ask) else {
+            self.params.unanswered();
+            return true;
+        };
+        // From here on a cancel request finds nothing to cancel, and one under way must not hit the question.
+        if !self.shared.cancels.unlink(self.cancel_pid).settled().await {
+            self.params.unanswered();
+            return false;
+        }
+        let rows = conn.rows(&sql, MAX_ANSWER_BYTES);
+        let (rows, usable) = match tokio::time::timeout(ROLLBACK_TIMEOUT, rows).await {
+            Ok(Ok(rows)) => (Some(rows), true),
+            // Read to ReadyForQuery all the same.
+            Ok(Err(ServerError::Fatal { .. } | ServerError::QueryReplyTooLarge { .. })) => {
+                (None, true)
+            }
+            _ => (None, false),
+        };
+        let usable = usable && conn.tx_status() == b'I';
+        match rows.and_then(|rows| self.params.record_of(&names, rows)) {
+            Some(record) if usable => self.params.answered(record),
+            _ => self.params.unanswered(),
+        }
+        usable
     }
 
     /// Flushes to the client. If that fails while a connection is held (the server may be mid-reply), the

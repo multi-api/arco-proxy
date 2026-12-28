@@ -22,7 +22,21 @@
 //! A `SET` or `RESET` is held from its CommandComplete until its transaction ends: applied to the client and the
 //! connection when it commits (a `COMMIT` tag, or ReadyForQuery `I` ending an implicit transaction without error),
 //! dropped when it rolls back. After a `ROLLBACK` in a block that had a savepoint the proxy cannot tell which changes
-//! survived: the held changes are dropped and the connection is marked dirty.
+//! survived: the held changes are dropped, and the transaction is in doubt.
+//!
+//! # In doubt
+//!
+//! Where the proxy cannot be certain what a transaction made of the client's settings, it asks the server when the
+//! transaction has ended, before the client gets its ReadyForQuery (`Session::settle_params`). It asks for the values of
+//! the names in question ([`question`]): those in the client's record, those it gave at login, and those that the tracked
+//! statements of the transaction name, whether they ran or not. The answer becomes the client's record ([`answer`]). The
+//! connection is marked dirty in any case, and reset on its way back to its pool. Without an answer (an error, a time-out,
+//! too many names, or a connection whose replies were not as planned) the record goes back to what it was before the
+//! transaction, and the client is told what differs; it gets no error, since its own transaction was answered.
+//!
+//! Nothing is asked for a client that has gone, for a `SET` alone that is `Unreadable`, whose name is not known, nor of a
+//! transaction that bound an unnamed statement of an earlier one: that may be another client's by now, and so may be the
+//! value it set.
 //!
 //! What a function changed (`set_config()`, a `SET` in its body) has no `SET` tag. If PostgreSQL reports the parameter
 //! it is noticed all the same. The record of a connection goes with the values it reported when it was last known to
@@ -33,21 +47,23 @@
 //! if a value that is not known has been committed, or if, on its way back to its pool, a value last reported is not the
 //! one that goes with the record. That comparison ([`ServerSession::compare`]) is made of every connection that goes
 //! back, whoever ended its transaction: the client, or the proxy after the client had gone. So for each parameter
-//! PostgreSQL reports, a connection that is not marked has the value that belongs to its record. In doubt it costs a
-//! reset, and then the replay of what the next client has set; the client keeps what its tracked statements set. A
-//! transaction without a report or a tracked statement costs nothing but noting that something ran.
+//! PostgreSQL reports, a connection that is not marked has the value that belongs to its record. If the parameter is one
+//! of the names in question the transaction is in doubt, so the client keeps what the function gave it; one that the
+//! client has never set is only reset. A transaction without a report or a tracked statement costs nothing but noting
+//! that something ran.
 //!
 //! `DateStyle` is the one reported parameter whose new value can depend on the one before: a `SET` may name one half of
 //! it. What a client's `SET` left is recorded whole, as reported; what it gave at login is set after a `RESET`, so that
 //! the other half is the server's default, as in a session of its own.
 //!
 //! Not noticed: a parameter PostgreSQL does not report (`statement_timeout`, `role`, `search_path` before 18, ...). A value
-//! that a function gives it stays on the connection for the next clients of the pool. And no reset undoes `seed`: the
+//! that a function gives it stays on the connection for the next clients of the pool, unless the transaction is in doubt for
+//! another reason. And no reset undoes `seed`: the
 //! generator of `random()` stays as a `SET seed` or `setseed()` left it.
 //!
 //! A procedure or `DO` block outside a transaction block can commit, or roll back, the statements before it in its batch
 //! (up to PostgreSQL 17, in a pipeline). If changes are held then, or the batch fails with anything but tracked statements in
-//! it, whether they count is not known, and the connection is marked.
+//! it, whether they count is not known, and the transaction is in doubt.
 //!
 //! # What the client is told
 //!
@@ -66,7 +82,7 @@
 //! It is not known to it in time in one place: the first statement on a connection is written before the connection is
 //! chosen, and the differences are sent ahead of its reply, not before it runs. So that statement may have been composed
 //! for values no longer in force:
-//! - after a `SET` that is `Unreadable`, or a change by a function: the connection was reset when that transaction ended,
+//! - after a `SET` that is `Unreadable`, or a change by a function to what the client has never set: the connection was reset when that transaction ended,
 //!   and the client learns with the reply to its next statement that the value is gone. If it was `client_encoding`, that
 //!   statement was encoded for the lost one, and the server reads its text in the other; if it was
 //!   `standard_conforming_strings`, the same goes for its literals;
@@ -91,15 +107,15 @@ pub use state::{ParamState, ServerSession};
 
 use crate::server::IN_HOT_STANDBY;
 
-/// Parameters one client session may hold. A `SET` beyond it is treated as `Unreadable`.
+/// Parameters one client session may hold. A `SET` beyond it leaves the transaction in doubt.
 pub const MAX_PARAMS: usize = 256;
-/// Bytes of names and values one client session may hold. A `SET` beyond it is treated as `Unreadable`.
+/// Bytes of names and values one client session may hold. A `SET` beyond it leaves the transaction in doubt.
 pub const MAX_PARAM_BYTES: usize = 64 * 1024;
 /// Changes held in one transaction, and at most [`MAX_PARAM_BYTES`] of names and values, those they were seen to give
 /// included; as many are kept of one batch. Beyond either, what the transaction changes is not known.
 const MAX_HELD: usize = 1024;
 /// Portals of `SET`s remembered per session until the transaction ends, with at most [`MAX_PARAM_BYTES`] of their names and
-/// statements. A `SET` run through another one counts as `Unreadable`.
+/// statements. After a `SET` run through another one the transaction is in doubt.
 const MAX_PORTALS: usize = 1024;
 /// Portals of statements with an [`Act`] remembered besides. What another one does is found out from its reply.
 const MAX_ACT_PORTALS: usize = 64;

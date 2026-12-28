@@ -134,13 +134,14 @@ where
             if msg.tag == b'W' {
                 return self.refuse_copy_both(in_transaction).await;
             }
-            if msg.tag == b'Z' && conn.tx_status() == b'I' {
-                self.params.tell_restored(&mut self.out);
+            let idle = msg.tag == b'Z' && conn.tx_status() == b'I';
+            if idle {
+                self.settle_params().await?;
             }
             write_message(&mut self.out, msg.tag, &msg.payload);
             match msg.tag {
                 b'Z' => {
-                    if conn.tx_status() == b'I' {
+                    if idle {
                         return self.release_and_flush().await;
                     }
                     self.client.in_transaction();
