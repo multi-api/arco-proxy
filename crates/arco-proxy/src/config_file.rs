@@ -5,7 +5,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use arco_proxy_core::config::{
-    ClientTls, Config, ConfigError, NodeConfig, PoolConfig, PoolKey, Upstream, UpstreamTls,
+    AdminConfig, AdminListen, ClientTls, Config, ConfigError, HttpConfig, NodeConfig, PoolConfig,
+    PoolKey, Upstream, UpstreamTls,
 };
 use arco_proxy_core::secret::Secret;
 use serde::Deserialize;
@@ -19,6 +20,23 @@ struct RawConfig {
     upstreams: BTreeMap<String, RawUpstream>,
     #[serde(default)]
     pools: Vec<RawPool>,
+    admin: Option<RawAdmin>,
+    http: Option<RawHttp>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAdmin {
+    listen: String,
+    password: Option<RawPassword>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHttp {
+    listen: std::net::SocketAddr,
+    password: Option<RawPassword>,
+    status_page: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -32,6 +50,14 @@ struct RawNode {
     server_lifetime: Option<String>,
     connect_timeout: Option<String>,
     prepared_cache_size: Option<usize>,
+    client_write_timeout: Option<String>,
+    idle_in_transaction_timeout: Option<String>,
+    client_idle_timeout: Option<String>,
+    startup_timeout: Option<String>,
+    max_unauthenticated: Option<usize>,
+    shutdown_grace: Option<String>,
+    memory_limit: Option<String>,
+    cancel_permits_per_pool: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +125,19 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
     if let Some(v) = n.prepared_cache_size {
         node.prepared_cache_size = v;
     }
+    if let Some(v) = n.max_unauthenticated {
+        node.max_unauthenticated = v;
+    }
+    if let Some(v) = n.cancel_permits_per_pool {
+        node.cancel_permits_per_pool = v;
+    }
+    if let Some(s) = n.memory_limit {
+        node.memory_limit = parse_size(&s).ok_or_else(|| {
+            ConfigError::Parse(
+                "node.memory_limit: expected a size like \"256MiB\" or \"1GiB\"".into(),
+            )
+        })?;
+    }
     for (name, src, dst) in [
         (
             "node.query_wait_timeout",
@@ -120,13 +159,46 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
             n.connect_timeout,
             &mut node.connect_timeout,
         ),
+        (
+            "node.client_write_timeout",
+            n.client_write_timeout,
+            &mut node.client_write_timeout,
+        ),
+        (
+            "node.startup_timeout",
+            n.startup_timeout,
+            &mut node.startup_timeout,
+        ),
+        (
+            "node.shutdown_grace",
+            n.shutdown_grace,
+            &mut node.shutdown_grace,
+        ),
     ] {
         if let Some(s) = src {
-            *dst = parse_duration(&s).ok_or_else(|| {
-                ConfigError::Parse(format!(
-                    "{name}: expected a duration like \"30s\", \"5m\", \"1h\" or \"500ms\""
-                ))
-            })?;
+            *dst = parse_duration(&s).ok_or_else(|| bad_duration(name))?;
+        }
+    }
+    for (name, src, dst) in [
+        (
+            "node.idle_in_transaction_timeout",
+            n.idle_in_transaction_timeout,
+            &mut node.idle_in_transaction_timeout,
+        ),
+        (
+            "node.client_idle_timeout",
+            n.client_idle_timeout,
+            &mut node.client_idle_timeout,
+        ),
+    ] {
+        if let Some(s) = src {
+            // Zero, with or without a unit, turns the timeout off.
+            *dst = if s == "0" {
+                None
+            } else {
+                let d = parse_duration(&s).ok_or_else(|| bad_duration(name))?;
+                (!d.is_zero()).then_some(d)
+            };
         }
     }
     if let Some(t) = n.tls {
@@ -179,7 +251,7 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
 
     let mut pools = Vec::new();
     for (i, p) in raw.pools.into_iter().enumerate() {
-        let password = resolve_password(i, p.password, env)?;
+        let password = resolve_password(&format!("pools[{i}].password"), p.password, env)?;
         pools.push(PoolConfig {
             upstream_database: p.upstream_database.unwrap_or_else(|| p.database.clone()),
             key: PoolKey {
@@ -192,21 +264,64 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
         });
     }
 
+    let admin = match raw.admin {
+        Some(a) => Some(AdminConfig {
+            listen: parse_admin_listen(&a.listen).ok_or_else(|| {
+                ConfigError::Parse(
+                    "admin.listen: expected \"unix:/path\" or an address like \"127.0.0.1:6432\""
+                        .into(),
+                )
+            })?,
+            password: a
+                .password
+                .map(|p| resolve_password("admin.password", p, env))
+                .transpose()?,
+        }),
+        None => None,
+    };
+    let http = match raw.http {
+        Some(h) => Some(HttpConfig {
+            listen: h.listen,
+            password: h
+                .password
+                .map(|p| resolve_password("http.password", p, env))
+                .transpose()?,
+            status_page: h.status_page.unwrap_or(true),
+        }),
+        None => None,
+    };
+
     let cfg = Config {
         node,
         upstreams,
         pools,
+        admin,
+        http,
     };
     cfg.validate()?;
     Ok(cfg)
 }
 
+fn bad_duration(name: &str) -> ConfigError {
+    ConfigError::Parse(format!(
+        "{name}: expected a duration like \"30s\", \"5m\", \"1h\" or \"500ms\""
+    ))
+}
+
+/// `unix:<path>` or a socket address.
+fn parse_admin_listen(s: &str) -> Option<AdminListen> {
+    match s.strip_prefix("unix:") {
+        Some("") => None,
+        Some(path) => Some(AdminListen::Unix(path.into())),
+        None => s.parse().ok().map(AdminListen::Tcp),
+    }
+}
+
 fn resolve_password(
-    idx: usize,
+    at: &str,
     p: RawPassword,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Secret, ConfigError> {
-    let at = format!("pools[{idx}].password");
     if p.ssm.is_some() {
         return Err(ConfigError::Parse(format!(
             "{at}: `ssm` passwords are not supported yet (planned for a later milestone); use value, env or file"
@@ -244,6 +359,18 @@ fn parse_duration(s: &str) -> Option<Duration> {
         "s" => Some(Duration::from_secs(n)),
         "m" => n.checked_mul(60).map(Duration::from_secs),
         "h" => n.checked_mul(3600).map(Duration::from_secs),
+        _ => None,
+    }
+}
+
+/// `<integer><MiB|GiB>`, in bytes.
+fn parse_size(s: &str) -> Option<usize> {
+    let split = s.find(|c: char| !c.is_ascii_digit())?;
+    let (num, unit) = s.split_at(split);
+    let n: usize = num.parse().ok()?;
+    match unit {
+        "MiB" => n.checked_mul(1 << 20),
+        "GiB" => n.checked_mul(1 << 30),
         _ => None,
     }
 }
@@ -376,6 +503,163 @@ pool_size = 20
             panic!()
         };
         assert!(m.contains("not supported yet"), "{m}");
+    }
+
+    fn with_node(line: &str) -> Result<Config, ConfigError> {
+        parse(
+            &SPEC.replace("max_clients = 5000", &format!("max_clients = 5000\n{line}")),
+            &no_env,
+        )
+    }
+
+    #[test]
+    fn new_node_keys_load() {
+        let c = with_node(
+            "client_write_timeout = \"2s\"\nidle_in_transaction_timeout = \"1500ms\"\n\
+             client_idle_timeout = \"2m\"\nstartup_timeout = \"3s\"\nmax_unauthenticated = 7\n\
+             shutdown_grace = \"0s\"\nmemory_limit = \"1GiB\"\ncancel_permits_per_pool = 2",
+        )
+        .unwrap();
+        let n = c.node;
+        assert_eq!(n.client_write_timeout, Duration::from_secs(2));
+        assert_eq!(
+            n.idle_in_transaction_timeout,
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(n.client_idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(n.startup_timeout, Duration::from_secs(3));
+        assert_eq!(n.max_unauthenticated, 7);
+        assert_eq!(n.shutdown_grace, Duration::ZERO);
+        assert_eq!(n.memory_limit, 1024 * 1024 * 1024);
+        assert_eq!(n.cancel_permits_per_pool, 2);
+        assert!(c.admin.is_none() && c.http.is_none());
+    }
+
+    #[test]
+    fn zero_turns_off_only_the_two_idle_timeouts() {
+        for zero in ["0", "0s", "0ms", "0m", "0h"] {
+            let c = with_node(&format!(
+                "idle_in_transaction_timeout = \"{zero}\"\nclient_idle_timeout = \"{zero}\""
+            ))
+            .unwrap();
+            assert_eq!(c.node.idle_in_transaction_timeout, None, "{zero}");
+            assert_eq!(c.node.client_idle_timeout, None, "{zero}");
+        }
+        for key in [
+            "client_write_timeout",
+            "startup_timeout",
+            "query_wait_timeout",
+            "connect_timeout",
+            "server_idle_timeout",
+            "server_lifetime",
+        ] {
+            let e = with_node(&format!("{key} = \"0s\"")).unwrap_err();
+            assert!(
+                matches!(e, ConfigError::TooSmall { name, .. } if name == key),
+                "{key}: {e:?}"
+            );
+            assert!(
+                matches!(
+                    with_node(&format!("{key} = \"0\"")),
+                    Err(ConfigError::Parse(_))
+                ),
+                "{key}"
+            );
+        }
+        assert!(matches!(
+            with_node("client_idle_timeout = \"0d\""),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn sizes_parse() {
+        assert_eq!(parse_size("64MiB"), Some(64 * 1024 * 1024));
+        assert_eq!(parse_size("2GiB"), Some(2 * 1024 * 1024 * 1024));
+        for bad in [
+            "",
+            "MiB",
+            "64",
+            "64MB",
+            "64mib",
+            "1.5GiB",
+            "-1MiB",
+            "64 MiB",
+            "99999999999999999999GiB",
+            "18446744073709551615GiB",
+        ] {
+            assert_eq!(parse_size(bad), None, "{bad}");
+        }
+        let Err(ConfigError::Parse(m)) = with_node("memory_limit = \"hunter2\"") else {
+            panic!()
+        };
+        assert!(m.starts_with("node.memory_limit:"), "{m}");
+        assert!(!m.contains("hunter2"), "{m}");
+    }
+
+    #[test]
+    fn admin_and_http_load() {
+        let t = format!(
+            "{SPEC}\n[admin]\nlisten = \"unix:/run/arco-proxy/admin.sock\"\n\
+             password = {{ env = \"ADMIN_PW\" }}\n\n[http]\nlisten = \"0.0.0.0:9187\"\n\
+             password = {{ value = \"web-pw\" }}\nstatus_page = false\n"
+        );
+        let env = |n: &str| (n == "ADMIN_PW").then(|| "adm-pw".to_string());
+        let c = parse(&t, &env).unwrap();
+        let admin = c.admin.unwrap();
+        assert_eq!(
+            admin.listen,
+            AdminListen::Unix("/run/arco-proxy/admin.sock".into())
+        );
+        assert_eq!(admin.password.unwrap().expose(), "adm-pw");
+        let http = c.http.unwrap();
+        assert_eq!(http.listen.to_string(), "0.0.0.0:9187");
+        assert_eq!(http.password.unwrap().expose(), "web-pw");
+        assert!(!http.status_page);
+
+        let t = format!(
+            "{SPEC}\n[admin]\nlisten = \"[::1]:6432\"\n[http]\nlisten = \"127.0.0.1:9187\"\n"
+        );
+        let c = parse(&t, &no_env).unwrap();
+        let admin = c.admin.unwrap();
+        assert_eq!(
+            admin.listen,
+            AdminListen::Tcp("[::1]:6432".parse().unwrap())
+        );
+        assert!(admin.password.is_none());
+        let http = c.http.unwrap();
+        assert!(http.password.is_none());
+        assert!(http.status_page);
+    }
+
+    #[test]
+    fn bad_listener_settings_are_refused_without_values() {
+        for section in [
+            "[admin]\nlisten = \"hunter2\"",
+            "[admin]\nlisten = \"unix:\"",
+            "[admin]\nlisten = \"127.0.0.1:1\"\npassword = { ssm = \"hunter2\" }",
+            "[admin]\nlisten = \"127.0.0.1:1\"\npassword = { value = \"hunter2\", env = \"X\" }",
+            "[admin]\nlisten = \"127.0.0.1:1\"\npassword = \"hunter2\"",
+            "[http]\nlisten = \"hunter2\"",
+            "[http]\nlisten = \"127.0.0.1:1\"\npassword = { env = \"UNSET\" }",
+        ] {
+            let e = parse(&format!("{SPEC}\n{section}\n"), &no_env).unwrap_err();
+            assert!(!format!("{e} {e:?}").contains("hunter2"), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_keys_are_still_refused() {
+        for extra in [
+            "[node2]",
+            "[admin]\nlisten = \"127.0.0.1:1\"\nbogus = 1",
+            "[http]\nlisten = \"127.0.0.1:1\"\nbogus = 1",
+        ] {
+            let e = parse(&format!("{SPEC}\n{extra}\n"), &no_env).unwrap_err();
+            assert!(e.to_string().contains("unknown field"), "{extra}: {e}");
+        }
+        let e = with_node("client_idle_timout = \"1m\"").unwrap_err();
+        assert!(e.to_string().contains("unknown field"), "{e}");
     }
 
     #[test]

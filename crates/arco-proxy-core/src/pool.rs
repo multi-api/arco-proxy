@@ -745,6 +745,8 @@ mod tests {
             node,
             upstreams,
             pools,
+            admin: None,
+            http: None,
         }
     }
 
@@ -1457,7 +1459,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn expired_idle_budget_goes_to_waiting_pool() {
         let node = NodeConfig {
-            server_idle_timeout: Duration::ZERO,
+            server_idle_timeout: Duration::from_secs(1),
             ..NodeConfig::default()
         };
         let fake = Fake::default();
@@ -1469,6 +1471,7 @@ mod tests {
         // Park the connection as an already expired idle entry of a (no reaper has run for it).
         let entry = c.entry.take().unwrap();
         drop(c);
+        tokio::time::advance(Duration::from_secs(1)).await;
         {
             let mut st = lock(&a.shared);
             st.pools[a.index].idle.push(entry);

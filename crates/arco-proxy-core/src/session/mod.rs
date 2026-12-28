@@ -1253,6 +1253,8 @@ mod tests {
                 password: Secret::new("pw".into()),
                 pool_size: 1,
             }],
+            admin: None,
+            http: None,
         }
     }
 
