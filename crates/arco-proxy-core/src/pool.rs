@@ -18,13 +18,18 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::config::{Config, PoolConfig, PoolKey};
+use crate::config::{Config, ConfigError, PoolConfig, PoolKey};
 use crate::secret::Secret;
 use crate::server::ServerError;
 
 /// Opens server connections. The production implementation wraps `ServerConn::connect`.
 pub trait Connector: Send + Sync + 'static {
     type Conn: Send + 'static;
+
+    /// Whether `conn` was opened for the pool `key`. `Checkout` derefs mutably, so a caller could swap two
+    /// checkouts' connections; on release a connection that fails this check is closed, never pooled.
+    fn belongs_to(conn: &Self::Conn, key: &PoolKey) -> bool;
+
     fn connect(
         &self,
         pool: &PoolConfig,
@@ -125,13 +130,59 @@ impl<T> UpstreamState<T> {
         Some(entry)
     }
 
-    /// Give free budget to waiting pools in round-robin order, FIFO within a pool.
-    fn dispatch_budget(&mut self) {
+    /// Take the oldest idle connection of some pool other than `me` (round-robin from the cursor), freeing its
+    /// slot and budget unit. The caller closes it outside the lock.
+    fn evict_idle_other(&mut self, me: usize) -> Option<Entry<T>> {
+        let n = self.pools.len();
+        for k in 0..n {
+            let p = (self.cursor + k) % n;
+            if p != me && !self.pools[p].idle.is_empty() {
+                let e = self.pools[p].idle.remove(0);
+                self.free_one(p);
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// Whether releasing a connection of pool `me` should give its budget unit back instead of keeping it:
+    /// the budget is exhausted and another pool has a waiter limited only by budget, and either `me` has no
+    /// waiter of its own or holds more than its fair share.
+    fn should_yield(&mut self, me: usize) -> bool {
+        if self.used < self.max {
+            return false;
+        }
+        let n = self.pools.len();
+        let mut other_starved = false;
+        let mut demand = 0;
+        for p in 0..n {
+            let live = self.has_live_waiter(p);
+            let pool = &self.pools[p];
+            if live || pool.total > pool.idle.len() {
+                demand += 1;
+            }
+            if p != me && live && pool.total < pool.size {
+                other_starved = true;
+            }
+        }
+        if !other_starved {
+            return false;
+        }
+        if !self.has_live_waiter(me) {
+            return true;
+        }
+        let share = (self.max / demand.max(1)).max(1);
+        self.pools[me].total > share
+    }
+
+    /// Give free budget to waiting pools in round-robin order, FIFO within a pool. `skip` is a pool that just
+    /// gave a unit up on purpose and must not get it straight back.
+    fn dispatch_budget(&mut self, skip: Option<usize>) {
         let n = self.pools.len();
         'outer: while self.used < self.max {
             for k in 0..n {
                 let p = (self.cursor + k) % n;
-                if self.pools[p].total >= self.pools[p].size {
+                if Some(p) == skip || self.pools[p].total >= self.pools[p].size {
                     continue;
                 }
                 while self.has_live_waiter(p) {
@@ -159,8 +210,9 @@ pub struct Registry<C: Connector> {
 }
 
 impl<C: Connector> Registry<C> {
-    /// Builds the pools. Nothing is opened until a checkout asks for it.
-    pub fn new(config: &Config, connector: C) -> Self {
+    /// Builds the pools after validating `config`. Nothing is opened until a checkout asks for it.
+    pub fn new(config: &Config, connector: C) -> Result<Self, ConfigError> {
+        config.validate()?;
         let connector = Arc::new(connector);
         let mut pools = BTreeMap::new();
         for (name, upstream) in &config.upstreams {
@@ -205,7 +257,7 @@ impl<C: Connector> Registry<C> {
                 );
             }
         }
-        Self { pools }
+        Ok(Self { pools })
     }
 
     pub fn pool(&self, key: &PoolKey) -> Option<Arc<Pool<C>>> {
@@ -262,7 +314,13 @@ impl<C: Connector> Waiting<C> {
                 self.rx = None;
                 Some(grant)
             }
-            _ => None,
+            Ok(Err(_)) => {
+                // The sender lives in the pool's waiter queue, which the pool (and so this guard's `Arc`) keeps
+                // alive, and every path that removes it sends or checks `is_closed` first. Cannot happen.
+                debug_assert!(false, "waiter sender dropped without a grant");
+                None
+            }
+            Err(_) => None,
         }
     }
 }
@@ -300,9 +358,11 @@ impl<C: Connector> Pool<C> {
         }
     }
 
-    /// Takes an idle connection, opens one if the pool and the upstream have room, or queues (FIFO) for at most
-    /// `wait`. The timeout covers the queue only; opening a connection is bounded by the connector's own timeout.
-    /// Safe to drop at any await point.
+    /// Takes an idle connection, opens one if the pool and the upstream have room, or queues (FIFO).
+    ///
+    /// `wait` bounds only the time spent queued for a slot or a budget unit. Opening a connection once a slot is
+    /// held is bounded by the connector (`connect_timeout`), not by `wait`: a paused upstream may need that long
+    /// to resume. Safe to drop at any await point.
     pub async fn checkout(self: &Arc<Self>, wait: Duration) -> Result<Checkout<C>, CheckoutError> {
         let deadline = Instant::now() + wait;
         let mut expired = Vec::new();
@@ -320,6 +380,11 @@ impl<C: Connector> Pool<C> {
                     break;
                 }
             }
+            if !expired.is_empty() {
+                // Budget freed by expired entries goes through the normal round-robin before this checkout
+                // decides, so it cannot jump ahead of pools that were already waiting.
+                st.dispatch_budget(None);
+            }
             if let Some(e) = found {
                 Step::Ready(e)
             } else if st.pools[i].total < st.pools[i].size
@@ -332,6 +397,14 @@ impl<C: Connector> Pool<C> {
                 let (tx, rx) = oneshot::channel();
                 st.pools[i].waiters.retain(|w| !w.is_closed());
                 st.pools[i].waiters.push_back(tx);
+                if st.pools[i].total < st.pools[i].size && st.used >= st.max {
+                    // Limited only by the upstream budget: idle connections of other pools must not make us
+                    // wait. Close one; the freed unit is dispatched round-robin (we are already queued).
+                    if let Some(e) = st.evict_idle_other(i) {
+                        expired.push(e);
+                        st.dispatch_budget(None);
+                    }
+                }
                 Step::Wait(rx)
             }
         };
@@ -382,20 +455,31 @@ impl<C: Connector> Pool<C> {
     fn free_slot(&self) {
         let mut st = lock(&self.shared);
         st.free_one(self.index);
-        st.dispatch_budget();
+        st.dispatch_budget(None);
     }
 
     /// Returns a connection to this pool: to the first waiter, else to the idle list. A connection past its
     /// lifetime is closed instead.
     fn give_back(self: &Arc<Self>, mut entry: Entry<C::Conn>) {
         let now = Instant::now();
+        let belongs = C::belongs_to(&entry.conn, &self.config.key);
         let mut closing = None;
         let mut start_reaper = false;
         {
             let mut st = lock(&self.shared);
-            if entry.created + self.lifetime <= now {
+            if !belongs {
+                // Not this pool's connection (swapped through DerefMut): same as discard.
                 st.free_one(self.index);
-                st.dispatch_budget();
+                st.dispatch_budget(None);
+                closing = Some(entry);
+            } else if entry.created + self.lifetime <= now {
+                st.free_one(self.index);
+                st.dispatch_budget(None);
+                closing = Some(entry);
+            } else if st.should_yield(self.index) {
+                // Another pool is starved of budget: give this unit back instead of keeping it.
+                st.free_one(self.index);
+                st.dispatch_budget(Some(self.index));
                 closing = Some(entry);
             } else {
                 entry.released = now;
@@ -444,7 +528,7 @@ impl<C: Connector> Pool<C> {
             }
             st.pools[i].idle = keep;
             if !closing.is_empty() {
-                st.dispatch_budget();
+                st.dispatch_budget(None);
             }
             let next = st.pools[i]
                 .idle
@@ -458,6 +542,13 @@ impl<C: Connector> Pool<C> {
         };
         drop(closing);
         next
+    }
+
+    /// (used budget, sum of the totals of all pools of the upstream)
+    #[cfg(test)]
+    fn books(&self) -> (usize, usize) {
+        let st = lock(&self.shared);
+        (st.used, st.pools.iter().map(|p| p.total).sum())
     }
 
     #[cfg(test)]
@@ -549,6 +640,7 @@ mod tests {
 
     struct FakeConn {
         id: usize,
+        key: PoolKey,
         drops: Arc<AtomicUsize>,
     }
     impl Drop for FakeConn {
@@ -566,7 +658,10 @@ mod tests {
     }
     impl Connector for Fake {
         type Conn = FakeConn;
-        async fn connect(&self, _pool: &PoolConfig) -> Result<FakeConn, ServerError> {
+        fn belongs_to(conn: &FakeConn, key: &PoolKey) -> bool {
+            &conn.key == key
+        }
+        async fn connect(&self, pool: &PoolConfig) -> Result<FakeConn, ServerError> {
             if let Some(g) = &self.gate {
                 g.notified().await;
             }
@@ -576,6 +671,7 @@ mod tests {
             let id = self.opens.fetch_add(1, SeqCst);
             Ok(FakeConn {
                 id,
+                key: pool.key.clone(),
                 drops: self.drops.clone(),
             })
         }
@@ -621,7 +717,8 @@ mod tests {
         let reg = Registry::new(
             &config(pools, upstream_max, NodeConfig::default()),
             fake.clone(),
-        );
+        )
+        .unwrap();
         (reg, fake)
     }
 
@@ -825,7 +922,8 @@ mod tests {
             gate: Some(gate.clone()),
             ..Fake::default()
         };
-        let reg = Registry::new(&config(&[("a", 1)], 1, NodeConfig::default()), fake.clone());
+        let reg =
+            Registry::new(&config(&[("a", 1)], 1, NodeConfig::default()), fake.clone()).unwrap();
         let pool = reg.pool(&key("a")).unwrap();
         let t = spawn_checkout(&pool);
         yield_now().await;
@@ -846,7 +944,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn upstream_max_is_shared_and_fair() {
-        let (reg, _fake) = setup(&[("a", 5), ("b", 5)], 4);
+        let (reg, _fake) = setup(&[("a", 4), ("b", 4)], 4);
         let (a, b) = (reg.pool(&key("a")).unwrap(), reg.pool(&key("b")).unwrap());
         let mut a_held = Vec::new();
         for _ in 0..4 {
@@ -950,7 +1048,7 @@ mod tests {
             ..NodeConfig::default()
         };
         let fake = Fake::default();
-        let reg = Registry::new(&config(&[("a", 1)], 1, node), fake.clone());
+        let reg = Registry::new(&config(&[("a", 1)], 1, node), fake.clone()).unwrap();
         let pool = reg.pool(&key("a")).unwrap();
         let c = pool.checkout(W).await.unwrap();
         tokio::time::sleep(Duration::from_secs(101)).await;
@@ -1021,5 +1119,190 @@ mod tests {
         yield_now().await;
         held.discard();
         assert!(bw.await.unwrap().is_ok());
+    }
+
+    /// Used budget and the sum of the pools' totals must both equal the number of live fake connections.
+    fn assert_books(fake: &Fake, pool: &Arc<Pool<Fake>>) {
+        let live = fake.opens.load(SeqCst) - fake.drops.load(SeqCst);
+        assert_eq!(
+            pool.books(),
+            (live, live),
+            "(used, sum of totals) vs live connections"
+        );
+    }
+
+    fn churn(
+        pool: &Arc<Pool<Fake>>,
+        all: &[Arc<Pool<Fake>>],
+        max: usize,
+        cycles: usize,
+    ) -> JoinHandle<()> {
+        let (pool, all) = (pool.clone(), all.to_vec());
+        tokio::spawn(async move {
+            for _ in 0..cycles {
+                let c = pool.checkout(W).await.expect("no waiter may starve");
+                let sum: usize = all.iter().map(|p| p.stats().active).sum();
+                assert!(sum <= max, "upstream budget exceeded: {sum}");
+                yield_now().await;
+                c.release();
+                yield_now().await;
+            }
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_connections_of_another_pool_do_not_block_budget() {
+        let (reg, fake) = setup(&[("a", 2), ("b", 2)], 2);
+        let (a, b) = (reg.pool(&key("a")).unwrap(), reg.pool(&key("b")).unwrap());
+        let c1 = a.checkout(W).await.unwrap();
+        let c2 = a.checkout(W).await.unwrap();
+        c1.release();
+        c2.release();
+        assert_eq!(a.stats().idle, 2);
+        let start = tokio::time::Instant::now();
+        let cb = b.checkout(W).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(fake.drops.load(SeqCst), 1);
+        assert_eq!(a.stats().idle, 1);
+        assert_eq!(b.stats().active, 1);
+        drop(cb);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_pool_yields_budget_on_release() {
+        let (reg, fake) = setup(&[("a", 4), ("b", 4)], 4);
+        let (a, b) = (reg.pool(&key("a")).unwrap(), reg.pool(&key("b")).unwrap());
+        let all = [a.clone(), b.clone()];
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(a.checkout(W).await.unwrap());
+        }
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            tasks.push(churn(&a, &all, 4, 25));
+        }
+        for _ in 0..4 {
+            tasks.push(churn(&b, &all, 4, 25));
+        }
+        yield_now().await;
+        assert_eq!((a.stats().waiting, b.stats().waiting), (4, 4));
+        for c in held {
+            c.release(); // release() only, never discard()
+        }
+        // Fair share is 4 / 2 = 2 each, both pools having demand.
+        assert_eq!((a.stats().active, b.stats().active), (2, 2));
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_books(&fake, &a);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fair_share_with_three_pools() {
+        let (reg, fake) = setup(&[("a", 6), ("b", 6), ("c", 6)], 6);
+        let all: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|n| reg.pool(&key(n)).unwrap())
+            .collect();
+        let mut held = Vec::new();
+        for _ in 0..6 {
+            held.push(all[0].checkout(W).await.unwrap());
+        }
+        let mut tasks = Vec::new();
+        for p in &all {
+            for _ in 0..4 {
+                tasks.push(churn(p, &all, 6, 20));
+            }
+        }
+        yield_now().await;
+        for c in held {
+            c.release();
+        }
+        for p in &all {
+            assert_eq!(p.stats().active, 2);
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_books(&fake, &all[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_idle_budget_goes_to_waiting_pool() {
+        let node = NodeConfig {
+            server_idle_timeout: Duration::ZERO,
+            ..NodeConfig::default()
+        };
+        let fake = Fake::default();
+        let reg = Registry::new(&config(&[("a", 1), ("b", 1)], 1, node), fake.clone()).unwrap();
+        let (a, b) = (reg.pool(&key("a")).unwrap(), reg.pool(&key("b")).unwrap());
+        let mut c = a.checkout(W).await.unwrap();
+        let bw = spawn_checkout(&b);
+        yield_now().await;
+        // Park the connection as an already expired idle entry of a (no reaper has run for it).
+        let entry = c.entry.take().unwrap();
+        drop(c);
+        {
+            let mut st = lock(&a.shared);
+            st.pools[a.index].idle.push(entry);
+        }
+        let aw = spawn_checkout(&a);
+        yield_now().await;
+        // The unit freed by the expired entry goes to the pool that was already waiting, not to a.
+        assert!(bw.is_finished(), "b was already waiting");
+        assert!(bw.await.unwrap().is_ok());
+        assert!(!aw.is_finished());
+        aw.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn swapped_connection_is_closed_not_pooled() {
+        let (reg, fake) = setup(&[("a", 2), ("b", 2)], 4);
+        let (a, b) = (reg.pool(&key("a")).unwrap(), reg.pool(&key("b")).unwrap());
+        let mut ca = a.checkout(W).await.unwrap();
+        let mut cb = b.checkout(W).await.unwrap();
+        std::mem::swap(&mut *ca, &mut *cb);
+        ca.release();
+        cb.release();
+        assert_eq!(fake.drops.load(SeqCst), 2);
+        assert_eq!(
+            a.stats(),
+            PoolStats {
+                idle: 0,
+                active: 0,
+                waiting: 0
+            }
+        );
+        assert_eq!(
+            b.stats(),
+            PoolStats {
+                idle: 0,
+                active: 0,
+                waiting: 0
+            }
+        );
+        assert_books(&fake, &a);
+    }
+
+    #[test]
+    fn registry_rejects_unvalidated_config() {
+        let mut cfg = config(&[("a", 1)], 1, NodeConfig::default());
+        cfg.pools[0].upstream = "nope".into();
+        assert!(Registry::new(&cfg, Fake::default()).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slot_freed_by_yield_for_cancelled_waiter_returns_to_budget() {
+        let (reg, fake) = setup(&[("a", 1), ("b", 1)], 1);
+        let (a, b) = (reg.pool(&key("a")).unwrap(), reg.pool(&key("b")).unwrap());
+        let held = a.checkout(W).await.unwrap();
+        let bw1 = spawn_checkout(&b);
+        yield_now().await;
+        held.release(); // yields: a closes, the unit is granted to bw1
+        bw1.abort(); // never ran
+        let _ = bw1.await;
+        assert_eq!(a.stats().active + b.stats().active, 0);
+        assert_books(&fake, &a);
+        assert!(a.checkout(W).await.is_ok());
     }
 }
