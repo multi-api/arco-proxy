@@ -9,7 +9,7 @@
 //!
 //! # What is tracked
 //!
-//! [`classify`] reads a statement with the proxy's tokenizer and tracks it only when that proves it is one `SET` or
+//! [`classify()`] reads a statement with the proxy's tokenizer and tracks it only when that proves it is one `SET` or
 //! `RESET` whose name is made of `[a-z0-9_.]` and whose value is a comma-separated list of complete tokens: plain
 //! string literals, identifiers, key words, numbers. The statement must be ASCII with no backslash, comment, dollar
 //! quote or parameter, so it reads the same under every client encoding and every `standard_conforming_strings`, and

@@ -600,7 +600,7 @@ mod tests {
         }
     }
 
-    pub(super) fn framed(tag: u8, payload: &[u8]) -> Vec<u8> {
+    fn framed(tag: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = BytesMut::new();
         write_message(&mut out, tag, payload);
         out.to_vec()

@@ -32,7 +32,7 @@ fn micros(seconds: f64) -> Cell {
     number((seconds * 1e6) as u64)
 }
 
-pub(super) type Columns = &'static [(&'static str, ColumnType)];
+type Columns = &'static [(&'static str, ColumnType)];
 
 pub(super) const POOLS: Columns = {
     use ColumnType::*;
