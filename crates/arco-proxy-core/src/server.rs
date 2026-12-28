@@ -401,6 +401,11 @@ impl ServerConn {
         &mut self.session
     }
 
+    /// Outside a transaction: marks the session parameters unless what the server last reported goes with their record.
+    pub(crate) fn compare_session(&mut self) {
+        self.session.compare(&self.params);
+    }
+
     /// Writes `bytes` (already framed messages) to the server and flushes.
     pub async fn send(&mut self, bytes: &[u8]) -> Result<(), ServerError> {
         self.writing = true;
@@ -547,7 +552,10 @@ impl ServerConn {
                     if name == IN_HOT_STANDBY {
                         self.standby_reported = Some(Instant::now());
                     }
-                    self.params.insert(name, value);
+                    let before = self.params.insert(name.clone(), value);
+                    self.session.reported(name, before);
+                } else {
+                    self.session.reported_unreadable();
                 }
             }
             b'Z' => {

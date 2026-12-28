@@ -582,12 +582,17 @@ clients of the same (database, user) pool.
   the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and changed settings
 - **`set_config()`, and settings changed inside functions, are detected only for the parameters PostgreSQL reports to
   clients** (`TimeZone`, `DateStyle`, `client_encoding`, `application_name` and a few more; `search_path` from
-  PostgreSQL 18). The server connection is then reset after that transaction, so the client loses the setting after it
-  and nobody else gets it. **A value of any other parameter set that way (`statement_timeout`, `role`, ...) stays on the
+  PostgreSQL 18). The server connection is then reset after that transaction, also when the client went away in the
+  middle of it, so the client loses the setting after it and nobody else gets it. In doubt the connection is reset too: a
+  `SET` of such a parameter in one batch with other statements costs that round trip, and one more to set what the next
+  client has set. **A value of any other parameter set that way (`statement_timeout`, `role`, ...) stays on the
   server connection and can be seen by the next clients of the same pool** (never of another pool)
-- in both cases where a client loses a setting it hears of it only with the reply to its next statement. If the setting
+- in both cases above where a client loses a setting it hears of it only with the reply to its next statement. If the setting
   was `client_encoding`, or `standard_conforming_strings`, that one statement was written for a value no longer in force:
   its text may be read wrongly. Set these at login, or in a `SET` of their own
+- `SET seed` cannot be undone, so it is not carried to the client's later transactions
+- `RESET` of a parameter the client gave at login gives the server's default only up to the end of the transaction; then
+  the login value is back, and the client is told so with the reply
 
 ## Known gaps before production
 

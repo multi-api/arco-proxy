@@ -13,7 +13,7 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 use arco_proxy_core::protocol::Message;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use test_support::raw::{Frame, RawClient, bind, execute, parse, query, sync, tags, values};
+use test_support::raw::{Frame, RawClient, bind, execute, flush, parse, query, sync, tags, values};
 use test_support::{
     TestPg, TestProxy, admin_client, assert_upstream_encryption, create_tenant, skipped,
     spawn_proxy, test_pg,
@@ -66,6 +66,11 @@ impl Env {
 
 /// Creates tenant `t8_<test>` and starts a proxy with one pool of size 1 for it.
 async fn setup(test: &str) -> Option<Env> {
+    setup_with(test, "").await
+}
+
+/// [`setup`] with more settings of the node.
+async fn setup_with(test: &str, node: &str) -> Option<Env> {
     let Some(pg) = test_pg() else {
         skipped("ARCO_TEST_PG is not set");
         return None;
@@ -74,7 +79,7 @@ async fn setup(test: &str) -> Option<Env> {
     let name = format!("t8_{test}");
     let pw = create_tenant(&pg, &name).await;
     let toml = format!(
-        "[node]\n{}\n\
+        "[node]\n{node}\n{}\n\
          [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
          pool_size = 1\n",
         pg.upstream("main", 10)
@@ -319,9 +324,10 @@ async fn reset_all_clears() {
         "CSZ"
     );
     assert_eq!(show(&mut z, "application_name").await, "other");
-    assert_eq!(tags(&z.query("RESET ALL").await), "CSZ");
+    // The server's default, and then the value that is back for the next transaction (see
+    // `reset_all_reports_the_values_in_force`).
+    assert_eq!(tags(&z.query("RESET ALL").await), "CSSZ");
     assert_eq!(first(&y, "show application_name").await, "");
-    // The replay that restores it is reported to the client (see `reset_all_reports_the_values_in_force`).
     let mut told = Told::of(&z);
     assert_eq!(told.show(&mut z, "application_name").await, "zed");
 }
@@ -680,20 +686,47 @@ async fn reset_all_reports_the_values_in_force() {
     assert_eq!(told.get("application_name"), "zed");
     told.absorb(&z.query("SET application_name = 'other'").await);
     told.assert_truthful(&mut z, &REPORTED).await;
-    // Right after RESET ALL the server has its defaults, and says so.
+    // The server goes back to its own defaults, but the client's next statement runs with its startup values: it is
+    // told those before the ReadyForQuery, in time to write that statement.
     let r = z.query("RESET ALL").await;
     told.absorb(&r);
-    assert_eq!(tags(&r), "CSSZ");
-    assert_eq!(told.get("application_name"), "");
-    assert_eq!(told.get("standard_conforming_strings"), "on");
-    // From the next transaction on, the startup values are back, and reported.
+    assert_eq!(tags(&r), "CSSSSZ");
+    assert_eq!(told.get("application_name"), "zed");
+    assert_eq!(told.get("standard_conforming_strings"), "off");
     told.assert_truthful(&mut z, &REPORTED).await;
     assert_eq!(told.get("application_name"), "zed");
     assert_eq!(told.get("standard_conforming_strings"), "off");
+    // In a transaction the defaults are in force up to its end.
+    z.query("BEGIN").await;
+    told.absorb(&z.query("RESET application_name").await);
+    assert_eq!(told.get("application_name"), "");
+    assert_eq!(told.show(&mut z, "application_name").await, "");
+    told.absorb(&z.query("COMMIT").await);
+    assert_eq!(told.get("application_name"), "zed");
     // DISCARD ALL likewise.
     told.absorb(&z.query("DISCARD ALL").await);
     told.assert_truthful(&mut z, &REPORTED).await;
     assert_eq!(told.get("application_name"), "zed");
+}
+
+/// A client that gave its encoding at login and resets it writes its next statement in the one that statement is read in.
+#[tokio::test]
+async fn a_reset_startup_encoding_is_told_before_the_next_statement() {
+    let Some(env) = setup("resetenc").await else {
+        return;
+    };
+    let mut a = env
+        .raw_with(&[("client_encoding", "LATIN1")])
+        .await
+        .unwrap();
+    let mut told = Told::of(&a);
+    for sql in ["RESET client_encoding", "RESET ALL", "DISCARD ALL"] {
+        told.absorb(&a.query(sql).await);
+        assert_eq!(told.get("client_encoding"), "LATIN1", "{sql}");
+        told.absorb(&a.exchange(&one_batch(&[sql])).await);
+        assert_eq!(told.get("client_encoding"), "LATIN1", "{sql} in a batch");
+        assert_eq!(told.show(&mut a, "client_encoding").await, "LATIN1");
+    }
 }
 
 /// A SET in a block committed with an extended-protocol COMMIT is kept.
@@ -770,6 +803,7 @@ fn one_batch(sql: &[&str]) -> Vec<Frame> {
 const TO_ROME: &str = "select set_config('TimeZone', 'Europe/Rome', false)";
 const TO_UTC: &str = "select set_config('TimeZone', 'UTC', false)";
 const TO_TOKYO: &str = "set timezone = 'Asia/Tokyo'";
+const BACK_TO_TOKYO: &str = "select set_config('TimeZone', 'Asia/Tokyo', false)";
 
 /// A tracked statement for a parameter does not vouch for what a function makes of the same parameter in the same
 /// transaction. `plain` never sets one; `tokyo` has set the very text that the proxy may believe is in force.
@@ -845,8 +879,26 @@ async fn a_function_after_a_tracked_statement_reaches_nobody_else() {
             ]],
         ),
     ];
+    // The client has a value of its own, and `DISCARD ALL` clears its record at once.
+    let discarded = [
+        (
+            "discard all, rollback, back",
+            vec![
+                vec![query(TO_TOKYO)],
+                one_batch(&["discard all", "rollback", BACK_TO_TOKYO]),
+            ],
+        ),
+        (
+            "discard all, rollback, back, in two batches",
+            vec![
+                vec![query(TO_TOKYO)],
+                one_batch(&["discard all", "begin", BACK_TO_TOKYO]),
+                one_batch(&["rollback", BACK_TO_TOKYO]),
+            ],
+        ),
+    ];
     let mut wrong = Vec::new();
-    for (route, exchanges) in routes {
+    for (route, exchanges) in routes.into_iter().chain(discarded) {
         for next in ["plain", "tokyo"] {
             let (mut a, mut b) = (env.raw().await, env.raw().await);
             let expected = if next == "tokyo" {
@@ -871,36 +923,187 @@ async fn a_function_after_a_tracked_statement_reaches_nobody_else() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Leaves without a word, with Terminate, or by saying nothing until the proxy cuts it off.
+#[derive(Clone, Copy, Debug)]
+enum Leave {
+    Disconnect,
+    Terminate,
+    Silence,
+}
+
+async fn leave(mut c: RawClient, how: Leave) {
+    match how {
+        Leave::Disconnect => {}
+        Leave::Terminate => c.send(b'X', &[]).await,
+        Leave::Silence => while c.try_recv().await.is_some() {},
+    }
+}
+
+/// `sql` in one extended-protocol batch that a Flush ends: the server answers all but does not say what changed.
+fn unsynced(sql: &[&str]) -> Vec<Frame> {
+    let mut frames = one_batch(sql);
+    *frames.last_mut().unwrap() = flush();
+    frames
+}
+
+/// A transaction that the proxy ends itself, because its client is gone, is compared with the record like any other.
+#[tokio::test]
+async fn a_transaction_the_proxy_ends_leaves_nothing_to_others() {
+    let node = "idle_in_transaction_timeout = \"1s\"";
+    let Some(env) = setup_with("setleave", node).await else {
+        return;
+    };
+    let queries =
+        |sql: &[&'static str]| -> Vec<Vec<Frame>> { sql.iter().map(|s| vec![query(s)]).collect() };
+    let chain = "commit and chain";
+    let routes = [
+        ("chain", queries(&["begin", TO_ROME, chain])),
+        (
+            "set, then chain",
+            queries(&["begin", TO_TOKYO, TO_ROME, chain]),
+        ),
+        (
+            "chain, then an error",
+            queries(&["begin", TO_ROME, chain, "select 1/0"]),
+        ),
+        ("flush", vec![unsynced(&["begin", TO_ROME, "commit"])]),
+        (
+            "set, then flush",
+            vec![unsynced(&["begin", TO_TOKYO, TO_ROME, "commit"])],
+        ),
+        (
+            "discard all, then flush",
+            vec![vec![query(TO_TOKYO)], unsynced(&["discard all"])],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (route, exchanges) in &routes {
+        for how in [Leave::Disconnect, Leave::Terminate, Leave::Silence] {
+            for next in ["plain", "tokyo"] {
+                let (mut a, mut b) = (env.raw().await, env.raw().await);
+                let expected = if next == "tokyo" {
+                    b.query(TO_TOKYO).await;
+                    "Asia/Tokyo"
+                } else {
+                    "UTC"
+                };
+                a.query("select 1").await;
+                for frames in exchanges {
+                    if frames.last() != Some(&flush()) {
+                        a.exchange(frames).await;
+                        continue;
+                    }
+                    a.send_all(frames).await;
+                    let mut left = frames.iter().filter(|f| f.0 == b'E').count();
+                    while left > 0 {
+                        left -= usize::from(a.recv().await.tag == b'C');
+                    }
+                }
+                leave(a, how).await;
+                let seen = values(&b.query("show timezone").await).remove(0);
+                if seen != expected {
+                    wrong.push(format!("{route}, {how:?}: {next} has {seen}"));
+                }
+                b.query("discard all").await;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The check of a domain runs while a value is bound, and no statement answers for it.
+#[tokio::test]
+async fn a_function_run_by_a_bind_reaches_nobody_else() {
+    let Some(env) = setup("setbind").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    for sql in [
+        "create function f(text) returns boolean language plpgsql as \
+         $$ begin perform set_config('TimeZone', 'Europe/Rome', false); return true; end $$",
+        "create domain d as text check (f(value))",
+    ] {
+        assert_eq!(tags(&a.query(sql).await), "CZ", "{sql}");
+    }
+    b.query(TO_TOKYO).await;
+    let set = [parse("", TO_TOKYO, &[]), bind("", "", &[]), execute("", 0)];
+    let checked = parse("s", "select $1::d", &[]);
+    let bound = bind("", "s", &["x"]);
+    let together = [&set[..], &[checked.clone(), bound.clone(), sync()]].concat();
+    // Prepared before, so that only the Bind is in the batch.
+    let prepared = [&set[..], &[bound, sync()]].concat();
+    for (route, frames, replies) in [
+        ("prepared in the batch", together, "12C12SZ"),
+        ("prepared before", prepared, "12C2SZ"),
+    ] {
+        assert_eq!(tags(&a.exchange(&frames).await), replies, "{route}");
+        let seen = values(&b.query("show timezone").await).remove(0);
+        assert_eq!(seen, "Asia/Tokyo", "{route}");
+        a.query("reset timezone").await;
+    }
+}
+
+/// `transaction_timeout` is named like the settings a transaction ends, but it is one of the session.
+#[tokio::test]
+async fn transaction_timeout_belongs_to_its_client() {
+    let Some(env) = setup("txtimeout").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    let version: u32 = show(&mut a, "server_version_num").await.parse().unwrap();
+    if version < 170_000 {
+        return skipped("transaction_timeout is new in PostgreSQL 17");
+    }
+    a.query("set transaction_timeout = '5s'").await;
+    assert_eq!(show(&mut b, "transaction_timeout").await, "0");
+    assert_eq!(show(&mut a, "transaction_timeout").await, "5s");
+}
+
+/// `seed` cannot be reset (an error since PostgreSQL 16), so it is not tracked.
+#[tokio::test]
+async fn a_seed_does_not_disturb_the_next_client() {
+    let Some(env) = setup("setseed").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    assert_eq!(tags(&a.query("set seed = 0.5").await), "CZ");
+    b.send_query("select 1").await;
+    let mut seen = String::new();
+    while let Some(m) = b.try_recv().await {
+        seen.push(m.tag as char);
+        if m.tag == b'Z' {
+            break;
+        }
+    }
+    assert_eq!(seen, "TDCZ");
+}
+
 /// Whatever a client runs, in whatever framing, the next one has its own settings: a few thousand random statements
-/// from one client, and after each transaction another that has set a value itself, or none.
+/// from one client, and after each transaction another that has set a value itself, or none. Now and then the first client
+/// goes away in the middle, and the proxy ends its transaction.
 #[tokio::test]
 async fn random_transactions_leave_no_reported_parameter_behind() {
     const SEED: u64 = 20_261_222;
-    const ROUNDS: usize = 600;
+    const ROUNDS: usize = 3000;
     let Some(env) = setup("setrandom").await else {
         return;
     };
-    let statements = [
-        TO_TOKYO,
-        "set timezone = 'Europe/Paris'",
-        "set timezone = 'UTC'",
-        "reset timezone",
-        "reset all",
-        "set local timezone = 'Asia/Tokyo'",
-        TO_ROME,
-        TO_UTC,
-        "select set_config('TimeZone', 'Asia/Tokyo', false)",
-        "select set_config('TimeZone', 'Europe/Paris', true)",
-        "do $$ begin set timezone = 'Europe/Rome'; end $$",
+    let ends = [
+        "begin",
+        "commit",
+        "rollback",
+        "rollback",
+        "commit and chain",
+        "commit and chain",
+        "rollback and chain",
+    ];
+    let rest = [
         "savepoint s",
         "rollback to s",
         "release s",
-        "commit and chain",
-        "rollback and chain",
         "select 1/0",
         "select 1",
-        "begin",
-        "commit",
+        "discard all",
     ];
     let mut others = Vec::new();
     for own in [None, Some("Asia/Tokyo"), Some("Europe/Paris")] {
@@ -912,17 +1115,63 @@ async fn random_transactions_leave_no_reported_parameter_behind() {
     }
     let mut a = env.raw().await;
     let mut r = StdRng::seed_from_u64(SEED);
+    let mut wrong = Vec::new();
     for round in 0..ROUNDS {
-        let sql: Vec<&str> = (0..r.random_range(1..6))
-            .map(|_| statements[r.random_range(0..statements.len())])
+        // Few statements in each round, one or two of each kind and all about one zone, so that those that matter together
+        // often meet: a function may well give the value that was there.
+        let zone = ["Asia/Tokyo", "Europe/Paris"][r.random_range(0..2)];
+        let own = format!("set timezone = '{zone}'");
+        let local = format!("set local timezone = '{zone}'");
+        let call = format!("select set_config('TimeZone', '{zone}', false)");
+        let call_local = format!("select set_config('TimeZone', '{zone}', true)");
+        let inside = format!("do $$ begin set timezone = '{zone}'; end $$");
+        let tracked = [
+            &own,
+            "set timezone = 'UTC'",
+            "reset timezone",
+            "reset all",
+            &local,
+        ];
+        let by_function = [&call, &call, TO_UTC, TO_ROME, &call_local, &inside];
+        let some: Vec<&str> = [&tracked[..], &by_function, &ends, &ends, &rest]
+            .iter()
+            .map(|kind| kind[r.random_range(0..kind.len())])
             .collect();
-        let block = r.random_bool(0.6);
+        if r.random_bool(0.4) {
+            a.query(&own).await;
+        }
+        let mut sql: Vec<&str> = (0..r.random_range(1..8))
+            .map(|_| some[r.random_range(0..some.len())])
+            .collect();
+        // It runs only as the first statement outside a transaction.
+        let discard = r.random_bool(0.35);
+        if discard {
+            sql.insert(0, "discard all");
+        }
+        let block = !discard && r.random_bool(0.6);
         if block {
             a.query("begin").await;
         }
-        let mut rest = &sql[..];
-        while !rest.is_empty() {
-            let (now, later) = rest.split_at(r.random_range(1..=rest.len()));
+        let mut left = &sql[..];
+        let mut end = if r.random_bool(0.8) {
+            "commit"
+        } else {
+            "rollback"
+        };
+        while !left.is_empty() {
+            let (now, later) = left.split_at(r.random_range(1..=left.len()));
+            if r.random_bool(0.25) {
+                // Goes away: in the middle of a batch the server has answered in whole or in part, or between two.
+                if r.random_bool(0.7) {
+                    a.send_all(&unsynced(now)).await;
+                    let quiet = Duration::from_millis(10);
+                    while tokio::time::timeout(quiet, a.recv()).await.is_ok() {}
+                }
+                let how = [Leave::Disconnect, Leave::Terminate][r.random_range(0..2)];
+                leave(std::mem::replace(&mut a, env.raw().await), how).await;
+                end = "gone";
+                break;
+            }
             if r.random_bool(0.5) {
                 a.exchange(&one_batch(now)).await;
             } else if r.random_bool(0.2) {
@@ -932,19 +1181,22 @@ async fn random_transactions_leave_no_reported_parameter_behind() {
                     a.query(s).await;
                 }
             }
-            rest = later;
+            left = later;
         }
-        let end = if r.random_bool(0.8) {
-            "commit"
-        } else {
-            "rollback"
-        };
-        a.query(end).await;
-        let n = r.random_range(0..others.len());
+        if end != "gone" {
+            a.query(end).await;
+        }
+        // Half of the time the one without any setting, for whom nothing is replayed on a clean connection.
+        let n = [0, 0, 1, 2][r.random_range(0..4)];
         let (c, own) = &mut others[n];
         let seen = values(&c.query("show timezone").await).remove(0);
-        assert_eq!(seen, *own, "round {round}, block {block}, {end}: {sql:#?}");
+        if seen != *own {
+            wrong.push(format!(
+                "round {round}: {seen} for {own}; block {block}, {end}: {sql:?}"
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
 }
 
 /// `DateStyle` has two halves, and a `SET` may name one: the other stays as it was. What the client has afterwards is
@@ -966,4 +1218,42 @@ async fn half_a_datestyle_leaves_the_other_half_alone() {
         [&*of_b, &*of_a, &*again],
         ["ISO, MDY", "German, MDY", "ISO, MDY"]
     );
+}
+
+/// What a client gave at login may be half a `DateStyle` too (`DateStyle=ISO`, as pgjdbc sends): the other half is the
+/// server's, never that of the client before. And a half set along with something else is kept as the whole it gave.
+#[tokio::test]
+async fn half_a_datestyle_is_completed_by_nobody_else() {
+    let Some(env) = setup("halfstart").await else {
+        return;
+    };
+    let mut german = env.raw().await;
+    german.query("set datestyle = 'German'").await;
+    assert_eq!(show(&mut german, "datestyle").await, "German, DMY");
+    // Logs in, and is served, on the connection the other left.
+    let iso = [("DateStyle", "ISO")];
+    let mut first = env.raw_with(&iso).await.unwrap();
+    let mut told = Told::of(&first);
+    assert_eq!(told.get("DateStyle"), "ISO, MDY", "at login");
+    german.query("select 1").await;
+    assert_eq!(told.show(&mut first, "datestyle").await, "ISO, MDY");
+    let mut second = env.raw_with(&iso).await.unwrap();
+    assert_eq!(show(&mut second, "datestyle").await, "ISO, MDY");
+
+    let mut mixed = env.raw().await;
+    mixed.query("set datestyle = 'German, MDY'").await;
+    mixed
+        .exchange(&one_batch(&["set datestyle = 'DMY'", "select 1"]))
+        .await;
+    second.query("select 1").await;
+    let shown = values(&mixed.query("show datestyle").await).remove(0);
+    assert_eq!(shown, "German, DMY");
+
+    // One taken back in the same transaction leaves what was given at login, not what the server had.
+    let german = [("DateStyle", "German")];
+    let mut back = env.raw_with(&german).await.unwrap();
+    let batch = ["set datestyle = 'MDY'", "reset datestyle", "select 1"];
+    back.exchange(&one_batch(&batch)).await;
+    let shown = values(&back.query("show datestyle").await).remove(0);
+    assert_eq!(shown, "German, DMY");
 }

@@ -1160,6 +1160,9 @@ where
             if msg.tag == b'W' {
                 return self.refuse_copy_both(in_transaction).await;
             }
+            if msg.tag == b'Z' && conn.tx_status() == b'I' {
+                self.params.tell_restored(&mut self.out);
+            }
             write_message(&mut self.out, msg.tag, &msg.payload);
             match msg.tag {
                 b'Z' => {
@@ -1533,6 +1536,9 @@ where
         }
         self.params
             .on_batch_reply(&msg, conn.session_mut(), &self.replies);
+        if msg.tag == b'Z' && conn.tx_status() == b'I' {
+            self.params.tell_restored(&mut self.out);
+        }
         let event = self.replies.on_server(
             &msg,
             &mut self.out,
@@ -1705,10 +1711,10 @@ where
     /// still reset and returned. Either way the reply, with the ParameterStatus values told, is already in the
     /// client's output buffer.
     async fn release_and_flush(&mut self) -> Result<(), SessionError> {
-        let dirty = self
-            .checkout
-            .as_ref()
-            .is_some_and(|conn| conn.session().is_dirty());
+        let dirty = self.checkout.as_mut().is_some_and(|conn| {
+            conn.compare_session();
+            conn.session().is_dirty()
+        });
         if !dirty {
             let released = self.release();
             return tokio::join!(released, self.flush()).1;
@@ -1772,6 +1778,7 @@ where
         let Some(mut conn) = self.end_transaction() else {
             return;
         };
+        self.params.abandon(conn.session_mut());
         let unlinked = self.shared.cancels.unlink(self.cancel_pid);
         if std::mem::take(&mut self.poisoned) {
             self.shared
@@ -1850,9 +1857,11 @@ async fn replay(params: &SessionParams, conn: &mut ServerConn) -> Result<(), Ser
     Ok(())
 }
 
-/// Returns an idle connection to its pool. One whose session parameters the proxy lost track of (dirty) runs
+/// Returns an idle connection to its pool, the only way back for one that anything was run on. One whose session
+/// parameters the proxy lost track of (dirty), or whose reported values are not those of its record, runs
 /// [`RESET_SESSION`] first, in one round trip, and is closed if that fails. Returns when it was given back.
 async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) -> Instant {
+    conn.compare_session();
     if conn.session().is_dirty() {
         match tokio::time::timeout(ROLLBACK_TIMEOUT, conn.simple(RESET_SESSION)).await {
             Ok(Ok(())) if conn.tx_status() == b'I' => conn.session_mut().clear(),

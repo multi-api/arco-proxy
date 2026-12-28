@@ -26,13 +26,20 @@
 //!
 //! What a function changed (`set_config()`, a `SET` in its body) has no `SET` tag. If PostgreSQL reports the parameter
 //! it is noticed all the same. The record of a connection goes with the values it reported when it was last known to
-//! match. A tracked statement moves that value to what is reported by its ReadyForQuery, provided nothing but tracked
-//! statements and `BEGIN` ran since the one before; if anything else did, what the statement gave is not known, even if
-//! nothing was reported (a value that changes and changes back is not). When the transaction ends, the connection is
-//! marked dirty if a value that is not known has been committed, or if a value last reported is not the one that goes
-//! with the record. So a connection that is not marked reports exactly what belongs to its record. In doubt it costs a
-//! reset, and the client keeps what its tracked statements set. A transaction without a report or a tracked statement
-//! costs nothing but noting that something ran.
+//! match ([`ServerSession`] keeps those that were reported anew since). A tracked statement moves that value to what is
+//! reported by its ReadyForQuery, provided nothing but tracked statements and `BEGIN` ran since the one before; if
+//! anything else did, or a statement was only prepared or bound, which can run a function too, what the statement gave is
+//! not known, even if nothing was reported (a value that changes and changes back is not). A connection is marked dirty
+//! if a value that is not known has been committed, or if, on its way back to its pool, a value last reported is not the
+//! one that goes with the record. That comparison ([`ServerSession::compare`]) is made of every connection that goes
+//! back, whoever ended its transaction: the client, or the proxy after the client had gone. So for each parameter
+//! PostgreSQL reports, a connection that is not marked has the value that belongs to its record. In doubt it costs a
+//! reset, and then the replay of what the next client has set; the client keeps what its tracked statements set. A
+//! transaction without a report or a tracked statement costs nothing but noting that something ran.
+//!
+//! `DateStyle` is the one reported parameter whose new value can depend on the one before: a `SET` may name one half of
+//! it. What a client's `SET` left is recorded whole, as reported; what it gave at login is set after a `RESET`, so that
+//! the other half is the server's default, as in a session of its own.
 //!
 //! Not noticed: a parameter PostgreSQL does not report (`statement_timeout`, `role`, `search_path` before 18, ...). A value
 //! that a function gives it stays on the connection for the next clients of the pool.
@@ -45,6 +52,10 @@
 //! connection every reported value that differs from what it was told is sent to it, whether it changed through the
 //! client's own statement, the replay, or an earlier client. So when the replies to the client's statements reach it,
 //! what it was told is what is in force on the connection.
+//!
+//! A `RESET` (or `RESET ALL`, `DISCARD ALL`) of a parameter that the client gave at login puts the server's default in
+//! force, up to the end of the transaction; from the next one on the login value is replayed. The client is told both, the
+//! second ahead of the ReadyForQuery that ends the transaction.
 //!
 //! It is not known to it in time in one place: the first statement on a connection is written before the connection is
 //! chosen, and the differences are sent ahead of its reply, not before it runs. So that statement may have been composed
@@ -162,14 +173,17 @@ enum Value {
     Text(String),
 }
 
-/// A change to `name`, or `Local` for the `transaction_*` parameters (a transaction ends them), or `None`
-/// (unreadable) for the role and the session authorization, which `RESET ALL` does not undo.
+/// A change to `name`, or `Local` for the characteristics of the current transaction, which end with it, or `None`
+/// (unreadable) for what `RESET ALL` does not undo: the role, the session authorization, and `seed`, for which `RESET`
+/// is an error since PostgreSQL 16.
 fn tracked(name: &str, value: Value) -> Option<SetStmt> {
-    if matches!(name, "role" | "session_authorization") {
-        return None;
-    }
-    if name.starts_with("transaction_") {
-        return Some(SetStmt::Local);
+    match name {
+        "role" | "session_authorization" | "seed" => return None,
+        // By name: `transaction_timeout` (PostgreSQL 17) is a setting of the session like any other.
+        "transaction_isolation" | "transaction_read_only" | "transaction_deferrable" => {
+            return Some(SetStmt::Local);
+        }
+        _ => {}
     }
     let name = name.to_string();
     Some(match value {
@@ -493,8 +507,13 @@ impl ParamState {
     pub fn diff_sql(&self, server: &ParamState) -> Option<String> {
         let mut stmts: Vec<(&str, String)> = Vec::new();
         for (name, value) in &self.0 {
-            if server.0.get(name) != Some(value) {
-                stmts.push((name, format!("SET {name} = {value}")));
+            match server.0.get(name) {
+                Some(there) if there == value => {}
+                // A value given at login may be one half of it: the other is the default, not what is there.
+                Some(_) if name == "datestyle" => {
+                    stmts.push((name, format!("RESET {name}; SET {name} = {value}")));
+                }
+                _ => stmts.push((name, format!("SET {name} = {value}"))),
             }
         }
         for name in server.0.keys() {
@@ -531,6 +550,12 @@ pub struct ServerSession {
     state: ParamState,
     /// Something the proxy could not track changed the parameters: [`RESET_SESSION`] before reuse.
     dirty: bool,
+    /// The parameters reported since the connection was last known to match its record, each with the value that goes
+    /// with the record (`None`: it was not reported before): the one before, or the one a committed statement was seen
+    /// to give.
+    due: BTreeMap<String, Option<String>>,
+    /// A parameter was reported since then that is not readable as text.
+    unreadable: bool,
 }
 
 impl ServerSession {
@@ -546,9 +571,35 @@ impl ServerSession {
         self.dirty = true;
     }
 
-    /// After `RESET ALL` or `DISCARD ALL`: the connection is back to its defaults.
+    /// After [`RESET_SESSION`]: the connection has its defaults, and reports them.
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// The server reported the parameter `name`; before, it had reported `before`.
+    pub(crate) fn reported(&mut self, name: String, before: Option<String>) {
+        // The role of the server is nothing a client changes.
+        if name != IN_HOT_STANDBY {
+            self.due.entry(name).or_insert(before);
+        }
+    }
+
+    /// The server reported a parameter whose name or value is not text.
+    pub(crate) fn reported_unreadable(&mut self) {
+        self.unreadable = true;
+    }
+
+    /// To be called when the connection is in no transaction, with what it last reported: marks it unless that is what
+    /// goes with the record. Every connection passes here on its way back to its pool, however its transaction ended.
+    pub(crate) fn compare(&mut self, reported: &BTreeMap<String, String>) {
+        let due = std::mem::take(&mut self.due);
+        // The client may know of a parameter that only another server reports.
+        let differs = |(name, value): (&String, &Option<String>)| {
+            reported
+                .get(name)
+                .is_some_and(|now| Some(now) != value.as_ref())
+        };
+        self.dirty |= std::mem::take(&mut self.unreadable) || due.iter().any(differs);
     }
 }
 
@@ -570,13 +621,14 @@ pub(crate) struct SessionParams {
     portals: HashMap<Vec<u8>, Option<SetStmt>>,
     /// The last value the client was told for each reported parameter.
     told: BTreeMap<String, String>,
-    /// Reported parameters, each with the value that goes with the record of the connection: the one before the
-    /// current transaction, or the one a committed statement was seen to give. Any other parameter has not changed.
-    due: BTreeMap<String, Option<String>>,
-    /// Something other than tracked statements ran since the last ReadyForQuery.
+    /// What the client was told at login of the parameters it gave: the values they have when it does not change them.
+    login: BTreeMap<String, String>,
+    /// Something other than tracked statements ran, or may have, since the last ReadyForQuery.
     mixed: bool,
-    /// A parameter was reported in this transaction that is not readable as text.
-    unreadable: bool,
+    /// A parameter went back to what it was at login since the client was last outside a transaction.
+    restored: bool,
+    /// A `SET datestyle` was committed whose whole value is not known yet.
+    half_datestyle: bool,
 }
 
 /// A tracked statement whose transaction has not ended.
@@ -608,9 +660,10 @@ impl SessionParams {
             unnamed: None,
             portals: HashMap::new(),
             told: BTreeMap::new(),
-            due: BTreeMap::new(),
+            login: BTreeMap::new(),
             mixed: false,
-            unreadable: false,
+            restored: false,
+            half_datestyle: false,
         }
     }
 
@@ -623,6 +676,9 @@ impl SessionParams {
     /// The ParameterStatus set sent at login.
     pub(crate) fn told_at_login(&mut self, reported: &[(String, String)]) {
         self.told = reported.iter().cloned().collect();
+        let given = |name: &str| self.startup.0.keys().any(|k| k.eq_ignore_ascii_case(name));
+        let login = self.told.iter().filter(|(name, _)| given(name));
+        self.login = login.map(|(k, v)| (k.clone(), v.clone())).collect();
     }
 
     /// A ParameterStatus from the connection this client holds: written to `out` unless the client was already told
@@ -637,13 +693,11 @@ impl SessionParams {
         match pair {
             Some((name, value)) if self.told.get(name).map(String::as_str) == Some(value) => {}
             Some((name, value)) => {
-                let before = self.told.insert(name.to_string(), value.to_string());
-                self.due.entry(name.to_string()).or_insert(before);
+                self.told.insert(name.to_string(), value.to_string());
                 out.extend_from_slice(&parameter_status(name, value));
             }
             // Not readable as text: passed on as it came. The client has to be told again whatever comes next.
             None => {
-                self.unreadable = true;
                 name.map(|name| self.told.remove(name));
                 write_message(out, msg.tag, &msg.payload);
             }
@@ -659,6 +713,22 @@ impl SessionParams {
     ) {
         for (name, value) in reported {
             if self.told.get(name) != Some(value) {
+                self.told.insert(name.clone(), value.clone());
+                out.extend_from_slice(&parameter_status(name, value));
+            }
+        }
+    }
+
+    /// To be called at a ReadyForQuery outside a transaction, before it is written. `RESET` gives the server's default,
+    /// but the client's next statement runs with what it gave at login: it is told that now, in time to write it.
+    pub(crate) fn tell_restored(&mut self, out: &mut BytesMut) {
+        if !std::mem::take(&mut self.restored) {
+            return;
+        }
+        for (name, value) in &self.login {
+            let key = name.to_ascii_lowercase();
+            if self.client.get(&key) == self.startup.get(&key) && self.told.get(name) != Some(value)
+            {
                 self.told.insert(name.clone(), value.clone());
                 out.extend_from_slice(&parameter_status(name, value));
             }
@@ -689,6 +759,8 @@ impl SessionParams {
     /// `server` ran [`SessionParams::diff_sql`].
     pub(crate) fn replayed(&self, server: &mut ServerSession) {
         server.state = self.client.clone();
+        // Nothing but the proxy's statements ran: whatever was reported goes with the record.
+        server.due.clear();
     }
 
     /// A simple Query is about to be relayed.
@@ -717,7 +789,9 @@ impl SessionParams {
         self.on_reply(msg, server, stmt);
     }
 
-    /// Classifies what each `Execute` of `reqs` runs, in order, from the `Parse` behind its portal.
+    /// Classifies what each `Execute` of `reqs` runs, in order, from the `Parse` behind its portal. Notes whether anything
+    /// else in the batch can run a function: preparing a statement evaluates its constants, and binding it plans it and
+    /// checks the values, with no CommandComplete to tell. (What is executed has one.)
     pub(crate) fn tag_batch(
         &mut self,
         reqs: &[Request],
@@ -725,11 +799,15 @@ impl SessionParams {
     ) -> Vec<Option<SetStmt>> {
         let mut parsed: HashMap<&[u8], Option<SetStmt>> = HashMap::new();
         let mut executes = Vec::new();
+        // The unnamed statement is a BEGIN of this batch.
+        let mut begins = false;
         for r in reqs {
             match r {
                 Request::Parse { name, body, .. } => {
                     let s = classify_bytes(body.query());
+                    self.mixed |= !runs_no_function(body.query(), s.as_ref());
                     if name.is_empty() {
+                        begins = is_begin(body.query());
                         self.unnamed = s;
                     } else {
                         parsed.insert(name, s);
@@ -737,13 +815,16 @@ impl SessionParams {
                 }
                 Request::Bind { stmt, msg } => {
                     let s = if stmt.is_empty() {
+                        self.mixed |= !tracks(self.unnamed.as_ref()) && !begins;
                         self.unnamed.clone()
                     } else if let Some(s) = parsed.get(stmt.as_slice()) {
                         s.clone()
                     } else {
-                        statements
-                            .get(stmt)
-                            .and_then(|(_, body)| classify_bytes(body.query()))
+                        let stored = statements.get(stmt);
+                        let sql = stored.as_ref().map_or(&[][..], |(_, body)| body.query());
+                        let s = classify_bytes(sql);
+                        self.mixed |= !runs_no_function(sql, s.as_ref());
+                        s
                     };
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
                     if self.portals.len() < MAX_PORTALS || self.portals.contains_key(portal) {
@@ -771,9 +852,18 @@ impl SessionParams {
         self.failed = false;
         self.savepoint = false;
         self.portals.clear();
-        self.due.clear();
         self.mixed = false;
-        self.unreadable = false;
+        self.restored = false;
+        self.half_datestyle = false;
+    }
+
+    /// The client is gone, and the proxy ends its transaction. What it held is rolled back, except for a `DISCARD ALL`,
+    /// which counted at once, or whatever a statement that commits by itself took along: marked, to be sure.
+    pub(crate) fn abandon(&mut self, server: &mut ServerSession) {
+        if !self.held.is_empty() {
+            server.mark_dirty();
+        }
+        self.forget_transaction();
     }
 
     /// What PostgreSQL last reported of the parameters `stmt` names.
@@ -801,15 +891,12 @@ impl SessionParams {
         }
     }
 
-    /// The transaction ended. Whether what is reported is not what goes with the record of the connection.
-    fn out_of_step(&mut self) -> bool {
-        let unreadable = std::mem::take(&mut self.unreadable);
-        let due = std::mem::take(&mut self.due);
-        // The role of the server is nothing a client changes.
-        unreadable
-            || due.iter().any(|(name, value)| {
-                self.told.get(name) != value.as_ref() && name != IN_HOT_STANDBY
-            })
+    /// The held changes were rolled back. A `DISCARD ALL` counted at once, and what it left was not seen.
+    fn roll_back(&mut self, server: &mut ServerSession) {
+        if self.held.iter().any(|h| h.stmt == SetStmt::ResetAll) {
+            server.mark_dirty();
+        }
+        self.held.clear();
     }
 
     /// `stmt`: what the statement that a CommandComplete `SET`/`RESET` answers does (`None` if unknown).
@@ -839,7 +926,7 @@ impl SessionParams {
                         if self.savepoint && !self.held.is_empty() {
                             server.mark_dirty();
                         }
-                        self.held.clear();
+                        self.roll_back(server);
                     }
                     b"SAVEPOINT" => self.savepoint = true,
                     b"PREPARE TRANSACTION" => {
@@ -850,7 +937,10 @@ impl SessionParams {
                     }
                     b"DISCARD ALL" => {
                         self.client = self.startup.clone();
-                        server.clear();
+                        self.restored = true;
+                        self.half_datestyle = false;
+                        server.state = ParamState::default();
+                        server.dirty = false;
                         // For the values it leaves.
                         self.held.clear();
                         self.held.push(Held {
@@ -873,16 +963,15 @@ impl SessionParams {
                 if msg.payload.first() == Some(&b'I') {
                     // The transaction ended: an implicit one commits unless it failed.
                     if self.failed {
-                        // `DISCARD ALL` counted at once, and whether an error after it undid it is not known.
-                        if self.held.iter().any(|h| h.stmt == SetStmt::ResetAll) {
-                            server.mark_dirty();
-                        }
-                        self.held.clear();
+                        self.roll_back(server);
                     } else {
                         self.commit(server);
                     }
-                    if self.out_of_step() {
-                        server.mark_dirty();
+                    if std::mem::take(&mut self.half_datestyle)
+                        && self.client.get("datestyle").is_some()
+                        && let Some(whole) = self.told.get("DateStyle").and_then(|v| e_literal(v))
+                    {
+                        self.client.0.insert("datestyle".into(), whole);
                     }
                     self.savepoint = false;
                     self.portals.clear();
@@ -897,11 +986,30 @@ impl SessionParams {
         self.settle();
         for Held { mut stmt, gives } in std::mem::take(&mut self.held) {
             // A `SET` may name one half of it; the record needs both.
-            if let (SetStmt::Set { name, value }, Gives::Seen(seen)) = (&mut stmt, &gives)
+            if let SetStmt::Set { name, value } = &mut stmt
                 && name == "datestyle"
-                && let Some(whole) = seen.first().and_then(|(_, v)| e_literal(v))
             {
-                *value = whole;
+                match &gives {
+                    Gives::Seen(seen) => {
+                        if let Some(whole) = seen.first().and_then(|(_, v)| e_literal(v)) {
+                            *value = whole;
+                        }
+                        self.half_datestyle = false;
+                    }
+                    // The connection is marked below; the client's value is known when all is reported.
+                    Gives::Open | Gives::Unknown => self.half_datestyle = true,
+                }
+            }
+            match &stmt {
+                SetStmt::Reset { name } => {
+                    self.restored = true;
+                    self.half_datestyle &= name != "datestyle";
+                }
+                SetStmt::ResetAll => {
+                    self.restored = true;
+                    self.half_datestyle = false;
+                }
+                _ => {}
             }
             let mut next = self.client.clone();
             next.apply_over(&stmt, &self.startup);
@@ -913,7 +1021,8 @@ impl SessionParams {
             server.state.apply(&stmt);
             match gives {
                 Gives::Seen(values) => {
-                    self.due
+                    server
+                        .due
                         .extend(values.into_iter().map(|(k, v)| (k, Some(v))));
                 }
                 Gives::Open | Gives::Unknown => {
@@ -924,6 +1033,22 @@ impl SessionParams {
             }
         }
     }
+}
+
+/// `BEGIN` or `START TRANSACTION`.
+fn is_begin(sql: &[u8]) -> bool {
+    let first = Lexer::new(sql, false).next();
+    matches!(first, Some(Ok(t)) if t.is("begin") || t.is("start"))
+}
+
+/// A `SET` or `RESET` the proxy can read: preparing and binding it runs nothing.
+fn tracks(stmt: Option<&SetStmt>) -> bool {
+    stmt.is_some_and(|s| *s != SetStmt::Unreadable)
+}
+
+/// Whether preparing and binding `sql`, classified as `stmt`, certainly runs no function.
+fn runs_no_function(sql: &[u8], stmt: Option<&SetStmt>) -> bool {
+    tracks(stmt) || is_begin(sql)
 }
 
 fn command_tag(msg: &Message) -> &[u8] {
@@ -1187,7 +1312,7 @@ mod tests {
                 "SET extra_float_digits = -1",
                 set("extra_float_digits", "-1"),
             ),
-            ("SET seed = 0.5", set("seed", "0.5")),
+            ("SET geqo_seed = 0.5", set("geqo_seed", "0.5")),
             ("SET x TO DEFAULT", reset("x")),
             ("SET x = default", reset("x")),
             ("SET TIME ZONE LOCAL", reset("timezone")),
@@ -1217,6 +1342,14 @@ mod tests {
             ),
             ("SET CONSTRAINTS ALL DEFERRED", Some(SetStmt::Local)),
             ("SET transaction_read_only = on", Some(SetStmt::Local)),
+            // Named like them, but settings of the session.
+            (
+                "SET transaction_timeout = '5s'",
+                set("transaction_timeout", "'5s'"),
+            ),
+            ("RESET transaction_timeout", reset("transaction_timeout")),
+            // It cannot be reset.
+            ("SET seed = 0.5", Some(SetStmt::Unreadable)),
             ("RESET statement_timeout", reset("statement_timeout")),
             ("reset ALL;", Some(SetStmt::ResetAll)),
             ("RESET TIME ZONE", reset("timezone")),
@@ -1495,6 +1628,21 @@ mod tests {
         }
     }
 
+    /// What a connection does with a message of its server, of whose values `reported` is what it last said.
+    fn arrives(m: &Message, srv: &mut ServerSession, reported: &mut BTreeMap<String, String>) {
+        if m.tag != b'S' {
+            return;
+        }
+        let mut parts = m.payload.split(|b| *b == 0).map(std::str::from_utf8);
+        match (parts.next().unwrap(), parts.next().unwrap()) {
+            (Ok(name), Ok(value)) => {
+                let before = reported.insert(name.into(), value.into());
+                srv.reported(name.into(), before);
+            }
+            _ => srv.reported_unreadable(),
+        }
+    }
+
     /// Feeds a simple Query `sql` and its replies.
     fn run(p: &mut SessionParams, server: &mut ServerSession, sql: &str, replies: &[Message]) {
         p.start_query(sql.as_bytes());
@@ -1513,13 +1661,18 @@ mod tests {
         let mut p = SessionParams::new(ParamState::default());
         p.told_at_login(&pairs(&[("TimeZone", "UTC")]));
         let mut srv = ServerSession::default();
+        let mut reported = BTreeMap::from([("TimeZone".to_string(), "UTC".to_string())]);
         let mut step = |sql: &str, replies: &[Message]| {
             p.start_query(sql.as_bytes());
             for m in replies {
+                arrives(m, &mut srv, &mut reported);
                 p.on_query_reply(m, &mut srv);
                 if m.tag == b'S' {
                     p.relay_status(m, &mut BytesMut::new());
                 }
+            }
+            if replies.last().unwrap().payload[..] == b"I"[..] {
+                srv.compare(&reported);
             }
             let dirty = srv.is_dirty();
             srv.dirty = false;
@@ -1569,18 +1722,22 @@ mod tests {
         // Each inner list ends with a ReadyForQuery; whether the connection is to be reset at the end.
         let dirty = |cycles: &[(&str, &[Message])]| {
             let mut p = SessionParams::new(ParamState::default());
-            p.told_at_login(&pairs(&[("TimeZone", "UTC"), ("is_superuser", "off")]));
+            let login = pairs(&[("TimeZone", "UTC"), ("is_superuser", "off")]);
+            p.told_at_login(&login);
+            let mut reported = login.into_iter().collect();
             let mut srv = ServerSession::default();
             for (sql, replies) in cycles {
                 p.start_query(sql.as_bytes());
                 for m in *replies {
+                    arrives(m, &mut srv, &mut reported);
                     p.on_query_reply(m, &mut srv);
                     if m.tag == b'S' {
                         p.relay_status(m, &mut BytesMut::new());
                     }
                 }
             }
-            assert!(p.held.is_empty() && p.due.is_empty() && !p.mixed);
+            srv.compare(&reported);
+            assert!(p.held.is_empty() && srv.due.is_empty() && !p.mixed);
             srv.is_dirty()
         };
         let (idle, open) = (rfq(b'I'), rfq(b'T'));
