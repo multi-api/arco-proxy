@@ -464,7 +464,7 @@ const FLUSH: &str = "select pg_stat_force_next_flush() from public.t limit 1";
 async fn xact_commits(admin: &Client, db: &str) -> i64 {
     admin
         .query_one(
-            "select xact_commit from pg_stat_database where datname = $1",
+            "select xact_commit + xact_rollback from pg_stat_database where datname = $1",
             &[&db],
         )
         .await
@@ -473,9 +473,9 @@ async fn xact_commits(admin: &Client, db: &str) -> i64 {
 }
 
 /// Transactions the backend ran while `work` ran. Every simple query is one transaction, and the replay of a diff
-/// is one more, so `pg_stat_database.xact_commit` counts round trips. The backend's statistics are flushed by
-/// `pg_stat_force_next_flush()` (PostgreSQL 15+) before its ReadyForQuery; that call counts one. It reads table `t`:
-/// a backend with no pending relation statistics skips the flush, database counters included.
+/// is one more, so `xact_commit + xact_rollback` of `pg_stat_database` counts round trips. The backend's statistics
+/// are flushed by `pg_stat_force_next_flush()` (PostgreSQL 15+) before its ReadyForQuery; that call counts one. It
+/// reads table `t`: a backend with no pending relation statistics skips the flush, database counters included.
 async fn transactions_during(
     env: &Env,
     admin: &Client,
@@ -560,6 +560,144 @@ async fn equal_state_costs_no_round_trip() {
     })
     .await;
     assert!(n >= 20, "replays are counted: {n}");
+}
+
+/// One round of a case: what a client sends, one group of frames for each ReadyForQuery.
+type Exchanges = Vec<Vec<Frame>>;
+
+/// Each statement as a simple Query of its own.
+fn simply(sql: &[&str]) -> Exchanges {
+    sql.iter().map(|s| vec![query(s)]).collect()
+}
+
+/// Each statement in an extended batch of its own.
+fn extended(sql: &[&str]) -> Exchanges {
+    sql.iter().map(|s| one_batch(&[s])).collect()
+}
+
+/// Transactions of ten rounds by `c`, counted as by [`transactions_during`], and the tags of all it was told. `c`
+/// flushes the statistics itself: only its own backend can, and another client would have other parameters. Its
+/// first `select 1` is outside the count: it takes off the server what the client before left there.
+async fn transactions_of_rounds(
+    env: &Env,
+    admin: &Client,
+    mut c: RawClient,
+    round: &[Vec<Frame>],
+) -> (i64, Vec<String>) {
+    c.query("select 1").await;
+    assert_eq!(tags(&c.query(FLUSH).await), "TDCZ");
+    let before = xact_commits(admin, &env.name).await;
+    let mut told = Vec::new();
+    for _ in 0..10 {
+        for frames in round {
+            told.push(tags(&c.exchange(frames).await));
+        }
+    }
+    assert_eq!(tags(&c.query(FLUSH).await), "TDCZ");
+    (xact_commits(admin, &env.name).await - before, told)
+}
+
+/// What ten rounds cost on a direct connection and through the proxy: the lowest of three tries for each, since an
+/// autovacuum worker can only add to a count.
+async fn cost_directly_and_through_the_proxy(
+    env: &Env,
+    admin: &Client,
+    round: &[Vec<Frame>],
+) -> (i64, i64) {
+    let (mut direct, mut proxied) = (i64::MAX, i64::MAX);
+    for _ in 0..3 {
+        let c = RawClient::connect_host(&env.pg.host, env.pg.port, &env.name, &env.name, &env.pw)
+            .await
+            .expect("direct connection");
+        let (n, expected) = transactions_of_rounds(env, admin, c, round).await;
+        direct = direct.min(n);
+        let (n, told) = transactions_of_rounds(env, admin, env.raw().await, round).await;
+        proxied = proxied.min(n);
+        assert_eq!(told, expected, "the proxy answers as the server does");
+    }
+    (direct, proxied)
+}
+
+/// What needs no reset and no added round trip must go on needing none: each case costs as many transactions through
+/// the proxy as on a direct connection, where a replay, a reset and a question to the server would each be one more.
+#[tokio::test]
+async fn what_is_free_stays_free() {
+    let Some(env) = setup("free").await else {
+        return;
+    };
+    // Autovacuum runs transactions in the database too; keep it off the tenant's table.
+    admin_client(&env.pg, &env.name)
+        .await
+        .batch_execute("ALTER TABLE t SET (autovacuum_enabled = false)")
+        .await
+        .unwrap();
+    let admin = admin_client(&env.pg, "postgres").await;
+    let version: i32 = first(&admin, "show server_version_num")
+        .await
+        .parse()
+        .unwrap();
+    if version < 150_000 {
+        // As in `equal_state_costs_no_round_trip`.
+        skipped(&format!(
+            "this measure needs PostgreSQL 15 or later (server_version_num {version})"
+        ));
+        return;
+    }
+
+    let mut cases: Vec<(String, Exchanges)> = Vec::new();
+    for set in [
+        "set app.tenant = '7'",
+        "set local app.tenant = '7'",
+        "set statement_timeout = '7s'",
+    ] {
+        let sql = ["begin", set, "select 1", "commit"];
+        cases.push((format!("{set}: simple"), simply(&sql)));
+        cases.push((format!("{set}: extended"), extended(&sql)));
+        cases.push((format!("{set}: one batch"), vec![one_batch(&sql)]));
+    }
+    let tenant = "set app.tenant = '7'";
+    let others: [&[&str]; 7] = [
+        // Laravel's nested transaction.
+        &[
+            "begin",
+            tenant,
+            "savepoint s",
+            "select 1",
+            "release s",
+            "commit",
+        ],
+        &[
+            "begin",
+            "savepoint s",
+            "select 1/0",
+            "rollback to s",
+            "commit",
+        ],
+        &["begin", tenant, "select 1/0", "rollback"],
+        &["set statement_timeout = 'x'"],
+        &["begin", tenant, "commit and chain", "select 1", "commit"],
+        &["begin", "do $$ begin end $$", tenant, "commit"],
+        &["set timezone = 'Europe/Rome'"],
+    ];
+    for sql in others {
+        cases.push((sql.join("; "), simply(sql)));
+    }
+
+    let mut dear = Vec::new();
+    for (name, round) in &cases {
+        let (direct, proxied) = cost_directly_and_through_the_proxy(&env, &admin, round).await;
+        eprintln!("{name}: direct {direct}, proxy {proxied}");
+        if proxied != direct {
+            dear.push(format!("{name}: direct {direct}, proxy {proxied}"));
+        }
+    }
+    assert!(dear.is_empty(), "no longer free: {dear:#?}");
+
+    // The measure sees a reset.
+    let round = simply(&["set statement_timeout = 1; select 1"]);
+    let (direct, proxied) = cost_directly_and_through_the_proxy(&env, &admin, &round).await;
+    eprintln!("a case that resets: direct {direct}, proxy {proxied}");
+    assert!(proxied > direct, "direct {direct}, proxy {proxied}");
 }
 
 /// What a raw client has been told about reported parameters: the ParameterStatus set at login, then every
