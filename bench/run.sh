@@ -309,7 +309,8 @@ cat <<MARKDOWN
 MARKDOWN
 
 # The targets of section 7 of the design. One that this run was not set up for says why, never "met". Memory is judged on
-# the KiB that were read, not on the rounded figures of the full table.
+# the KiB that were read, not on the rounded figures of the full table, and shown with enough digits that a miss by one
+# KiB does not read as the limit.
 awk -F'|' -v instance="$proxy_instance" -v plain="$([ "$sslmode" = disable ] && echo 1)" -v vcpus="$vcpus" \
   -v idle="$idle" -v burst="$burst" -v clients="$clients" -v before="$proxy_before" -v after="$proxy_after" \
   -v held="$proxy_held" '
@@ -331,14 +332,14 @@ awk -F'|' -v instance="$proxy_instance" -v plain="$([ "$sslmode" = disable ] && 
     if (why == "" && idle != 5000) why = idle " clients asked for, not 5000"
     line("5,000 idle TLS clients within 200 MB resident on a t4g.nano", why,
       held == idle && after * 1024 <= 200e6,
-      sprintf("%.1f MB with %d clients held", after * 1024 / 1e6, held))
+      sprintf("%.3f MB with %d clients held", after * 1024 / 1e6, held))
 
     why = not_either()
     if (why == "" && !plain) why = "run with TLS"
     if (why == "" && idle != 5000) why = idle " clients asked for, not 5000"
     if (why == "" && held != idle) why = held " of " idle " clients held"
     line("no more than 10 KB for an idle client without TLS", why, (after - before) * 1024 <= 10000 * held,
-      plain && held > 0 ? sprintf("%.1f KB a client, %d held", (after - before) * 1.024 / held, held) : "-")
+      plain && held > 0 ? sprintf("%.4f KB a client, %d held", (after - before) * 1.024 / held, held) : "-")
 
     pgbench(1, "simple"); pgbench(1, "prepared"); pgbench(2, "simple"); pgbench(2, "prepared")
 

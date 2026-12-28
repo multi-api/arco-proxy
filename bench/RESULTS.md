@@ -8,6 +8,9 @@ for one run. The runs are three on each instance type ([which](README.md#steps))
 each under a heading of its own, and give each row of "Targets" the result and number of the run that judges it. A row
 for the `t4g.small` goes beside that of the `t4g.nano` where the target does not name a machine.
 
+This page never records a verdict from an image or a harness checkout whose commit ends in `-dirty`. The instance types
+are the ones declared by whoever ran the harness, not detected.
+
 ## Run
 
 | | |

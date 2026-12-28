@@ -56,6 +56,11 @@ something was not committed. The tables print it as the commit of the image, bes
 the harness, and `server.sh` refuses an image that has none. The tag `arco-proxy:<version>` stays the same from one
 commit to the next: read that row. The image ID is that of the local Docker, not a registry digest.
 
+**No verdict is recorded from an image whose commit ends in `-dirty`**, nor from such a checkout of the harness: nobody
+could build it again. The harness does not refuse one, so look at the "Run" table before you copy a `met` or `missed`.
+The instance types are those you declare in `BENCH_PROXY_INSTANCE`, `BENCH_LOAD_INSTANCE` and `BENCH_DB_INSTANCE`;
+nothing detects them, and a wrong one gives a wrong verdict.
+
 In the database, as its master user, the role and database the benchmark uses (`\password` asks for the password and
 sends only its verifier):
 
@@ -133,7 +138,8 @@ asks what that costs in CPU. This makes an image of the same commit, with the sa
 at the root of the repository, on the machine that builds the released image:
 
 ```sh
-docker build -t arco-proxy:glibc --build-arg REVISION="$(git rev-parse HEAD)" -f - . <<'DOCKERFILE'
+dirty="$([ -z "$(git status --porcelain)" ] || echo -dirty)"
+docker build -t arco-proxy:glibc --build-arg REVISION="$(git rev-parse HEAD)$dirty" -f - . <<'DOCKERFILE'
 FROM rust:1.100.1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
