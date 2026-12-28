@@ -33,5 +33,5 @@ An input that fails is written to `fuzz/artifacts/<target>/`, and the script nam
 copy it into `fuzz/corpus/<target>/` and run the target again: the corpus is run first. Once it is understood, add it to
 the unit tests of the parser and take it out of the corpus if it was only copied there to repeat it.
 
-`.github/workflows/fuzz.yml` runs every target for ten minutes once a week, and when started by hand. A new target is
+`.github/workflows/fuzz.yml` runs every target for ten minutes when it is started by hand. A new target is
 also named in its matrix and in `Cargo.toml`; the script fails while the matrix and `fuzz_targets/` differ.

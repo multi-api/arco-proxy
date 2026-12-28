@@ -73,7 +73,7 @@ jobs:
             fi
           done <<'SENTENCES'
           README.md|Not there yet: a published release
-          README.md|The CI workflow has never run
+          README.md|has never run
           README.md|Vulnerability reports are not yet accepted
           docs/operations.md|Nothing is published yet
           SECURITY.md|Reports are not yet accepted

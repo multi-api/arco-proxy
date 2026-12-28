@@ -4,18 +4,15 @@ name: Fuzz
 # fuzz/README.md). What one run finds worth keeping, the corpus, is cached for the next. An input that fails is attached
 # to the run as an artifact, fuzz-<target>.
 #
-# OWNER, decide this before the repository becomes public: whoever can read the repository can then read an input that
-# crashes a parser, in the artifact and in the log of the run, before the defect is fixed. The smallest way to keep it
-# private is to encrypt the artifact to a public key kept in the repository and to print only the FAILED line.
-#
-# While the repository is private its minutes are counted, so this runs once a week. GitHub drops a cache that nobody
-# has used for 7 days, so a weekly run may find none and start anew. Once the repository is public, the line below can
-# take the place of the weekly one, to run every night, which also keeps the corpus:
-#     - cron: "23 3 * * *"
+# It is started by hand only (Actions, Fuzz, Run workflow). In a public repository whoever can read it can also read an
+# input that crashes a parser, in the artifact and in the log of the run, before the defect is fixed; so there is no
+# schedule until that is decided. The smallest way to keep such an input private is to encrypt the artifact to a public
+# key kept in the repository and to print only the FAILED line. With that in place, a nightly schedule also keeps the
+# corpus, which GitHub drops when nobody has used the cache for 7 days:
+#     schedule:
+#       - cron: "23 3 * * *"
 
 on:
-  schedule:
-    - cron: "23 3 * * 1"
   workflow_dispatch:
 
 permissions: {}
