@@ -61,12 +61,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::Write as _;
-use std::ops::Range;
 
 use bytes::BytesMut;
 
 use super::extended::{Replies, Request};
-use super::statements::{ClientStatements, Tok, lex_spans, split_cstr};
+use super::statements::{ClientStatements, Lexer, MAX_NAME_BYTES, Tok, Token, split_cstr};
 use crate::protocol::{Message, parameter_status, write_message};
 use crate::server::IN_HOT_STANDBY;
 
@@ -140,46 +139,22 @@ pub fn classify(sql: &str) -> Option<SetStmt> {
 
 /// [`classify`] for statement text as it comes off the wire.
 pub(crate) fn classify_bytes(sql: &[u8]) -> Option<SetStmt> {
-    // Cheap filter, so the text of other statements is not tokenized: a leading SET/RESET, or a leading comment.
-    let start = sql
-        .iter()
-        .position(|c| !c.is_ascii_whitespace())
-        .unwrap_or(sql.len());
-    let rest = &sql[start..];
-    let word_end = rest
-        .iter()
-        .position(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') || *c >= 0x80))
-        .unwrap_or(rest.len());
-    let word = &rest[..word_end];
-    let set_like = word.eq_ignore_ascii_case(b"set") || word.eq_ignore_ascii_case(b"reset");
-    if !set_like && !matches!(rest.first(), Some(b'-' | b'/')) {
+    let mut toks = Lexer::new(sql, false);
+    let mut first = toks.next()?.ok()?;
+    let commented = first.kind == Tok::Comment;
+    while first.kind == Tok::Comment {
+        first = toks.next()?.ok()?;
+    }
+    let is_set = first.is("set");
+    if !is_set && !first.is("reset") {
         return None;
     }
-    let Some((toks, spans)) = lex_spans(sql, false) else {
-        return set_like.then_some(SetStmt::Unreadable);
-    };
-    let is_set = match toks.iter().find(|t| **t != Tok::Comment) {
-        Some(Tok::Word(w)) if w == b"set" => true,
-        Some(Tok::Word(w)) if w == b"reset" => false,
-        _ => return None,
-    };
-    if toks.contains(&Tok::Comment) || !sql.is_ascii() || sql.contains(&b'\\') {
-        return Some(SetStmt::Unreadable);
-    }
-    let mut end = toks.len();
-    while end > 0 && toks[end - 1] == Tok::Semi {
-        end -= 1;
-    }
-    if toks[..end].contains(&Tok::Semi) {
-        return Some(SetStmt::Unreadable);
-    }
-    let stmt = Stmt {
-        sql,
-        toks: &toks[..end],
-        spans: &spans[..end],
-    };
-    let parsed = if is_set { stmt.set() } else { stmt.reset() };
-    Some(parsed.unwrap_or(SetStmt::Unreadable))
+    let plain = !commented && sql.is_ascii() && !sql.contains(&b'\\');
+    let parsed = plain.then(|| {
+        let rest = Rest::after(toks)?;
+        if is_set { rest.set() } else { rest.reset() }
+    });
+    Some(parsed.flatten().unwrap_or(SetStmt::Unreadable))
 }
 
 enum Value {
@@ -203,201 +178,266 @@ fn tracked(name: &str, value: Value) -> Option<SetStmt> {
     })
 }
 
-/// A lexed statement without its trailing semicolons, known to be ASCII.
-struct Stmt<'a> {
-    sql: &'a [u8],
-    toks: &'a [Tok],
-    spans: &'a [Range<usize>],
+/// What is left of a statement known to be ASCII, read token by token. Trailing semicolons are its end. Everything that
+/// returns `None` (a comment, a second statement, text that does not lex or is not of the expected form) makes the
+/// statement unreadable. It allocates only for a name and a value short enough to be tracked.
+#[derive(Clone)]
+struct Rest<'a> {
+    /// `None` at the end.
+    token: Option<Token<'a>>,
+    after: Lexer<'a>,
 }
 
-impl Stmt<'_> {
-    fn len(&self) -> usize {
-        self.toks.len()
+impl<'a> Rest<'a> {
+    fn after(lexer: Lexer<'a>) -> Option<Self> {
+        let mut rest = Self {
+            token: None,
+            after: lexer,
+        };
+        rest.advance()?;
+        Some(rest)
     }
 
-    fn word(&self, i: usize) -> Option<&[u8]> {
-        match self.toks.get(i) {
-            Some(Tok::Word(w)) => Some(w),
-            _ => None,
+    fn advance(&mut self) -> Option<()> {
+        self.token = self.after.next().transpose().ok()?;
+        match self.token.map(|t| t.kind) {
+            Some(Tok::Comment) => None,
+            Some(Tok::Semi) => {
+                self.token = None;
+                let ends = |t: Result<Token<'_>, _>| t.is_ok_and(|t| t.kind == Tok::Semi);
+                self.after.all(ends).then_some(())
+            }
+            _ => Some(()),
         }
     }
 
-    fn is(&self, i: usize, keyword: &str) -> bool {
-        self.word(i) == Some(keyword.as_bytes())
+    fn at_end(&self) -> bool {
+        self.token.is_none()
     }
 
-    fn text(&self, i: usize) -> &str {
-        // The statement was checked to be ASCII.
-        std::str::from_utf8(&self.sql[self.spans[i].clone()]).unwrap_or("")
+    /// Whether the next token is `word`; if so it is passed.
+    fn takes(&mut self, word: &str) -> Option<bool> {
+        let is = self.token.is_some_and(|t| t.is(word));
+        if is {
+            self.advance()?;
+        }
+        Some(is)
     }
 
-    fn is_punct(&self, i: usize, p: &str) -> bool {
-        matches!(self.toks.get(i), Some(Tok::Other)) && self.text(i) == p
+    /// As [`Self::takes`], for one byte of punctuation.
+    fn takes_punct(&mut self, p: u8) -> Option<bool> {
+        let is = self
+            .token
+            .is_some_and(|t| t.kind == Tok::Other && t.text == [p]);
+        if is {
+            self.advance()?;
+        }
+        Some(is)
+    }
+
+    /// Whether `words`, separated by spaces, are all that is left.
+    fn is_just(&self, words: &str) -> bool {
+        let mut rest = self.clone();
+        words.split(' ').all(|w| rest.takes(w) == Some(true)) && rest.at_end()
+    }
+
+    /// `Local`, if the rest is part of the same statement.
+    fn local(mut self) -> Option<SetStmt> {
+        while !self.at_end() {
+            self.advance()?;
+        }
+        Some(SetStmt::Local)
     }
 
     /// `SET` statements.
-    fn set(&self) -> Option<SetStmt> {
-        let mut i = 1;
-        if self.is(i, "local") {
-            return Some(SetStmt::Local);
+    fn set(mut self) -> Option<SetStmt> {
+        if self.takes("local")? {
+            return self.local();
         }
-        if self.is(i, "session") {
-            if self.is(i + 1, "characteristics") {
-                return self.characteristics(i + 2);
+        if self.takes("session")? {
+            if self.takes("characteristics")? {
+                return self.characteristics();
             }
-            if self.is(i + 1, "authorization") {
+            if self.takes("authorization")? {
                 return None;
             }
-            i += 1;
         }
-        if self.is(i, "time") && self.is(i + 1, "zone") {
-            return self.time_zone(i + 2);
+        let mut zone = self.clone();
+        if zone.takes("time")? && zone.takes("zone")? {
+            return zone.time_zone();
         }
-        if self.is(i, "names") {
-            return self.names(i + 1);
+        if self.takes("names")? {
+            return self.names();
         }
-        if self.is(i, "transaction") || self.is(i, "constraints") {
-            return Some(SetStmt::Local);
+        if self.takes("transaction")? || self.takes("constraints")? {
+            return self.local();
         }
-        let (name, i) = self.name(i)?;
-        if !(self.is(i, "to") || self.is_punct(i, "=")) {
+        let name = self.name()?;
+        if !(self.takes("to")? || self.takes_punct(b'=')?) {
             return None;
         }
-        tracked(&name, self.value(i + 1)?)
+        if self.is_just("default") {
+            return tracked(&name, Value::Default);
+        }
+        tracked(&name, self.value()?)
     }
 
     /// `RESET` statements.
-    fn reset(&self) -> Option<SetStmt> {
-        match self.len() {
-            2 if self.is(1, "all") => return Some(SetStmt::ResetAll),
-            3 if self.is(1, "time") && self.is(2, "zone") => {
-                return tracked("timezone", Value::Default);
-            }
-            4 if self.is(1, "transaction") && self.is(2, "isolation") && self.is(3, "level") => {
-                return Some(SetStmt::Local);
-            }
-            _ => {}
+    fn reset(mut self) -> Option<SetStmt> {
+        if self.is_just("all") {
+            return Some(SetStmt::ResetAll);
         }
-        let (name, i) = self.name(1)?;
-        if i != self.len() {
+        if self.is_just("time zone") {
+            return tracked("timezone", Value::Default);
+        }
+        if self.is_just("transaction isolation level") {
+            return Some(SetStmt::Local);
+        }
+        let name = self.name()?;
+        if !self.at_end() {
             return None;
         }
         tracked(&name, Value::Default)
     }
 
-    /// A parameter name: identifiers joined by dots, lower-cased. Returns it and the index after it.
-    fn name(&self, mut i: usize) -> Option<(String, usize)> {
+    /// A parameter name: identifiers joined by dots, lower-cased, at most [`MAX_NAME_BYTES`].
+    fn name(&mut self) -> Option<String> {
         let mut name = String::new();
         loop {
-            let w = self.word(i)?;
-            if !w.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+            let word = self.token.filter(|t| t.kind == Tok::Word)?.text;
+            let plain = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+            if name.len() + word.len() > MAX_NAME_BYTES || !word.iter().all(plain) {
                 return None;
             }
-            name.push_str(std::str::from_utf8(w).ok()?);
-            i += 1;
-            if !self.is_punct(i, ".") {
-                return Some((name, i));
+            name.push_str(std::str::from_utf8(word).ok()?);
+            self.advance()?;
+            if !self.takes_punct(b'.')? {
+                name.make_ascii_lowercase();
+                return Some(name);
             }
             name.push('.');
-            i += 1;
         }
     }
 
-    /// `DEFAULT`, or items separated by commas up to the end of the statement.
-    fn value(&self, mut i: usize) -> Option<Value> {
-        if i + 1 == self.len() && self.is(i, "default") {
-            return Some(Value::Default);
+    /// Items separated by commas up to the end of the statement, at most [`MAX_PARAM_BYTES`].
+    fn value(self) -> Option<Value> {
+        let mut len = 0;
+        self.clone().items(&mut |piece| len += piece.len())?;
+        if len > MAX_PARAM_BYTES {
+            return None;
         }
-        let mut items = Vec::new();
+        let mut value = String::with_capacity(len);
+        self.items(&mut |piece| value.push_str(piece))?;
+        Some(Value::Text(value))
+    }
+
+    /// Hands out the text of [`Self::value`] in pieces.
+    fn items(mut self, put: &mut dyn FnMut(&str)) -> Option<()> {
         loop {
-            let (item, next) = self.item(i)?;
-            items.push(item);
-            if next == self.len() {
-                return Some(Value::Text(items.join(", ")));
+            self.item(put)?;
+            if self.at_end() {
+                return Some(());
             }
-            if !self.is_punct(next, ",") {
+            if !self.takes_punct(b',')? {
                 return None;
             }
-            i = next + 1;
+            put(", ");
         }
     }
 
     /// One complete value token: a plain string literal, a quoted identifier, a word, or a number with an optional
-    /// sign. Returns its text and the index after it.
-    fn item(&self, i: usize) -> Option<(String, usize)> {
-        let text = self.text_at(i)?;
-        match self.toks[i] {
-            Tok::Word(_) if text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') => {
-                Some((text.to_string(), i + 1))
-            }
-            Tok::Quoted(_) => Some((text.to_string(), i + 1)),
-            Tok::Other if text.starts_with('\'') => Some((text.to_string(), i + 1)),
-            Tok::Other if is_number(text) => Some((text.to_string(), i + 1)),
-            Tok::Other if matches!(text, "-" | "+") => {
-                let digits = self.text_at(i + 1).filter(|t| is_number(t))?;
-                Some((format!("{text}{digits}"), i + 2))
-            }
-            _ => None,
+    /// sign.
+    fn item(&mut self, put: &mut dyn FnMut(&str)) -> Option<()> {
+        if self.takes_punct(b'-')? {
+            put("-");
+            return self.number(put);
         }
+        if self.takes_punct(b'+')? {
+            put("+");
+            return self.number(put);
+        }
+        let token = self.token?;
+        // The statement was checked to be ASCII.
+        let text = std::str::from_utf8(token.text).ok()?;
+        let plain = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        match token.kind {
+            Tok::Word if text.bytes().all(plain) => {}
+            Tok::Quoted => {}
+            Tok::Other if text.starts_with('\'') => {}
+            _ => return self.number(put),
+        }
+        put(text);
+        self.advance()
     }
 
-    fn text_at(&self, i: usize) -> Option<&str> {
-        (i < self.len()).then(|| self.text(i))
+    fn number(&mut self, put: &mut dyn FnMut(&str)) -> Option<()> {
+        let token = self.token.filter(|t| t.kind == Tok::Other)?;
+        put(std::str::from_utf8(token.text)
+            .ok()
+            .filter(|t| is_number(t))?);
+        self.advance()
+    }
+
+    /// Whether one token is left.
+    fn is_last(&self) -> bool {
+        let mut rest = self.clone();
+        !rest.at_end() && rest.advance().is_some() && rest.at_end()
     }
 
     /// `SET TIME ZONE`: `LOCAL`, `DEFAULT`, or one string or identifier (not a number: as an interval of hours it
     /// means something else than the same text given to `timezone`).
-    fn time_zone(&self, i: usize) -> Option<SetStmt> {
-        if i + 1 != self.len() {
-            return None;
-        }
-        if self.is(i, "local") || self.is(i, "default") {
+    fn time_zone(self) -> Option<SetStmt> {
+        if self.is_just("local") || self.is_just("default") {
             return tracked("timezone", Value::Default);
         }
-        let (item, _) = self.item(i)?;
-        if item.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+') {
+        if !self.is_last() || self.token?.text[0].is_ascii_digit() {
             return None;
         }
-        tracked("timezone", Value::Text(item))
+        tracked("timezone", self.value()?)
     }
 
     /// `SET NAMES [ 'encoding' | DEFAULT ]`.
-    fn names(&self, i: usize) -> Option<SetStmt> {
-        if i == self.len() || (i + 1 == self.len() && self.is(i, "default")) {
+    fn names(self) -> Option<SetStmt> {
+        if self.at_end() || self.is_just("default") {
             return tracked("client_encoding", Value::Default);
         }
-        let text = self.text_at(i)?;
-        if i + 1 != self.len() || !matches!(self.toks[i], Tok::Other) || !text.starts_with('\'') {
+        if !self.is_last() || !self.token?.text.starts_with(b"'") {
             return None;
         }
-        tracked("client_encoding", Value::Text(text.to_string()))
+        tracked("client_encoding", self.value()?)
     }
 
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION` with exactly one mode.
-    fn characteristics(&self, i: usize) -> Option<SetStmt> {
-        if !(self.is(i, "as") && self.is(i + 1, "transaction")) {
+    fn characteristics(mut self) -> Option<SetStmt> {
+        const ISOLATION: &str = "default_transaction_isolation";
+        const READ_ONLY: &str = "default_transaction_read_only";
+        const DEFERRABLE: &str = "default_transaction_deferrable";
+        const MODES: [(&str, &str, &str); 8] = [
+            ("isolation level serializable", ISOLATION, "'serializable'"),
+            (
+                "isolation level repeatable read",
+                ISOLATION,
+                "'repeatable read'",
+            ),
+            (
+                "isolation level read committed",
+                ISOLATION,
+                "'read committed'",
+            ),
+            (
+                "isolation level read uncommitted",
+                ISOLATION,
+                "'read uncommitted'",
+            ),
+            ("read only", READ_ONLY, "on"),
+            ("read write", READ_ONLY, "off"),
+            ("deferrable", DEFERRABLE, "on"),
+            ("not deferrable", DEFERRABLE, "off"),
+        ];
+        if !(self.takes("as")? && self.takes("transaction")?) {
             return None;
         }
-        let words = (i + 2..self.len())
-            .map(|j| self.word(j))
-            .collect::<Option<Vec<&[u8]>>>()?;
-        let (name, value) = match words.as_slice() {
-            [b"isolation", b"level", level @ ..] => (
-                "default_transaction_isolation",
-                match level {
-                    [b"serializable"] => "'serializable'",
-                    [b"repeatable", b"read"] => "'repeatable read'",
-                    [b"read", b"committed"] => "'read committed'",
-                    [b"read", b"uncommitted"] => "'read uncommitted'",
-                    _ => return None,
-                },
-            ),
-            [b"read", b"only"] => ("default_transaction_read_only", "on"),
-            [b"read", b"write"] => ("default_transaction_read_only", "off"),
-            [b"deferrable"] => ("default_transaction_deferrable", "on"),
-            [b"not", b"deferrable"] => ("default_transaction_deferrable", "off"),
-            _ => return None,
-        };
+        let (_, name, value) = MODES.iter().find(|(words, ..)| self.is_just(words))?;
         tracked(name, Value::Text(value.to_string()))
     }
 }
@@ -1263,12 +1303,17 @@ mod tests {
 
     /// The replayed text lexes as exactly one `SET name = item, ...` with no comment and no second statement.
     fn is_single_set(sql: &str) -> bool {
-        use crate::session::statements::{Tok, lex_spans};
-        let (toks, _) = lex_spans(sql.as_bytes(), true).expect("lexes with backslashes");
-        let (plain, _) = lex_spans(sql.as_bytes(), false).expect("lexes without");
-        toks == plain
-            && !toks.iter().any(|t| matches!(t, Tok::Semi | Tok::Comment))
-            && toks.first() == Some(&Tok::Word(b"set".to_vec()))
+        let lex = |backslash_quotes| -> Vec<Token<'_>> {
+            Lexer::new(sql.as_bytes(), backslash_quotes)
+                .map(|t| t.expect("lexes"))
+                .collect()
+        };
+        let toks = lex(true);
+        toks == lex(false)
+            && !toks
+                .iter()
+                .any(|t| matches!(t.kind, Tok::Semi | Tok::Comment))
+            && toks[0].is("set")
     }
 
     fn state(pairs: &[(&str, &str)]) -> ParamState {

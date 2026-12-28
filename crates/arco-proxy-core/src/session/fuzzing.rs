@@ -1,5 +1,7 @@
 //! The session's part of [`crate::fuzzing`].
 
+use std::hint::black_box;
+
 use super::extended::{self, Request};
 use super::params::{self, SessionParams};
 use super::statements::{self, StatementKey};
@@ -35,8 +37,22 @@ pub(crate) fn startup_parameters(params: &[(String, String)]) {
 }
 
 pub(crate) fn statement(sql: &[u8]) {
-    params::classify_bytes(sql);
-    statements::parse_deallocate(sql);
-    statements::touches_server_names(sql);
-    statements::is_transaction_exit(sql);
+    CLASSIFIERS.iter().for_each(|(_, run)| run(sql));
 }
+
+/// A classifier and its name.
+pub(crate) type Classifier = (&'static str, fn(&[u8]));
+
+/// Everything that looks into the text of a statement, one by one.
+pub(crate) const CLASSIFIERS: [Classifier; 4] = [
+    ("set", |sql| drop(black_box(params::classify_bytes(sql)))),
+    ("deallocate", |sql| {
+        drop(black_box(statements::parse_deallocate(sql)))
+    }),
+    ("server names", |sql| {
+        black_box(statements::touches_server_names(sql));
+    }),
+    ("transaction exit", |sql| {
+        black_box(statements::is_transaction_exit(sql));
+    }),
+];

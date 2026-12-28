@@ -457,20 +457,38 @@ pub enum Deallocate {
     Name(Vec<u8>),
 }
 
-/// A token of SQL text, as far as the proxy needs to tell statements apart.
-#[derive(Debug, PartialEq, Eq)]
+/// What a token of SQL text is, as far as the proxy needs to tell statements apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tok {
-    /// An unquoted identifier or key word, ASCII letters folded to lower case.
-    Word(Vec<u8>),
-    /// A double-quoted identifier, `""` unescaped.
-    Quoted(Vec<u8>),
-    /// A `U&"..."` identifier: its body with the escapes decoded as far as the proxy can (see [`unicode_ident`]).
-    Unicode(Option<Vec<u8>>),
+    /// An unquoted identifier or key word.
+    Word,
+    /// A double-quoted identifier.
+    Quoted,
+    /// A `U&"..."` identifier.
+    Unicode,
     Semi,
     Comment,
     /// Anything else: literals, numbers, operators, punctuation, parameters.
     Other,
 }
+
+/// A token and the piece of the statement it covers. No `Debug`: it is statement text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Token<'a> {
+    pub(crate) kind: Tok,
+    pub(crate) text: &'a [u8],
+}
+
+impl Token<'_> {
+    /// Whether it is the unquoted word `word` (given in lower case), in any case.
+    pub(crate) fn is(&self, word: &str) -> bool {
+        self.kind == Tok::Word && self.text.eq_ignore_ascii_case(word.as_bytes())
+    }
+}
+
+/// A literal, identifier or comment is not terminated: the server rejects such text.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unterminated;
 
 fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_' || c >= 0x80
@@ -480,115 +498,140 @@ fn is_ident_char(c: u8) -> bool {
     is_ident_start(c) || c.is_ascii_digit() || c == b'$'
 }
 
-/// Splits `sql` into tokens the way PostgreSQL's scanner delimits them: comments (nested `/* */` and `--`), string
-/// literals (`'...'`, `E'...'`, dollar-quoted), quoted identifiers. `backslash_quotes`: a backslash escapes the next
-/// byte in every `'...'` literal (`standard_conforming_strings = off`); in `E'...'` it always does. `None` if a
-/// literal, identifier or comment is not terminated (the server rejects such text).
-fn lex(sql: &[u8], backslash_quotes: bool) -> Option<Vec<Tok>> {
-    lex_spans(sql, backslash_quotes).map(|(toks, _)| toks)
+/// Splits SQL text into tokens the way PostgreSQL's scanner delimits them: comments (nested `/* */` and `--`), string
+/// literals (`'...'`, `E'...'`, dollar-quoted), quoted identifiers.
+///
+/// It yields one token at a time and allocates nothing: a client may send 64 MiB of them, and one process serves the
+/// clients of many pools. After an error it ends. `tests/classifier_cost.rs` holds its users to that.
+#[derive(Clone)]
+pub(crate) struct Lexer<'a> {
+    sql: &'a [u8],
+    at: usize,
+    /// A backslash escapes the next byte in every `'...'` literal (`standard_conforming_strings = off`); in `E'...'` it
+    /// always does.
+    backslash_quotes: bool,
+    /// Where a word `e` ended: a literal that begins right there is an `E'...'`.
+    e_end: Option<usize>,
 }
 
-/// [`lex`], with the byte range of `sql` each token covers (`spans[i]` belongs to `toks[i]`).
-pub(crate) fn lex_spans(
-    sql: &[u8],
-    backslash_quotes: bool,
-) -> Option<(Vec<Tok>, Vec<std::ops::Range<usize>>)> {
-    let mut toks = Vec::new();
-    let mut spans = Vec::new();
-    let mut i = 0;
-    while i < sql.len() {
-        let start = i;
-        let c = sql[i];
-        let next = sql.get(i + 1).copied();
-        if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-            i += 1;
-        } else if c == b';' {
-            toks.push(Tok::Semi);
-            i += 1;
-        } else if c == b'-' && next == Some(b'-') {
-            i = sql[i..]
-                .iter()
-                .position(|&b| b == b'\n' || b == b'\r')
-                .map_or(sql.len(), |p| i + p);
-            toks.push(Tok::Comment);
-        } else if c == b'/' && next == Some(b'*') {
-            let mut depth = 1;
-            i += 2;
-            while depth > 0 {
-                match (sql.get(i)?, sql.get(i + 1)) {
-                    (b'/', Some(b'*')) => {
-                        depth += 1;
-                        i += 2;
-                    }
-                    (b'*', Some(b'/')) => {
-                        depth -= 1;
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
-            }
-            toks.push(Tok::Comment);
-        } else if c == b'\'' {
-            // E'...' (the E directly before the quote) always takes backslash escapes.
-            let prefixed_e = i > 0
-                && is_ident_char(sql[i - 1])
-                && matches!(toks.last(), Some(Tok::Word(w)) if w == b"e");
-            let escapes = backslash_quotes || prefixed_e;
-            i = skip_quoted(sql, i, b'\'', escapes)?;
-            toks.push(Tok::Other);
-        } else if c == b'"' {
-            let (body, end) = quoted_ident(sql, i)?;
-            i = end;
-            toks.push(Tok::Quoted(body));
-        } else if (c == b'u' || c == b'U') && next == Some(b'&') && sql.get(i + 2) == Some(&b'"') {
-            let (body, end) = quoted_ident(sql, i + 2)?;
-            i = end;
-            toks.push(Tok::Unicode(unicode_ident(&body)));
-        } else if (c == b'u' || c == b'U') && next == Some(b'&') && sql.get(i + 2) == Some(&b'\'') {
-            i = skip_quoted(sql, i + 2, b'\'', false)?;
-            toks.push(Tok::Other);
-        } else if c == b'$' {
-            // `$tag$...$tag$` or `$$...$$`; otherwise a parameter such as `$1`.
-            let tag_end = sql[i + 1..]
-                .iter()
-                .position(|&b| !is_ident_char(b) || b == b'$')
-                .map(|p| i + 1 + p);
-            let is_tag = tag_end
-                .is_some_and(|e| sql[e] == b'$' && (e == i + 1 || is_ident_start(sql[i + 1])));
-            if let (true, Some(e)) = (is_tag, tag_end) {
-                let tag = &sql[i..=e];
-                let body = e + 1;
-                let close = sql[body..].windows(tag.len()).position(|w| w == tag)?;
-                i = body + close + tag.len();
-            } else {
-                i += 1;
-                while i < sql.len() && sql[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            toks.push(Tok::Other);
-        } else if is_ident_start(c) {
-            let start = i;
-            while i < sql.len() && is_ident_char(sql[i]) {
-                i += 1;
-            }
-            toks.push(Tok::Word(sql[start..i].to_ascii_lowercase()));
-        } else if c.is_ascii_digit() {
-            while i < sql.len()
-                && (sql[i].is_ascii_alphanumeric() || sql[i] == b'.' || sql[i] == b'_')
-            {
-                i += 1;
-            }
-            toks.push(Tok::Other);
-        } else {
-            i += 1;
-            toks.push(Tok::Other);
-        }
-        if toks.len() > spans.len() {
-            spans.push(start..i);
+impl<'a> Lexer<'a> {
+    pub(crate) fn new(sql: &'a [u8], backslash_quotes: bool) -> Self {
+        Self {
+            sql,
+            at: 0,
+            backslash_quotes,
+            e_end: None,
         }
     }
-    Some((toks, spans))
+
+    /// The kind of the token at `start`, which is no whitespace, and the index after it. `None`: it does not end.
+    fn token(&self, start: usize) -> Option<(Tok, usize)> {
+        let sql = self.sql;
+        let after = |from: usize, part: fn(u8) -> bool| {
+            sql[from..]
+                .iter()
+                .position(|&b| !part(b))
+                .map_or(sql.len(), |p| from + p)
+        };
+        let c = sql[start];
+        let next = sql.get(start + 1).copied();
+        Some(match c {
+            b';' => (Tok::Semi, start + 1),
+            b'-' if next == Some(b'-') => {
+                (Tok::Comment, after(start, |b| b != b'\n' && b != b'\r'))
+            }
+            b'/' if next == Some(b'*') => (Tok::Comment, skip_comment(sql, start)?),
+            b'\'' => {
+                let escapes = self.backslash_quotes || self.e_end == Some(start);
+                (Tok::Other, skip_quoted(sql, start, b'\'', escapes)?)
+            }
+            b'"' => (Tok::Quoted, skip_quoted(sql, start, b'"', false)?),
+            b'u' | b'U' if next == Some(b'&') && sql.get(start + 2) == Some(&b'"') => {
+                (Tok::Unicode, skip_quoted(sql, start + 2, b'"', false)?)
+            }
+            b'u' | b'U' if next == Some(b'&') && sql.get(start + 2) == Some(&b'\'') => {
+                (Tok::Other, skip_quoted(sql, start + 2, b'\'', false)?)
+            }
+            b'$' => {
+                // `$tag$...$tag$` or `$$...$$`; otherwise a parameter such as `$1`.
+                let tag_end = after(start + 1, |b| is_ident_char(b) && b != b'$');
+                let is_tag = sql.get(tag_end) == Some(&b'$')
+                    && (tag_end == start + 1 || is_ident_start(sql[start + 1]));
+                let end = if is_tag {
+                    skip_dollar_quoted(sql, tag_end + 1, &sql[start..=tag_end])?
+                } else {
+                    after(start + 1, |b| b.is_ascii_digit())
+                };
+                (Tok::Other, end)
+            }
+            _ if is_ident_start(c) => (Tok::Word, after(start, is_ident_char)),
+            b'0'..=b'9' => (
+                Tok::Other,
+                after(start, |b| {
+                    b.is_ascii_alphanumeric() || b == b'.' || b == b'_'
+                }),
+            ),
+            _ => (Tok::Other, start + 1),
+        })
+    }
+}
+
+impl<'a> Iterator for Lexer<'a> {
+    type Item = Result<Token<'a>, Unterminated>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+        let rest = &self.sql[self.at..];
+        let Some(skipped) = rest.iter().position(|b| !space(b)) else {
+            self.at = self.sql.len();
+            return None;
+        };
+        let start = self.at + skipped;
+        let Some((kind, end)) = self.token(start) else {
+            self.at = self.sql.len();
+            return Some(Err(Unterminated));
+        };
+        self.at = end;
+        let token = Token {
+            kind,
+            text: &self.sql[start..end],
+        };
+        self.e_end = token.is("e").then_some(end);
+        Some(Ok(token))
+    }
+}
+
+/// The index after the comment `/* ... */` at `start`; comments nest.
+fn skip_comment(sql: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 1;
+    let mut i = start + 2;
+    while depth > 0 {
+        match (sql.get(i)?, sql.get(i + 1)) {
+            (b'/', Some(b'*')) => {
+                depth += 1;
+                i += 2;
+            }
+            (b'*', Some(b'/')) => {
+                depth -= 1;
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(i)
+}
+
+/// The index after the next `tag` (`$...$`, with no other `$` in it) from `from` on.
+fn skip_dollar_quoted(sql: &[u8], from: usize, tag: &[u8]) -> Option<usize> {
+    let mut i = from;
+    loop {
+        // Only a `$` can begin it, and a comparison ends at the next one: time in proportion to the text.
+        i += sql[i..].iter().position(|&b| b == b'$')?;
+        if sql[i..].starts_with(tag) {
+            return Some(i + tag.len());
+        }
+        i += 1;
+    }
 }
 
 /// The index after the literal quoted by `q` that starts at `start`; `''` (doubled) continues it.
@@ -610,75 +653,121 @@ fn skip_quoted(sql: &[u8], start: usize, q: u8, escapes: bool) -> Option<usize> 
     }
 }
 
-/// The body of the `"..."` identifier at `start`, unescaped, and the index after it.
-fn quoted_ident(sql: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
-    let end = skip_quoted(sql, start, b'"', false)?;
-    let mut out = Vec::new();
-    let mut j = start + 1;
-    while j < end - 1 {
-        out.push(sql[j]);
-        j += if sql[j] == b'"' { 2 } else { 1 };
-    }
-    Some((out, end))
+/// The bytes a `"..."` identifier stands for: without its quotes, `""` as one.
+fn unquoted(text: &[u8]) -> impl Iterator<Item = u8> {
+    let body = &text[1..text.len() - 1];
+    let mut second = false;
+    body.iter().copied().filter(move |&b| {
+        second = b == b'"' && !second;
+        b != b'"' || second
+    })
 }
 
-/// The body of a `U&"..."` identifier with `\XXXX`, `\+XXXXXX` and `\\` decoded to UTF-8. `None` when the proxy
-/// cannot tell what it names: an invalid escape, or (decided by the caller) a `UESCAPE` clause changing the escape
-/// character.
-fn unicode_ident(body: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < body.len() {
-        if body[i] != b'\\' {
-            out.push(body[i]);
-            i += 1;
+/// Whether the token names a statement of the proxy. For a `U&"..."` identifier, whose `\XXXX`, `\+XXXXXX` and `\\` stand
+/// for characters, `true` also when the proxy cannot tell what it names (an invalid escape); that a `UESCAPE` clause
+/// may change the escape character is for the caller.
+fn may_be_server_name(token: Token<'_>) -> bool {
+    match token.kind {
+        // One with a doubled quote is none.
+        Tok::Quoted => is_server_name(&token.text[1..token.text.len() - 1]),
+        Tok::Unicode => unicode_name(&token.text[2..]).is_none_or(|n| is_server_name(n.bytes())),
+        _ => false,
+    }
+}
+
+/// The start of a name, as long as it can be one of the proxy's and one byte more.
+#[derive(Default)]
+struct Start {
+    bytes: [u8; SERVER_NAME_LEN + 1],
+    len: usize,
+}
+
+impl Start {
+    fn push(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if let Some(to) = self.bytes.get_mut(self.len) {
+                *to = b;
+                self.len += 1;
+            }
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// The name a `U&"..."` identifier (given from its quote on) stands for, in UTF-8. `None`: an escape is invalid.
+fn unicode_name(quoted: &[u8]) -> Option<Start> {
+    let mut name = Start::default();
+    let mut body = unquoted(quoted);
+    while let Some(b) = body.next() {
+        if b != b'\\' {
+            name.push(&[b]);
             continue;
         }
-        let (digits, skip) = match body.get(i + 1) {
-            Some(b'\\') => {
-                out.push(b'\\');
-                i += 2;
+        let mut digits = [0; 6];
+        let len = match body.next()? {
+            b'\\' => {
+                name.push(b"\\");
                 continue;
             }
-            Some(b'+') => (body.get(i + 2..i + 8)?, 8),
-            _ => (body.get(i + 1..i + 5)?, 5),
+            b'+' => {
+                for d in &mut digits {
+                    *d = body.next()?;
+                }
+                6
+            }
+            first => {
+                digits[0] = first;
+                for d in &mut digits[1..4] {
+                    *d = body.next()?;
+                }
+                4
+            }
         };
-        let code = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
-        let ch = char::from_u32(code)?;
-        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
-        i += skip;
+        let code = u32::from_str_radix(std::str::from_utf8(&digits[..len]).ok()?, 16).ok()?;
+        name.push(char::from_u32(code)?.encode_utf8(&mut [0; 4]).as_bytes());
     }
-    Some(out)
+    Some(name)
 }
 
+/// The longest name the proxy takes from SQL text. PostgreSQL cuts identifiers to 63 bytes, so a longer one never names
+/// what the client prepared by protocol under it.
+pub(crate) const MAX_NAME_BYTES: usize = 1024;
+
 /// Recognises `DEALLOCATE [PREPARE] { name | ALL }` with optional trailing semicolons and whitespace, and nothing
-/// else (no comments, no second statement). Unquoted names fold to lower case as PostgreSQL does; quoted names keep
-/// their case, with `""` for a quote.
+/// else (no comments, no second statement, no name beyond [`MAX_NAME_BYTES`]: those are the server's to answer).
+/// Unquoted names fold to lower case as PostgreSQL does; quoted names keep their case, with `""` for a quote.
 pub fn parse_deallocate(sql: &[u8]) -> Option<Deallocate> {
-    let mut toks = lex(sql, false)?;
-    while toks.last() == Some(&Tok::Semi) {
-        toks.pop();
+    let mut toks = Lexer::new(sql, false);
+    let mut next = || toks.next()?.ok();
+    if !next()?.is("deallocate") {
+        return None;
     }
-    let rest = match toks.split_first()? {
-        (Tok::Word(w), rest) if w == b"deallocate" => rest,
+    let mut target = next()?;
+    if target.is("prepare") {
+        target = next()?;
+    }
+    if target.text.len() > MAX_NAME_BYTES {
+        return None;
+    }
+    let what = match target.kind {
+        Tok::Word if target.is("all") => Deallocate::All,
+        Tok::Word if !target.is("prepare") => Deallocate::Name(target.text.to_ascii_lowercase()),
+        Tok::Quoted if target.text.len() > 2 => Deallocate::Name(unquoted(target.text).collect()),
         _ => return None,
     };
-    let target = match rest {
-        [Tok::Word(p), t] if p == b"prepare" => t,
-        [t] => t,
-        _ => return None,
-    };
-    match target {
-        Tok::Word(w) if w == b"all" => Some(Deallocate::All),
-        Tok::Word(w) if w != b"prepare" => Some(Deallocate::Name(w.clone())),
-        Tok::Quoted(q) if !q.is_empty() => Some(Deallocate::Name(q.clone())),
-        _ => None,
-    }
+    toks.all(|t| t.is_ok_and(|t| t.kind == Tok::Semi))
+        .then_some(what)
 }
+
+/// The length of [`StatementId::server_name`].
+const SERVER_NAME_LEN: usize = 21;
 
 /// Whether `name` has the shape of a statement name the proxy uses on the server, [`StatementId::server_name`].
 pub fn is_server_name(name: &[u8]) -> bool {
-    name.len() == 21
+    name.len() == SERVER_NAME_LEN
         && name.starts_with(b"ARCO_")
         && name[5..]
             .iter()
@@ -699,58 +788,54 @@ pub fn is_server_name(name: &[u8]) -> bool {
 /// `Replies::poisoned`), and the shared names are unpredictable (keyed by a per-process secret).
 pub fn touches_server_names(sql: &[u8]) -> bool {
     // Cheap filter: a matching name contains `ARCO_` literally, unless spelled with U& escapes.
-    let plausible = sql.windows(5).any(|w| w.eq_ignore_ascii_case(b"arco_")) || sql.contains(&b'&');
+    let named = |at: usize| at >= 4 && sql[at - 4..at].eq_ignore_ascii_case(b"arco");
+    let mut suspects = sql.iter().enumerate().filter(|(_, b)| **b == b'_');
+    let plausible = sql.contains(&b'&') || suspects.any(|(at, _)| named(at));
     plausible && (scan_server_names(sql, false) || scan_server_names(sql, true))
 }
 
 fn scan_server_names(sql: &[u8], backslash_quotes: bool) -> bool {
-    let Some(toks) = lex(sql, backslash_quotes) else {
-        return false;
-    };
-    let uescape = toks
-        .iter()
-        .any(|t| matches!(t, Tok::Word(w) if w == b"uescape"));
-    let toks: Vec<&Tok> = toks.iter().filter(|t| **t != Tok::Comment).collect();
-    let reserved = |t: &Tok| match t {
-        Tok::Quoted(q) => is_server_name(q),
-        Tok::Unicode(Some(q)) => uescape || is_server_name(q),
-        Tok::Unicode(None) => true,
-        _ => false,
-    };
-    toks.iter().enumerate().any(|(i, t)| {
-        let Tok::Word(w) = t else {
+    // A `UESCAPE` anywhere puts every `U&"..."` name in doubt.
+    let (mut found, mut unicode, mut uescape) = (false, false, false);
+    // The last token but comments was PREPARE or DEALLOCATE (or both: `DEALLOCATE PREPARE`).
+    let mut named_next = false;
+    for token in Lexer::new(sql, backslash_quotes) {
+        let Ok(token) = token else {
             return false;
         };
-        if w != b"prepare" && w != b"deallocate" {
-            return false;
+        if token.kind == Tok::Comment {
+            continue;
         }
-        match toks.get(i + 1) {
-            Some(Tok::Word(p)) if w == b"deallocate" && p == b"prepare" => {
-                toks.get(i + 2).is_some_and(|t| reserved(t))
-            }
-            Some(t) => reserved(t),
-            None => false,
+        if named_next {
+            found |= may_be_server_name(token);
+            unicode |= token.kind == Tok::Unicode;
         }
-    })
+        uescape |= token.is("uescape");
+        named_next = token.is("prepare") || token.is("deallocate");
+    }
+    found || (unicode && uescape)
 }
 
 /// Whether statement text is one PostgreSQL accepts in an aborted transaction (its `IsTransactionExitStmt`):
 /// `COMMIT`/`END`, `ROLLBACK`/`ABORT` (also `ROLLBACK TO [SAVEPOINT]`), and `PREPARE TRANSACTION`. Not `COMMIT
-/// PREPARED` or `ROLLBACK PREPARED`. Decided by the leading key words, comments skipped. `None` if the text does not
-/// lex, so the caller cannot tell.
+/// PREPARED` or `ROLLBACK PREPARED`. Decided by the leading key words, comments skipped. `None` if it begins like one
+/// but does not lex, so the caller cannot tell.
 pub fn is_transaction_exit(sql: &[u8]) -> Option<bool> {
-    let toks = lex(sql, false)?;
-    let mut words = toks.iter().filter(|t| **t != Tok::Comment);
-    let word = |t: Option<&Tok>| match t {
-        Some(Tok::Word(w)) => Some(w.clone()),
-        _ => None,
+    let mut toks = Lexer::new(sql, false).filter(|t| !matches!(t, Ok(t) if t.kind == Tok::Comment));
+    let mut next = || toks.next().transpose().ok();
+    let is = |t: &Option<Token<'_>>, words: &[&str]| {
+        t.as_ref().is_some_and(|t| words.iter().any(|w| t.is(w)))
     };
-    let (first, second) = (word(words.next()), word(words.next()));
-    Some(match first.as_deref() {
-        Some(b"commit" | b"end" | b"rollback" | b"abort") => second.as_deref() != Some(b"prepared"),
-        Some(b"prepare") => second.as_deref() == Some(b"transaction"),
-        _ => false,
-    })
+    let first = next()?;
+    let exit = if is(&first, &["commit", "end", "rollback", "abort"]) {
+        !is(&next()?, &["prepared"])
+    } else {
+        is(&first, &["prepare"]) && is(&next()?, &["transaction"])
+    };
+    if exit && toks.any(|t| t.is_err()) {
+        return None;
+    }
+    Some(exit)
 }
 
 /// The C string at the start of `b` and what follows its NUL.
@@ -1070,6 +1155,92 @@ mod tests {
         ] {
             assert!(!touches_server_names(sql.as_bytes()), "{sql}");
         }
+    }
+
+    /// The check for the proxy's names sees all of a long text: a name behind it is found, one inside a comment or a
+    /// literal that ends behind it is not.
+    #[test]
+    fn server_names_are_found_behind_a_long_text() {
+        const LONG: usize = 1 << 20;
+        let name = "\"ARCO_0123456789abcdef\"";
+        let escaped = "U&\"\\0041RCO_0123456789abcdef\"";
+        let other = "U&\"!0041RCO_0123456789abcdef\"";
+        let hidden = [
+            format!("deallocate {name}"),
+            format!("deallocate prepare {name}"),
+            format!("PREPARE /* c */ {name} as select 1"),
+            format!("deallocate {escaped}"),
+            format!("prepare {escaped} as select 1"),
+            // Not decodable, so it may name anything.
+            "deallocate U&\"\\00\"".to_string(),
+        ];
+        // Text that ends where it stands: what follows is outside.
+        let ended = [
+            ("", ";", ""),
+            ("", "ARCO_ ", ";"),
+            ("select '", "a", "';"),
+            ("select '", "''", "';"),
+            ("select e'", "\\'", "';"),
+            ("select $a$", "$b$", "$a$;"),
+            ("/*", "/* */", "*/"),
+            ("--", "x", "\n"),
+            ("select \"", "\"\"", "\";"),
+            ("select U&'", "\\0041", "';"),
+            ("select ", "a,", "1;"),
+        ];
+        for (open, fill, close) in ended {
+            let long = format!("{open}{}{close}", fill.repeat(LONG / fill.len()));
+            for sql in &hidden {
+                let text = format!("{long}{sql}");
+                assert!(touches_server_names(text.as_bytes()), "{open} {fill} {sql}");
+            }
+            // The clause that changes the escape character comes last, or first.
+            for text in [
+                format!("{long}deallocate {other} uescape '!'"),
+                format!("deallocate {other};{long}select U&'a' uescape '!'"),
+                format!("select U&'a' uescape '!';{long}deallocate {other}"),
+            ] {
+                assert!(touches_server_names(text.as_bytes()), "{open} {fill}");
+            }
+            let text = format!("{long}deallocate {other}");
+            assert!(!touches_server_names(text.as_bytes()), "{open} {fill}");
+        }
+        let within = [
+            ("select '", "a", "'"),
+            ("select e'\\'", "a", "'"),
+            ("select $a$", "$b$", "$a$"),
+            ("/*", "/* */", "*/"),
+            ("--", "x", ""),
+        ];
+        for (open, fill, close) in within {
+            let long = format!("{open}{}", fill.repeat(LONG / fill.len()));
+            for sql in &hidden {
+                // Its comment ends no line comment, and nests in the other.
+                let text = format!("{long} {sql} {close}");
+                assert!(
+                    !touches_server_names(text.as_bytes()),
+                    "{open} {fill} {sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_names_are_the_servers_to_deallocate() {
+        let of = |n: usize| "x".repeat(n);
+        assert_eq!(
+            parse_deallocate(format!("deallocate {}", of(MAX_NAME_BYTES)).as_bytes()),
+            Some(Deallocate::Name(of(MAX_NAME_BYTES).into_bytes()))
+        );
+        let long = of(MAX_NAME_BYTES + 1);
+        assert_eq!(
+            parse_deallocate(format!("deallocate {long}").as_bytes()),
+            None
+        );
+        assert_eq!(
+            parse_deallocate(format!("deallocate \"{long}\"").as_bytes()),
+            None
+        );
     }
 
     #[test]

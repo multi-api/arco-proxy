@@ -29,6 +29,11 @@ pub fn statement(sql: &[u8]) {
     session::statement(sql);
 }
 
+/// The parts of [`statement`], by name.
+pub fn classifiers() -> [(&'static str, impl Fn(&[u8]) + Copy); 4] {
+    session::CLASSIFIERS
+}
+
 /// A command of the admin console.
 pub fn console_command(sql: &str) {
     admin::parse_any(sql);
