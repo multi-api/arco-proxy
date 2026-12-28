@@ -210,6 +210,16 @@ impl Transaction {
         }
     }
 
+    /// A simple Query `COMMIT` that leaves the connection in `status`: `T` with `AND CHAIN`.
+    pub(crate) fn commit(&mut self, status: u8) {
+        self.params.start_query(b"commit");
+        for (tag, payload) in [(b'C', &b"COMMIT\0"[..]), (b'Z', &[status])] {
+            let payload = bytes::Bytes::copy_from_slice(payload);
+            let reply = Message { tag, payload };
+            self.params.on_query_reply(&reply, &mut self.server);
+        }
+    }
+
     /// Whether the connection has to be reset.
     pub(crate) fn is_dirty(&self) -> bool {
         self.server.is_dirty()

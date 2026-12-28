@@ -91,6 +91,11 @@ impl Transaction {
         self.0.set(sql);
     }
 
+    /// A simple Query `COMMIT` that leaves the connection in `status`: `T` with `AND CHAIN`.
+    pub fn commit(&mut self, status: u8) {
+        self.0.commit(status);
+    }
+
     /// Whether the connection has to be reset.
     pub fn is_dirty(&self) -> bool {
         self.0.is_dirty()

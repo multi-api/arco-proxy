@@ -882,3 +882,205 @@ fn client_is_told_only_what_differs() {
     p.report_differences(&reported, &mut out);
     assert!(out.is_empty(), "nothing new");
 }
+
+/// `Bind`s `portal` to the statement `stmt`.
+fn bind_of(portal: &str, stmt: &str) -> Message {
+    let mut v = format!("{portal}\0{stmt}\0").into_bytes();
+    v.extend_from_slice(&[0; 6]);
+    Message {
+        tag: b'B',
+        payload: v.into(),
+    }
+}
+
+fn parse_of(name: &str, sql: &str) -> Message {
+    let mut v = format!("{name}\0{sql}\0").into_bytes();
+    v.extend_from_slice(&[0; 2]);
+    Message {
+        tag: b'P',
+        payload: v.into(),
+    }
+}
+
+/// Tags a batch of a client that has no statements from before.
+fn tag(p: &mut SessionParams, messages: Vec<Message>) {
+    use crate::session::extended::decode;
+    use crate::session::statements::StatementKey;
+    let key = StatementKey::from_bytes([1; 32]);
+    let reqs: Vec<Request> = messages
+        .into_iter()
+        .map(|m| decode(m, &key, None).unwrap())
+        .collect();
+    p.tag_batch(&reqs, &ClientStatements::new());
+}
+
+fn asked(p: &SessionParams) -> Vec<String> {
+    let names = p.names_in_question().expect("within the bounds");
+    names.into_iter().collect()
+}
+
+#[test]
+fn names_are_collected_when_bound() {
+    let mut p = SessionParams::new(ParamState::default());
+    let mut batch = vec![
+        parse_of("a", "set statement_timeout = 1"),
+        parse_of("b", "reset lock_timeout"),
+        parse_of("c", "set TimeZone = 'UTC'"),
+        // Names nothing to ask about.
+        parse_of("d", "set local x.local = 1"),
+        parse_of("e", "reset all"),
+        parse_of("f", "select 1"),
+        // The same parameter as `c`.
+        parse_of("", "set time zone 'UTC'"),
+        bind_of("unnamed", ""),
+    ];
+    // Many more portals than are remembered.
+    batch.extend((0..2000).map(|i| bind_of(&format!("p{i}"), ["a", "b", "c"][i % 3])));
+    batch.extend(["d", "e", "f"].map(|s| bind_of(s, s)));
+    tag(&mut p, batch);
+    assert_eq!(asked(&p), ["lock_timeout", "statement_timeout", "timezone"]);
+    assert_eq!(
+        p.touched.bytes,
+        "lock_timeoutstatement_timeouttimezone".len()
+    );
+}
+
+#[test]
+fn a_statement_bound_but_not_run_counts() {
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    tag(
+        &mut p,
+        vec![parse_of("", "set x.a = 1"), bind_of("portal", "")],
+    );
+    assert_eq!(asked(&p), ["x.a"]);
+    // Also when the batch fails before it could run.
+    p.on_reply(&err(), &mut srv, None);
+    p.on_reply(&rfq(b'E'), &mut srv, None);
+    assert_eq!(asked(&p), ["x.a"]);
+}
+
+#[test]
+fn a_simple_set_counts() {
+    let mut p = SessionParams::new(ParamState::default());
+    for sql in [
+        "set x.a = 1",
+        "RESET X.B",
+        "set TimeZone = 'UTC'",
+        "set local x.local = 1",
+        "reset all",
+        "select 1",
+    ] {
+        p.start_query(sql.as_bytes());
+    }
+    assert_eq!(asked(&p), ["timezone", "x.a", "x.b"]);
+}
+
+#[test]
+fn past_the_bound_there_is_no_answer() {
+    // One name too many, and one byte too many.
+    let many: Vec<String> = (0..=MAX_PARAMS).map(|i| format!("x.p{i}")).collect();
+    let long: Vec<String> = (0..=MAX_PARAM_BYTES / 1000)
+        .map(|i| format!("x.n{i:0>997}"))
+        .collect();
+    for names in [many, long] {
+        let mut p = SessionParams::new(ParamState::default());
+        let (last, within) = names.split_last().unwrap();
+        for name in within {
+            p.start_query(format!("reset {name}").as_bytes());
+        }
+        assert_eq!(asked(&p).len(), within.len());
+        assert!(p.touched.bytes <= MAX_PARAM_BYTES);
+        // One that is there already takes no room.
+        p.start_query(format!("reset {}", within[0]).as_bytes());
+        assert!(!p.touched.over);
+        p.start_query(format!("reset {last}").as_bytes());
+        assert_eq!(p.names_in_question(), None);
+        // It stays so, and nothing more is kept.
+        for name in &names {
+            p.start_query(format!("reset {name}").as_bytes());
+        }
+        assert!(p.touched.over && p.touched.names.is_empty() && p.touched.bytes == 0);
+        assert_eq!(p.names_in_question(), None);
+    }
+    // The records count too.
+    let mut p = SessionParams::new(state(&[("x.login", "1")]));
+    for i in 0..MAX_PARAMS {
+        p.start_query(format!("reset x.p{i}").as_bytes());
+    }
+    assert!(!p.touched.over);
+    assert_eq!(p.names_in_question(), None);
+}
+
+#[test]
+fn names_end_with_the_transaction() {
+    let mut p = SessionParams::new(ParamState::default());
+    let mut srv = ServerSession::default();
+    let open = |p: &mut SessionParams, srv: &mut ServerSession| {
+        run(p, srv, "begin", &[cc("BEGIN"), rfq(b'T')]);
+        run(p, srv, "set local x.l = 1", &[cc("SET"), rfq(b'T')]);
+        run(p, srv, "set x.a = 1", &[cc("SET"), rfq(b'T')]);
+        assert_eq!(asked(p), ["x.a"]);
+    };
+    open(&mut p, &mut srv);
+    run(&mut p, &mut srv, "rollback", &[cc("ROLLBACK"), rfq(b'I')]);
+    assert!(asked(&p).is_empty());
+    open(&mut p, &mut srv);
+    // A failed block goes on, and so does a chain.
+    run(&mut p, &mut srv, "select 1/0", &[err(), rfq(b'E')]);
+    run(
+        &mut p,
+        &mut srv,
+        "rollback and chain",
+        &[cc("ROLLBACK"), rfq(b'T')],
+    );
+    assert_eq!(asked(&p), ["x.a"]);
+    run(&mut p, &mut srv, "rollback", &[cc("ROLLBACK"), rfq(b'I')]);
+    assert!(asked(&p).is_empty());
+    // With the connection.
+    open(&mut p, &mut srv);
+    p.forget_transaction();
+    assert!(asked(&p).is_empty());
+    // And past the bound.
+    for i in 0..=MAX_PARAMS {
+        p.start_query(format!("reset x.p{i}").as_bytes());
+    }
+    assert_eq!(p.names_in_question(), None);
+    p.on_query_reply(&rfq(b'I'), &mut srv);
+    assert!(asked(&p).is_empty());
+}
+
+#[test]
+fn the_record_before_is_kept_until_the_end() {
+    let login = state(&[("x.login", "1")]);
+    let mut p = SessionParams::new(login.clone());
+    let mut srv = ServerSession::default();
+    run(&mut p, &mut srv, "set x.a = 1", &[cc("SET"), rfq(b'I')]);
+    assert!(p.before.is_none(), "the transaction is over");
+    let before = p.client.clone();
+
+    run(&mut p, &mut srv, "begin", &[cc("BEGIN"), rfq(b'T')]);
+    run(&mut p, &mut srv, "set x.a = 2", &[cc("SET"), rfq(b'T')]);
+    assert!(p.before.is_none(), "nothing changed yet");
+    let chain = [cc("COMMIT"), rfq(b'T')];
+    run(&mut p, &mut srv, "commit and chain", &chain);
+    assert_eq!(p.before.as_ref(), Some(&before));
+    run(&mut p, &mut srv, "reset x.a", &[cc("RESET"), rfq(b'T')]);
+    run(&mut p, &mut srv, "commit and chain", &chain);
+    assert_eq!(p.before.as_ref(), Some(&before), "from the first change");
+    assert_eq!(p.client, login);
+    // In neither the record nor the names of what ran since, but in the record before.
+    p.touched = Default::default();
+    assert_eq!(asked(&p), ["x.a", "x.login"]);
+    run(&mut p, &mut srv, "commit", &[cc("COMMIT"), rfq(b'I')]);
+    assert!(p.before.is_none());
+
+    // `DISCARD ALL` counts at once.
+    run(&mut p, &mut srv, "set x.b = 1", &[cc("SET"), rfq(b'I')]);
+    let before = p.client.clone();
+    run(&mut p, &mut srv, "discard all", &[cc("DISCARD ALL")]);
+    assert_eq!(p.before.as_ref(), Some(&before));
+    assert_eq!(asked(&p), ["x.b", "x.login"]);
+    p.forget_transaction();
+    assert!(p.before.is_none());
+}

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[cfg(doc)]
@@ -83,6 +83,37 @@ impl ParamState {
     pub(super) fn within_limits(&self) -> bool {
         let bytes: usize = self.0.iter().map(|(k, v)| k.len() + v.len()).sum();
         self.0.len() <= MAX_PARAMS && bytes <= MAX_PARAM_BYTES
+    }
+}
+
+/// Names of the tracked SETs and RESETs bound or sent since the client was last outside a transaction: at most
+/// [`MAX_PARAMS`] names of [`MAX_PARAM_BYTES`] in all.
+#[derive(Default)]
+pub(super) struct Touched {
+    pub(super) names: BTreeSet<String>,
+    pub(super) bytes: usize,
+    /// There were more: none is kept.
+    pub(super) over: bool,
+}
+
+impl Touched {
+    /// Keeps the name `s` sets or resets. `RESET ALL` has none: what it changes is in the client's record.
+    pub(super) fn add(&mut self, s: &SetStmt) {
+        let (SetStmt::Set { name, .. } | SetStmt::Reset { name }) = s else {
+            return;
+        };
+        if self.over || self.names.contains(name) {
+            return;
+        }
+        if self.names.len() >= MAX_PARAMS || self.bytes + name.len() > MAX_PARAM_BYTES {
+            *self = Self {
+                over: true,
+                ..Self::default()
+            };
+            return;
+        }
+        self.bytes += name.len();
+        self.names.insert(name.clone());
     }
 }
 

@@ -267,7 +267,7 @@ fn parse_and_bind(sql: &str, portal: &str) -> [Message; 2] {
 }
 
 /// What a client can do in a transaction with `SET`s, and the most that may take.
-const CASES: [(&str, usize); 6] = [
+const CASES: [(&str, usize); 7] = [
     // The planning of 10,002 messages takes nearly all of it.
     ("many Executes of one portal", 8 * MOST_KEPT),
     ("many portals", MOST_KEPT),
@@ -275,6 +275,8 @@ const CASES: [(&str, usize); 6] = [
     ("many portals with long names", MOST_KEPT),
     ("many changes held", MOST_KEPT),
     ("many SETs in one batch", MOST_KEPT),
+    // The record before the transaction, and as many names as are collected.
+    ("many names beside the record before", MOST_KEPT),
 ];
 
 #[test]
@@ -317,6 +319,14 @@ fn one_transaction() {
             }
         }
         "many changes held" => (0..1024).for_each(|i| t.set(set(i).as_bytes())),
+        "many names beside the record before" => {
+            t.set(set(0).as_bytes());
+            t.commit(b'I');
+            t.set(b"set x.a = 1");
+            t.commit(b'T');
+            // With `x.a`, the last one that fits.
+            (0..255).for_each(|i| t.set(format!("set x.n{i:0>247} = 1").as_bytes()));
+        }
         _ => {
             let messages = batch.len();
             assert_eq!(t.batch(batch), messages);
@@ -338,7 +348,7 @@ fn what_a_transaction_keeps_of_its_sets_is_bounded() {
         // Changes there is no room for are not dropped without a word.
         (bytes <= most, name != "many changes held" || reset == 1)
     });
-    assert_eq!(results, [(true, true); 6]);
+    assert_eq!(results, [(true, true); 7]);
 }
 
 /// Batches of messages that take far more than their bytes.

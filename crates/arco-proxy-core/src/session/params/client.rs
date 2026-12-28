@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use bytes::BytesMut;
@@ -8,9 +8,10 @@ use super::super::statements::{ClientStatements, split_cstr};
 use super::acts::Acts;
 use super::classify::tracks;
 use super::startup::e_literal;
+use super::state::Touched;
 use super::{
-    Act, Effect, MAX_HELD, MAX_PARAM_BYTES, MAX_PORTAL_NAME, MAX_PORTALS, NOT_RESET, ParamState,
-    ServerSession, SetStmt, classify_bytes,
+    Act, Effect, MAX_HELD, MAX_PARAM_BYTES, MAX_PARAMS, MAX_PORTAL_NAME, MAX_PORTALS, NOT_RESET,
+    ParamState, ServerSession, SetStmt, classify_bytes,
 };
 use crate::protocol::{Message, parameter_status, write_message};
 
@@ -56,6 +57,10 @@ pub(crate) struct SessionParams {
     restored: bool,
     /// A `SET datestyle` was committed whose whole value is not known yet.
     half_datestyle: bool,
+    /// The names this transaction's statements may have set, run or not.
+    touched: Touched,
+    /// `client` as it was before this transaction first changed it.
+    before: Option<ParamState>,
 }
 
 /// A tracked statement whose transaction has not ended.
@@ -95,6 +100,8 @@ impl SessionParams {
             mixed: false,
             restored: false,
             half_datestyle: false,
+            touched: Touched::default(),
+            before: None,
         }
     }
 
@@ -203,9 +210,27 @@ impl SessionParams {
         server.due.clear();
     }
 
+    /// What to ask the server about: the names in the client's record before the transaction and now, and those of
+    /// the statements bound or sent in it. `None` if they are more, or longer, than a record holds.
+    // Nothing asks yet: Task 12 of the plan does.
+    #[allow(dead_code)]
+    pub(crate) fn names_in_question(&self) -> Option<BTreeSet<String>> {
+        if self.touched.over {
+            return None;
+        }
+        let mut names = self.touched.names.clone();
+        let records = self.before.iter().chain([&self.client]);
+        names.extend(records.flat_map(|r| r.0.keys().cloned()));
+        let bytes: usize = names.iter().map(String::len).sum();
+        (names.len() <= MAX_PARAMS && bytes <= MAX_PARAM_BYTES).then_some(names)
+    }
+
     /// A simple Query is about to be relayed.
     pub(crate) fn start_query(&mut self, sql: &[u8]) {
         self.query = classify_bytes(sql).map(Arc::new);
+        if let Some(stmt) = &self.query {
+            self.touched.add(stmt);
+        }
     }
 
     /// A server message relayed for a simple Query.
@@ -273,6 +298,10 @@ impl SessionParams {
                         effect.map_or((None, Act::Other), |e| (e.set.clone(), e.act))
                     };
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
+                    // Before the portal is remembered, or not: its name counts either way.
+                    if let Some(stmt) = &s {
+                        self.touched.add(stmt);
+                    }
                     self.remember_portal(portal, s);
                     self.acts.bind(portal, act);
                 }
@@ -369,6 +398,19 @@ impl SessionParams {
         self.mixed = false;
         self.restored = false;
         self.half_datestyle = false;
+        self.forget_touched();
+    }
+
+    /// The transaction is over: what was kept to ask about it goes.
+    fn forget_touched(&mut self) {
+        self.touched = Touched::default();
+        self.before = None;
+    }
+
+    /// Changes the client's record, keeping what it was before its transaction's first change.
+    fn set_record(&mut self, next: ParamState) {
+        let old = std::mem::replace(&mut self.client, next);
+        self.before.get_or_insert(old);
     }
 
     /// The client is gone, and the proxy ends its transaction. What it held is rolled back, except for a `DISCARD ALL`,
@@ -457,7 +499,7 @@ impl SessionParams {
                         self.take_held();
                     }
                     b"DISCARD ALL" => {
-                        self.client = self.startup.clone();
+                        self.set_record(self.startup.clone());
                         self.restored = true;
                         self.half_datestyle = false;
                         server.state = ParamState::default();
@@ -490,11 +532,14 @@ impl SessionParams {
                         && self.client.get("datestyle").is_some()
                         && let Some(whole) = self.told.get("DateStyle").and_then(|v| e_literal(v))
                     {
-                        self.client.0.insert("datestyle".into(), whole);
+                        let mut next = self.client.clone();
+                        next.0.insert("datestyle".into(), whole);
+                        self.set_record(next);
                     }
                     self.savepoint = false;
                     self.unnamed = None;
                     self.forget_portals();
+                    self.forget_touched();
                 }
                 self.failed = false;
                 self.mixed = false;
@@ -546,7 +591,7 @@ impl SessionParams {
                 server.mark_dirty();
                 continue;
             }
-            self.client = next;
+            self.set_record(next);
             server.state.apply(&stmt);
             match gives {
                 Gives::Seen(values) => {
