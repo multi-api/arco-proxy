@@ -22,10 +22,8 @@
 //! synthesised reply follows a failure. Changes to the statement maps are made while planning (later messages of
 //! the batch depend on them) and carry undo records: a slot that fails or is skipped is undone, in reverse order. That
 //! holds for an `Execute` too: after a `DISCARD ALL` or `DEALLOCATE ALL` the rest of the batch is planned for a client and
-//! a connection without statements, as the server will find them ([`Act`](super::params::Act)). If the proxy cannot tell
-//! what an `Execute` does, the messages after it that depend on it are planned when it was answered ([`parts`]). A reply
-//! that still is not the one planned for corrects the records, and the connection is not used again
-//! ([`Replies::check_clear`]).
+//! a connection without statements, as the server will find them ([`Act`](super::params::Act)). If the reply is
+//! not the one planned for, the records are given up, and the connection with them ([`Replies::check_clear`]).
 //!
 //! The server sends buffered replies only at `Sync`, `Flush` or the end of a simple `Query`, so replies are waited
 //! for only while one of those is outstanding ([`Replies::awaiting`]). After a COPY FROM STDIN fed by the client the
@@ -50,7 +48,7 @@ mod request;
 #[cfg(doc)]
 use plan::Slot;
 pub(crate) use plan::{
-    IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, parts, plan, refuse_batch, refuse_query, repeatable,
+    IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, plan, refuse_batch, refuse_query, repeatable,
 };
 pub(crate) use replies::{Event, Replies, shown};
 pub(crate) use request::{

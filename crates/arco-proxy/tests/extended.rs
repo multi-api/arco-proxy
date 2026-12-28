@@ -1525,60 +1525,24 @@ async fn a_rollback_that_is_skipped_ends_nothing() {
     assert_eq!(r[2..], ["EZ", "EZ", "12EZ", "EZ", "12CZ", "12DCZ", "2DCZ"]);
 }
 
-/// The proxy cannot always tell that a portal clears the statements: its name is cut, there are too many of them, an error
-/// put them in doubt, or the text came with an earlier transaction. The batch and all after it go as on PostgreSQL.
+/// A clear by a portal of the same batch or of one before, whatever its name: the batch and all after it go as on
+/// PostgreSQL.
 #[tokio::test]
-async fn a_clear_that_was_not_foreseen_leaves_a_true_record() {
-    let Some(env) = setup_sized("unforeseen", "", 1).await else {
+async fn a_clear_through_a_portal_leaves_a_true_record() {
+    let Some(env) = setup_sized("portalclear", "", 1).await else {
         return;
     };
     let long = "p".repeat(64);
     let begin = || [run("b", "begin"), vec![parse("old", "select 1", &[])]].concat();
     for all in ["deallocate all", "; ;deallocate all"] {
-        let d = || parse("d", all, &[]);
-        // What brings the portal, and its name.
-        let cases: Vec<(&str, Vec<Vec<Frame>>, &str)> = vec![
-            ("the same batch", vec![begin()], ""),
-            (
-                "a batch before",
-                vec![begin(), vec![d(), bind("p", "d", &[])]],
-                "p",
-            ),
-            (
-                "a long name",
-                vec![begin(), vec![d(), bind(&long, "d", &[])]],
-                &long,
-            ),
-            (
-                "many portals",
-                vec![begin(), {
-                    let binds = (0..1100).map(|i| bind(&format!("p{i}"), "d", &[]));
-                    [d()].into_iter().chain(binds).collect()
-                }],
-                "p1099",
-            ),
-            (
-                "back to a savepoint",
-                vec![
-                    begin(),
-                    vec![d(), bind("p", "d", &[])],
-                    run("sp", "savepoint a"),
-                    // What follows the error is skipped, so `p` stays what it is.
-                    [
-                        run("bad", "select 1/0"),
-                        vec![close(b'P', "p"), bind("p", "old", &[])],
-                    ]
-                    .concat(),
-                    run("back", "rollback to savepoint a"),
-                ],
-                "p",
-            ),
-        ];
-        for (what, mut batches, portal) in cases {
-            let what = format!("{all}, {what}");
-            let clear = match portal {
-                "" => run("d", all),
-                portal => vec![execute(portal, 0)],
+        for portal in ["", "p", &long] {
+            let what = format!("{all} from {portal:?}");
+            let (mut batches, clear) = match portal {
+                "" => (vec![begin()], run("d", all)),
+                portal => (
+                    vec![begin(), vec![parse("d", all, &[]), bind(portal, "d", &[])]],
+                    vec![execute(portal, 0)],
+                ),
             };
             // `new` is not on the connection yet, and the name `old` is free again.
             batches.push(
@@ -1596,20 +1560,6 @@ async fn a_clear_that_was_not_foreseen_leaves_a_true_record() {
             assert_eq!(r[r.len() - 3..], ["2DCZ", "2DCZ", "EZ"], "{what}");
         }
     }
-    // The unnamed statement of the transaction before, on the same connection.
-    let batches = [
-        vec![parse("old", "select 1", &[]), parse("", "discard all", &[])],
-        [
-            run_again(""),
-            run("new", "select 'new'"),
-            run("old", "select 2"),
-        ]
-        .concat(),
-        run_again("new"),
-        run_again("old"),
-    ];
-    let r = same_as_direct(&env, "an earlier transaction", &batches).await;
-    assert_eq!(r[1..], ["2C12DC12DCZ", "2DCZ", "2DCZ"]);
 }
 
 /// What a batch prepares behind a clear that starts with an empty statement is there, for its client and for others.
@@ -1629,97 +1579,241 @@ async fn a_text_prepared_behind_an_odd_clear_is_known() {
     assert_eq!(r, ["12C1Z", "2DCZ"]);
 }
 
-/// If the batch cannot wait for the reply that tells, because data of a COPY goes along that does not end, the connection is
-/// not used again: some of what is prepared on it may not be what the proxy believes.
+/// The texts that other clients had prepared before, and those of the client in question, run for another one.
+async fn others_are_served(env: &Env, what: &str, texts: &[&str]) {
+    let mut late = env.raw().await;
+    let known = KNOWN.iter().filter(|s| s.contains("select"));
+    for (i, sql) in known.chain(texts).enumerate() {
+        let mut batch = run(&format!("l{i}"), sql);
+        batch.push(sync());
+        let r = late.exchange(&batch).await;
+        assert_eq!(tags(&r), "12DCZ", "{what}: {sql}: {:?}", seen(&r));
+    }
+}
+
+/// Where a reply shows that a batch was planned with the wrong records, the server connection is closed at the end of the
+/// transaction: no other client gets it. Until then, and from then on, the client prepares anew what it needs.
 #[tokio::test]
 async fn a_connection_with_a_doubtful_record_is_closed() {
     let Some(env) = setup_sized("doubtfulrecord", "", 1).await else {
         return;
     };
-    let mut c = env.raw().await;
-    let before = values(&c.query("select pg_backend_pid()").await);
-    let clear = |behind: Vec<Frame>| {
-        let clear = vec![
-            run("b", "begin"),
-            vec![
-                parse("d", "deallocate all", &[]),
-                parse("old", "select 'old'", &[]),
-                bind("p", "d", &[]),
-            ],
-            [vec![execute("p", 0)], behind].concat(),
-            run("c", "commit"),
+    let begin = || {
+        let prepare = [
+            parse("d", "deallocate all", &[]),
+            parse("old", "select 'old'", &[]),
+            bind("p", "d", &[]),
         ];
-        [clear, vec![run_again("old")]].concat()
+        [run("b", "begin"), prepare.to_vec()].concat()
     };
-    same_as_direct(&env, "nothing behind it", &clear(vec![])).await;
-    let same = values(&c.query("select pg_backend_pid()").await);
-    assert_eq!(same, before, "the record is right");
-
-    let stray = (b'd', b"1\n".to_vec());
-    let behind = [vec![stray], run("new", "select 'new'")].concat();
-    let batches = [clear(behind), vec![run_again("new")]].concat();
-    let r = same_as_direct(&env, "a doubtful record", &batches).await;
-    assert_eq!(r[2..], ["C12DCZ", "12CZ", "EZ", "2DCZ"]);
-    let after = values(&c.query("select pg_backend_pid()").await);
-    assert_ne!(after, before, "closed");
+    let swap = || vec![query("close p; declare p cursor for select 1")];
+    let news = ["'1'", "'2'", "'3'", "'4'", "'5'"].map(|n| format!("select {n}"));
+    let new = |i: usize| run("new", &news[i]);
+    let then = |first: Vec<Frame>, more: Vec<Frame>| [first, more].concat();
+    // The last batch before the client goes on in the same transaction, or after it, and its replies.
+    let cases: Vec<(&str, Vec<Vec<Frame>>, &str)> = vec![
+        (
+            "a clear by the unnamed statement of an earlier transaction",
+            vec![
+                vec![
+                    parse("old", "select 'old'", &[]),
+                    parse("", "deallocate all", &[]),
+                ],
+                then(run_again(""), new(0)),
+            ],
+            "2C12DCZ",
+        ),
+        (
+            "a clear by one portal of too many",
+            vec![
+                begin(),
+                (0..100).map(|i| bind(&format!("p{i}"), "d", &[])).collect(),
+                then(vec![execute("p99", 0)], new(1)),
+            ],
+            "C12DCZ",
+        ),
+        (
+            "a clear by a portal that an error kept open",
+            vec![
+                begin(),
+                run("sp", "savepoint a"),
+                then(run("bad", "select 1/0"), vec![close(b'P', "p")]),
+                run("back", "rollback to savepoint a"),
+                then(vec![execute("p", 0)], new(2)),
+            ],
+            "C12DCZ",
+        ),
+        (
+            "another portal by now",
+            vec![begin(), swap(), vec![execute("p", 0)]],
+            "DCZ",
+        ),
+        (
+            "another portal by now, with more behind it",
+            vec![begin(), swap(), then(vec![execute("p", 0)], new(4))],
+            "DC12DCZ",
+        ),
+        // The proxy believes that the connection has the text: this is what the client can get within the batch.
+        (
+            "a known text behind a clear",
+            vec![
+                vec![parse("", "deallocate all", &[])],
+                then(run_again(""), run("s", "select 1")),
+            ],
+            "2C1EZ",
+        ),
+    ];
+    let mut other = env.raw().await;
+    for (i, sql) in KNOWN.iter().enumerate() {
+        let parse = parse(&format!("k{i}"), sql, &[]);
+        assert_eq!(tags(&other.exchange(&[parse, sync()]).await), "1Z");
+    }
+    let pid = "select pg_backend_pid()";
+    for (i, (what, batches, last)) in cases.into_iter().enumerate() {
+        let new = news.get(i).map_or("select 1", |n| n);
+        let before = values(&other.query(pid).await);
+        // The connection has the texts of `KNOWN`.
+        for (i, _) in KNOWN
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.starts_with("select"))
+        {
+            let r = other.exchange(&bind_exec(&format!("k{i}"), &[])).await;
+            assert_eq!(tags(&r), "2DCZ");
+        }
+        let mut a = env.raw().await;
+        let mut told = String::new();
+        for mut batch in batches {
+            if batch.last().is_none_or(|(tag, _)| *tag != b'Q') {
+                batch.push(sync());
+            }
+            told = tags(&a.exchange(&batch).await);
+        }
+        assert_eq!(told, last, "{what}");
+        // Texts the connection may have or not, in what is left of the transaction or in a new one.
+        for (name, sql) in [
+            ("one", "select 1"),
+            ("old", "select 'old'"),
+            ("c", "commit"),
+        ] {
+            let mut batch = run(name, sql);
+            batch.push(sync());
+            let r = a.exchange(&batch).await;
+            let want = if name == "c" { "12CZ" } else { "12DCZ" };
+            // `commit` outside a transaction comes with a warning.
+            let got = tags(&r).replace('N', "");
+            assert_eq!(got, want, "{what}: {sql}: {:?}", seen(&r));
+        }
+        others_are_served(&env, what, &["select 'old'", new]).await;
+        let after = values(&other.query(pid).await);
+        assert_ne!(after, before, "{what}: closed");
+    }
 }
 
-/// A portal that was bound to a `DEALLOCATE ALL` can be a cursor by the time it is run.
+/// With nothing behind it that relies on the records, a clear that nobody foresaw costs no connection.
 #[tokio::test]
-async fn a_portal_that_is_another_by_now_clears_nothing() {
-    let Some(env) = setup_sized("otherportal", "", 1).await else {
+async fn an_unforeseen_clear_alone_keeps_the_connection() {
+    let Some(env) = setup_sized("unforeseen", "", 1).await else {
         return;
     };
-    let start = || {
-        vec![
-            run("b", "begin"),
-            vec![
-                parse("d", "deallocate all", &[]),
-                parse("old", "select 'old'", &[]),
-                bind("p", "d", &[]),
-            ],
-        ]
-    };
-    let end = || {
-        vec![
+    let mut c = env.raw().await;
+    let before = values(&c.query("select pg_backend_pid()").await);
+    let behind: [Vec<Frame>; 3] = [vec![], vec![close(b'S', "old")], run("", "select 3")];
+    for behind in behind {
+        let batches = [
+            vec![parse("old", "select 1", &[]), parse("", "discard all", &[])],
+            [run_again(""), behind].concat(),
             run_again("old"),
-            run("c", "commit"),
-            run_again("old"),
-            run_again("d"),
-        ]
-    };
-    let declare = "declare p cursor for select 1";
-    let after = || {
-        [
-            vec![execute("p", 0)],
-            run("s", "select 'new'"),
-            run_again("old"),
-        ]
-        .concat()
-    };
-    let by_query = vec![
-        vec![query(&format!("close p; {declare}"))],
-        vec![execute("p", 0)],
-    ];
-    let and_more = vec![vec![query(&format!("close p; {declare}"))], after()];
-    let in_the_batch = vec![
-        [
-            vec![close(b'P', "p"), bind("p", "d", &[])],
-            run("", "close p"),
-            run("", declare),
-            after(),
-        ]
-        .concat(),
-    ];
-    for (what, batches) in [
-        ("by a query", by_query),
-        ("with more behind it", and_more),
-        ("in the batch", in_the_batch),
-    ] {
-        let batches = [start(), batches, end()].concat();
-        let r = same_as_direct(&env, what, &batches).await;
-        assert_eq!(r[r.len() - 2..], ["2DCZ", "2CZ"], "{what}");
+        ];
+        let r = same_as_direct(&env, "nothing behind it", &batches).await;
+        assert_eq!(r[2], "EZ");
+        let same = values(&c.query("select pg_backend_pid()").await);
+        assert_eq!(same, before, "the record is right");
     }
+}
+
+/// A function that is called while a statement is bound can close a portal and open a cursor of the same name, so what was
+/// a `DEALLOCATE ALL` runs a query. A second clear in the batch must not hide that.
+#[tokio::test]
+async fn a_portal_swapped_while_binding_hurts_nobody_else() {
+    let Some(env) = setup_sized("swapped", "", 1).await else {
+        return;
+    };
+    let mut c = env.direct().await;
+    for sql in [
+        format!("create schema authorization \"{}\"", env.name),
+        "create function swap(name text) returns int language plpgsql immutable as $$ \
+         declare c refcursor := name; begin close c; open c for select 1; return 1; end $$"
+            .to_string(),
+    ] {
+        let r = c.query(&sql).await;
+        assert_eq!(tags(&r), "CZ", "{:?}", seen(&r));
+    }
+    let mut other = env.raw().await;
+    for (i, sql) in KNOWN.iter().enumerate() {
+        let parse = parse(&format!("k{i}"), sql, &[]);
+        assert_eq!(tags(&other.exchange(&[parse, sync()]).await), "1Z");
+    }
+    let before = values(&other.query("select pg_backend_pid()").await);
+    let mut a = env.raw().await;
+    let prepare = [
+        parse("old", "select 'old'", &[]),
+        parse("w", "select swap('p')", &[]),
+        sync(),
+    ];
+    assert_eq!(tags(&a.exchange(&prepare).await), "11Z");
+    let r = a
+        .exchange(&[
+            parse("", "deallocate all", &[]),
+            bind("p", "", &[]),
+            bind("q", "w", &[]),
+            execute("p", 0),
+            execute("nosuch", 0),
+            bind("p2", "", &[]),
+            execute("p2", 0),
+            sync(),
+        ])
+        .await;
+    assert_eq!(tags(&r), "122DCEZ", "{:?}", seen(&r));
+    others_are_served(&env, "swapped", &["select 'old'"]).await;
+    let after = values(&other.query("select pg_backend_pid()").await);
+    assert_ne!(after, before, "the connection was closed");
+}
+
+/// The unnamed statement of an earlier transaction can be a COPY. What the client sent behind it is no data, and it waits
+/// for replies: nobody waits for data from it.
+#[tokio::test]
+async fn a_copy_nobody_knows_of_does_not_stall() {
+    let Some(env) = setup_sized("unknowncopy", "", 1).await else {
+        return;
+    };
+    let mut c = env.direct().await;
+    for sql in [
+        format!("create schema authorization \"{}\"", env.name),
+        "create table copied (a int)".to_string(),
+    ] {
+        assert_eq!(tags(&c.query(&sql).await), "CZ", "{sql}");
+    }
+    let mut a = env.raw().await;
+    let copy = parse("", "copy copied from stdin", &[]);
+    assert_eq!(tags(&a.exchange(&[copy, sync()]).await), "1Z");
+    let mut batch = run_again("");
+    batch.extend([parse("s", "select 1", &[]), sync()]);
+    a.send_all(&batch).await;
+    let limit = Duration::from_secs(5);
+    let answered = async {
+        loop {
+            let m = a.recv().await;
+            if m.tag == b'E' {
+                return error_fields(&m).0;
+            }
+        }
+    };
+    let code = tokio::time::timeout(limit, answered).await;
+    assert_eq!(code.expect("no stall"), "08P01");
+    let next = async { env.raw().await.query("select 1").await };
+    let r = tokio::time::timeout(limit, next).await;
+    assert_eq!(tags(&r.expect("the pool has a connection")), "TDCZ");
 }
 
 /// Portals of a `DEALLOCATE ALL` or `ROLLBACK` take no room from those of a `SET`.

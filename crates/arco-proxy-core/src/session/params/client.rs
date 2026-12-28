@@ -244,7 +244,6 @@ impl SessionParams {
         let mut parsed: HashMap<&[u8], &Effect> = HashMap::new();
         let mut executes = Vec::new();
         let mut acts = Vec::new();
-        self.acts.start_batch();
         let (mut sets, mut bytes) = (0, 0);
         // The unnamed statement is a BEGIN of this batch.
         let mut begins = false;
@@ -260,12 +259,12 @@ impl SessionParams {
                     self.mixed |= mixes;
                     begins = !mixes && set.is_none();
                     self.unnamed = set;
-                    self.acts.parse_unnamed(act);
+                    self.acts.unnamed = act;
                 }
                 Request::Bind { stmt, msg } => {
                     let (s, act) = if stmt.is_empty() {
                         self.mixed |= !tracks(self.unnamed.as_deref()) && !begins;
-                        (self.unnamed.clone(), self.acts.unnamed())
+                        (self.unnamed.clone(), self.acts.unnamed)
                     } else {
                         let effect = parsed.get(&stmt[..]).copied();
                         let effect = effect.or_else(|| statements.effect(stmt));
@@ -275,7 +274,7 @@ impl SessionParams {
                     };
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
                     self.remember_portal(portal, s);
-                    self.acts.bind(portal, act, executes.len());
+                    self.acts.bind(portal, act);
                 }
                 Request::Close {
                     kind: b'P', name, ..
@@ -295,7 +294,7 @@ impl SessionParams {
                             set.clone()
                         }
                     });
-                    acts.push(self.acts.execute(portal, executes.len()));
+                    acts.push(self.acts.of(portal));
                     executes.push(set);
                 }
                 _ => {}
@@ -307,9 +306,9 @@ impl SessionParams {
         }
     }
 
-    /// Whether the next batch can be planned for a clear by a statement that came with an earlier one.
+    /// Whether an `Execute` of the next batch can run a statement of an earlier one that clears the statements.
     pub(crate) fn may_clear_statements(&self) -> bool {
-        self.acts.unnamed() == Act::ClearsStatements
+        self.acts.may_clear()
     }
 
     /// `portal` was bound to a statement that does `stmt`.
@@ -337,7 +336,7 @@ impl SessionParams {
     fn forget_portals(&mut self) {
         self.portals = HashMap::new();
         self.portal_bytes = 0;
-        self.acts.forget();
+        self.acts = Acts::default();
     }
 
     /// Holds a change until its transaction ends, if there is room for it.
@@ -496,8 +495,6 @@ impl SessionParams {
                     self.savepoint = false;
                     self.unnamed = None;
                     self.forget_portals();
-                } else if self.failed {
-                    self.acts.doubt();
                 }
                 self.failed = false;
                 self.mixed = false;

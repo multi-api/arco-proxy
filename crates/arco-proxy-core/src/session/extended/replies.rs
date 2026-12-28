@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -108,25 +108,6 @@ fn classify(expect: Expect, tag: u8) -> Step {
     }
 }
 
-/// Each correction of the records looks through the rest of the batch, so there are only so many before the connection is
-/// given up.
-const MAX_CORRECTIONS: usize = 64;
-
-/// Adds what a clear put `aside` to records that others may have joined since.
-fn put_back(
-    aside: Vec<Undo>,
-    mut client: Option<&mut ClientStatements>,
-    mut server: Option<&mut ServerStatements>,
-) {
-    for u in aside {
-        match (u, &mut client, &mut server) {
-            (Undo::ClientCleared(was), Some(client), _) => client.absorb(*was),
-            (Undo::ServerCleared(was), _, Some(server)) => server.absorb(*was),
-            _ => {}
-        }
-    }
-}
-
 /// Replies owed to the client, in order, and whether the server is skipping messages until `Sync`. Survives across
 /// batches: a batch that ends with `Flush` can leave the server skipping.
 #[derive(Default)]
@@ -134,10 +115,10 @@ pub(crate) struct Replies {
     slots: VecDeque<Slot>,
     discarding: bool,
     poisoned: bool,
+    /// [`Self::check_clear`] found a reply that was not planned for: none of the slots has an effect on the records any more.
+    settled: bool,
     /// An `Execute` completed since the last ReadyForQuery.
     executed: bool,
-    /// How often [`Self::check_clear`] had something to correct since the last ReadyForQuery.
-    corrected: usize,
     /// The server refused a shared statement as stale and the client was told.
     stale_reported: bool,
     /// The batch may be sent again.
@@ -153,6 +134,7 @@ struct Armed {
 
 impl Replies {
     pub(crate) fn push(&mut self, slots: Vec<Slot>) {
+        self.settled = false;
         if self.slots.is_empty() {
             self.slots = slots.into();
         } else {
@@ -256,86 +238,41 @@ impl Replies {
     }
 
     /// The statement whose replies come next completed; `cleared`: and left no prepared statements. To be called before
-    /// [`Self::on_server`]. Usually that is what was planned, or nothing behind it depends on it, and the records are made to
-    /// say so. If the messages behind it were planned for something else, they are made as true as can be and the
-    /// connection counts as poisoned: some of what is prepared on it may not be what the records say.
+    /// [`Self::on_server`].
+    ///
+    /// Usually that is what was planned. If it was not planned for a clear and nothing behind it changed the records or
+    /// relied on them (as with a simple Query, which ends its batch), they are cleared now. Otherwise the messages behind it
+    /// were planned with the wrong records, and there is no telling what they leave: both sides forget all they know, and
+    /// the connection counts as poisoned.
     pub(crate) fn check_clear(
         &mut self,
         cleared: bool,
         client: &mut ClientStatements,
         server: &mut ServerStatements,
     ) {
-        let Some(head) = self.slots.front_mut() else {
+        let Some(head) = self.slots.front() else {
             return;
         };
-        if head.clears == cleared {
+        if head.clears == cleared || self.settled {
             return;
         }
-        head.clears = cleared;
-        // What a wrongly planned clear put aside.
-        let aside = std::mem::take(&mut head.undo);
-        self.corrected += 1;
-        if self.corrected > MAX_CORRECTIONS {
+        self.settled = true;
+        // A `Close` succeeds with or without its statement.
+        let independent = |s: &Slot| {
+            let closes = |u: &Undo| matches!(u, Undo::ClientRemoved { .. });
+            s.uses.is_none() && s.undo.iter().all(closes)
+        };
+        let foreseeable = cleared && self.slots.iter().skip(1).all(independent);
+        // Nothing of before may come back, whatever fails from here on.
+        for slot in &mut self.slots {
+            slot.undo = Vec::new();
+        }
+        client.clear();
+        server.clear();
+        if !foreseeable {
+            server.distrust();
             self.poisoned = true;
-            if cleared {
-                client.clear();
-                server.clear();
-            }
-            put_back(aside, Some(client), Some(server));
-            return;
         }
-        // The records of here are in force up to the next clear that was planned, which put them aside.
-        let next = self.slots.iter().skip(1).position(|s| s.clears);
-        let behind = next.unwrap_or(self.slots.len() - 1);
-        let as_planned =
-            |s: &Slot| s.undo.is_empty() && !s.shared && !matches!(s.kind, Kind::Replace(_));
-        let exact = self.slots.range(1..=behind).all(as_planned);
-        if exact && next.is_none() {
-            if cleared {
-                client.clear();
-                server.clear();
-            } else {
-                undo(aside, client, server);
-            }
-            return;
-        }
-        self.poisoned |= !exact;
-        let (mut names, mut ids) = (HashSet::new(), HashSet::new());
-        for slot in self.slots.range_mut(1..=behind) {
-            slot.undo.retain(|u| match u {
-                Undo::ClientAdded { name, .. } => {
-                    names.insert(name.clone());
-                    true
-                }
-                Undo::ServerAdded { id, .. } => {
-                    ids.insert(*id);
-                    true
-                }
-                // To be taken back only if what they removed is still there.
-                _ => !cleared,
-            });
-        }
-        let (mut client, mut server) = (Some(client), Some(server));
-        if next.is_some() {
-            (client, server) = (None, None);
-            for u in &mut self.slots[behind + 1].undo {
-                match u {
-                    Undo::ClientCleared(was) => client = Some(was),
-                    Undo::ServerCleared(was) => server = Some(was),
-                    _ => {}
-                }
-            }
-        }
-        if cleared {
-            if let Some(client) = client {
-                client.retain(&names);
-            }
-            if let Some(server) = server {
-                server.retain(&ids);
-            }
-            return;
-        }
-        put_back(aside, client, server);
     }
 
     /// Whether the transaction block that the last ReadyForQuery reported as failed is failed no more: in such a block
@@ -500,7 +437,6 @@ impl Replies {
                     if msg.tag == b'Z' {
                         self.discarding = false;
                         self.executed = false;
-                        self.corrected = 0;
                         Event::Ready(*msg.payload.first().ok_or(Violation)?)
                     } else {
                         Event::Relayed
@@ -776,50 +712,85 @@ mod tests {
 
     /// A clear that was not planned, with messages behind it that were: what they prepared is known, what was there before
     /// is not, and the connection is given up.
+    /// Whatever the reply is that was not planned for, and whatever becomes of the rest of the batch: the records claim
+    /// nothing afterwards, and if anything behind it was planned with them the connection is given up.
     #[test]
-    fn an_unforeseen_clear_keeps_what_came_after_it() {
-        for foreseen_later in [false, true] {
-            for fails in [false, true] {
-                let mut w = World::new(10);
-                w.client.insert(b"old", body("select 1"));
-                w.server.insert(body("select 1").id());
-                // Nobody told what the portal does.
-                let mut batch = vec![execute(), parse("s", "select 2")];
-                let mut replies = vec![m(b'C', b"DEALLOCATE ALL\0"), ok(b'1')];
-                if foreseen_later {
-                    batch.extend([parse("", "discard all"), bind(""), execute()]);
-                    replies.extend([ok(b'1'), ok(b'2')]);
-                    let end = m(b'C', b"DISCARD ALL\0");
-                    replies.push(if fails { err() } else { end });
-                } else if fails {
-                    batch.push(parse("bad", "selec"));
-                    replies.push(err());
+    fn a_reply_that_was_not_planned_for_leaves_no_record() {
+        let clear = |id: &str| vec![parse(id, "deallocate all"), bind(id), execute()];
+        let done = |text: &[u8]| m(b'C', text);
+        for planned in [false, true] {
+            for clears_again in [false, true] {
+                for fails in [false, true] {
+                    let mut w = World::new(1);
+                    w.client.insert(b"old", body("select 1"));
+                    w.server.insert(body("select 1").id());
+                    let (mut batch, mut replies) = match planned {
+                        true => (clear(""), vec![ok(b'1'), ok(b'2'), done(b"SELECT 1\0")]),
+                        false => (vec![execute()], vec![done(b"DEALLOCATE ALL\0")]),
+                    };
+                    batch.push(parse("s", "select 2"));
+                    // Without a record the connection has room; with one, `old` makes some.
+                    replies.extend((!planned).then(|| ok(b'3')));
+                    replies.push(ok(b'1'));
+                    if clears_again {
+                        batch.extend(clear(""));
+                        replies.extend([ok(b'1'), ok(b'2')]);
+                    } else {
+                        batch.push(execute());
+                    }
+                    batch.extend([target(b'C', b'S', "s"), ok(b'S')]);
+                    replies.push(match (fails, clears_again) {
+                        (true, _) => err(),
+                        (_, true) => done(b"DEALLOCATE ALL\0"),
+                        _ => done(b"SELECT 1\0"),
+                    });
+                    replies.push(rfq());
+                    w.send(batch);
+                    w.reply(replies);
+                    assert!(w.replies.take_poisoned());
+                    assert!(w.client.is_empty() && w.server.is_empty());
+                    // What is prepared from now on may be there already.
+                    let to_server = w.send(vec![parse("x", "select 1"), ok(b'S')]);
+                    assert_eq!(tags(&to_server), "CPS");
+                    w.reply(vec![ok(b'3'), ok(b'1'), rfq()]);
+                    assert!(w.client.contains(b"x"));
                 }
-                batch.push(ok(b'S'));
-                w.send(batch);
-                replies.push(rfq());
-                w.reply(replies);
-                assert!(w.replies.take_poisoned());
-                let kept = !foreseen_later || fails;
-                assert_eq!(w.client.len(), usize::from(kept));
-                assert_eq!(w.client.contains(b"s"), kept);
-                assert_eq!(w.server.len(), usize::from(kept));
-                assert_eq!(w.server.contains(body("select 2").id()), kept);
             }
         }
-        // With nothing behind it the records are simply cleared.
-        let mut w = World::new(10);
-        w.client.insert(b"old", body("select 1"));
-        w.server.insert(body("select 1").id());
-        w.send(vec![execute(), ok(b'S')]);
-        w.reply(vec![m(b'C', b"DEALLOCATE ALL\0"), rfq()]);
-        assert!(!w.replies.take_poisoned());
-        assert!(w.client.is_empty() && w.server.is_empty());
     }
 
-    /// However many corrections a batch asks for, they do not take longer the longer it is.
+    /// A clear that nobody foresaw is no reason to give the connection up if nothing behind it needs the records.
     #[test]
-    fn many_corrections_give_the_connection_up() {
+    fn an_unforeseen_clear_with_nothing_behind_it_is_true() {
+        for behind in [
+            vec![],
+            vec![target(b'C', b'S', "old")],
+            vec![parse("", "select 3")],
+        ] {
+            let mut w = World::new(10);
+            w.client.insert(b"old", body("select 1"));
+            w.server.insert(body("select 1").id());
+            let unnamed = behind.iter().any(|m| m.tag == b'P');
+            let mut batch = vec![execute()];
+            batch.extend(behind);
+            batch.push(ok(b'S'));
+            w.send(batch);
+            w.reply(vec![m(b'C', b"DEALLOCATE ALL\0")]);
+            // An error takes nothing back.
+            w.reply(match unnamed {
+                true => vec![err(), rfq()],
+                false => vec![rfq()],
+            });
+            assert!(!w.replies.take_poisoned());
+            assert!(w.client.is_empty() && w.server.is_empty());
+            let to_server = w.send(vec![parse("x", "select 1"), ok(b'S')]);
+            assert_eq!(tags(&to_server), "PS");
+        }
+    }
+
+    /// However many replies of a batch were not planned for, they do not take longer the longer it is.
+    #[test]
+    fn many_unforeseen_clears_are_quick() {
         const MANY: usize = 20_000;
         let mut w = World::new(10);
         w.client.insert(b"old", body("select 1"));
@@ -832,40 +803,7 @@ mod tests {
         }
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_millis(500), "{took:?}");
-        assert!(w.replies.take_poisoned() && w.client.is_empty());
-    }
-
-    /// A clear that was planned, but the portal ran something else: what was put aside is there again.
-    #[test]
-    fn a_planned_clear_that_was_none_is_taken_back() {
-        let start = |behind: Vec<Message>| {
-            let mut w = World::new(1);
-            w.client.insert(b"old", body("select 1"));
-            w.client.insert(b"other", body("select 3"));
-            w.server.insert(body("select 1").id());
-            let mut batch = vec![parse("", "deallocate all"), bind(""), execute()];
-            batch.extend(behind);
-            batch.push(ok(b'S'));
-            w.send(batch);
-            assert!(!w.client.contains(b"old"));
-            w.reply(vec![ok(b'1'), ok(b'2'), m(b'C', b"SELECT 1\0")]);
-            w
-        };
-        let mut w = start(vec![]);
-        w.reply(vec![rfq()]);
-        assert!(!w.replies.take_poisoned(), "nothing depended on it");
-        assert!(w.client.contains(b"old") && w.client.contains(b"other"));
-        assert!(w.server.contains(body("select 1").id()));
-
-        let mut w = start(vec![parse("s", "select 2")]);
-        assert!(w.replies.take_poisoned());
-        w.reply(vec![ok(b'1'), rfq()]);
-        for name in [&b"old"[..], b"other", b"s"] {
-            assert!(w.client.contains(name));
-        }
-        for sql in ["select 1", "select 2"] {
-            assert!(w.server.contains(body(sql).id()), "{sql}");
-        }
+        assert!(!w.replies.take_poisoned() && w.client.is_empty());
     }
 
     #[test]

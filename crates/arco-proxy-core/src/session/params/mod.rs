@@ -97,9 +97,10 @@ pub const MAX_PARAM_BYTES: usize = 64 * 1024;
 /// included; as many are kept of one batch. Beyond either, what the transaction changes is not known.
 const MAX_HELD: usize = 1024;
 /// Portals of `SET`s remembered per session until the transaction ends, with at most [`MAX_PARAM_BYTES`] of their names and
-/// statements. A `SET` run through another one counts as `Unreadable`. As many again are remembered of statements with an
-/// [`Act`]; what another one does is [`Act::Unknown`].
+/// statements. A `SET` run through another one counts as `Unreadable`.
 const MAX_PORTALS: usize = 1024;
+/// Portals of statements with an [`Act`] remembered besides. What another one does is found out from its reply.
+const MAX_ACT_PORTALS: usize = 64;
 /// PostgreSQL cuts the name of a portal to this length. A longer one is not remembered.
 const MAX_PORTAL_NAME: usize = 63;
 /// Reported parameters that `RESET ALL` leaves alone.

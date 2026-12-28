@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -345,27 +345,6 @@ impl ClientStatements {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
-
-    /// Forgets all but `names`, without the effect of [`Self::clear`] on undo records.
-    pub(crate) fn retain(&mut self, names: &HashSet<Bytes>) {
-        let bytes = &mut self.bytes;
-        self.map.retain(|name, entry| {
-            let keep = names.contains(name);
-            if !keep {
-                *bytes -= name.len() + entry.1.cost();
-            }
-            keep
-        });
-    }
-
-    /// Adds what `was` there before, but for names that are in use now.
-    pub(crate) fn absorb(&mut self, was: Self) {
-        for (name, entry) in was.map {
-            if !self.map.contains_key(&name) {
-                self.restore(name, entry);
-            }
-        }
-    }
 }
 
 /// What a stored statement takes beyond its [`stored_cost`]: its place in the map, with what a table keeps free, and its
@@ -391,6 +370,7 @@ pub struct ServerStatements {
     by_age: BTreeMap<u64, StatementId>,
     /// Bumped by `clear`, so that undo records taken before it are ignored.
     generation: u64,
+    distrusted: bool,
 }
 
 impl fmt::Debug for ServerStatements {
@@ -411,6 +391,7 @@ impl ServerStatements {
             last_use: HashMap::new(),
             by_age: BTreeMap::new(),
             generation: 0,
+            distrusted: false,
         }
     }
 
@@ -447,6 +428,16 @@ impl ServerStatements {
         self.last_use.clear();
         self.by_age.clear();
         self.generation += 1;
+        self.distrusted = false;
+    }
+
+    /// The connection may have others besides, until the next [`Self::clear`]. It is not for another transaction.
+    pub(crate) fn distrust(&mut self) {
+        self.distrusted = true;
+    }
+
+    pub(crate) fn distrusted(&self) -> bool {
+        self.distrusted
     }
 
     /// As [`ClientStatements::set_aside`].
@@ -485,19 +476,6 @@ impl ServerStatements {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
-    }
-
-    /// As [`ClientStatements::retain`].
-    pub(crate) fn retain(&mut self, ids: &HashSet<StatementId>) {
-        self.last_use.retain(|id, _| ids.contains(id));
-        self.by_age.retain(|_, id| ids.contains(id));
-    }
-
-    /// As [`ClientStatements::absorb`]. There can be more than the capacity afterwards.
-    pub(crate) fn absorb(&mut self, was: Self) {
-        for id in was.by_age.into_values() {
-            self.touch(id);
-        }
     }
 
     fn touch(&mut self, id: StatementId) {
