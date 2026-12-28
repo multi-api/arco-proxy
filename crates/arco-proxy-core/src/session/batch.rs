@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::memory::{Full, OUT_OF_MEMORY, Reservation};
@@ -225,19 +225,36 @@ where
                 return self.flush().await;
             }
         }
-        let conn = self.checkout.as_mut().expect("checked out above");
-        // The status is of the last ReadyForQuery, and a Flush brings none.
-        let failed_tx = conn.tx_status() == b'E' && !self.replies.block_ended();
-        let Tags { sets, acts } = self.params.tag_batch(&reqs, &self.statements);
-        let may_repeat = fresh && extended::repeatable(&reqs);
-        let mut plan = extended::plan(
-            &reqs,
-            &mut self.statements,
-            conn.statements_mut(),
-            failed_tx,
-            &acts,
-            may_repeat,
-        );
+        let Tags { mut sets, mut acts } = self.params.tag_batch(&reqs, &self.statements);
+        let parts = extended::parts(&reqs, &acts);
+        let may_repeat = fresh && parts.is_empty() && extended::repeatable(&reqs);
+        if !parts.is_empty() {
+            let (mut messages, mut executes) = (reqs.into_iter(), acts.into_iter());
+            let mut tags = sets.into_iter();
+            let (mut sent, mut ran) = (0, 0);
+            for (end, executed) in parts {
+                let mut part: Vec<Request> = messages.by_ref().take(end - sent).collect();
+                // The server answers up to here.
+                part.push(Request::Flush(Message {
+                    tag: b'H',
+                    payload: Bytes::new(),
+                }));
+                let acts: Vec<Act> = executes.by_ref().take(executed - ran).collect();
+                let mut plan = self.plan(&part, &acts, false);
+                plan.tag_executes(tags.by_ref().take(executed - ran));
+                drop(part);
+                // All of it is held until the last part is planned.
+                self.send_plan(plan, memory.clone()).await?;
+                if self.checkout.is_none() {
+                    return Ok(());
+                }
+                (sent, ran) = (end, executed);
+            }
+            reqs = messages.collect();
+            acts = executes.collect();
+            sets = tags.collect();
+        }
+        let mut plan = self.plan(&reqs, &acts, may_repeat);
         if let Some(mut owed) = owed {
             // One that was refused is held by its request only, besides here. What an `Execute` keeps of its `SET` is
             // bounded for each batch, not counted.
@@ -250,8 +267,6 @@ where
                 None => self.replies_memory = Some(owed),
             }
         }
-        // Here and not where a batch is sent: it may be sent twice.
-        self.pool.counters().queries.add(plan.queries);
         if plan.described.is_empty() {
             plan.tag_executes(sets);
             drop(reqs);
@@ -272,6 +287,18 @@ where
             Some(retry) => self.send_again(retry).await,
             None => Ok(()),
         }
+    }
+
+    /// Plans a batch, or a part of one, for the state the replies so far tell.
+    fn plan(&mut self, reqs: &[Request], acts: &[Act], may_repeat: bool) -> Plan {
+        let conn = self.checkout.as_mut().expect("a plan needs a connection");
+        // The status is of the last ReadyForQuery, and a Flush brings none.
+        let failed_tx = conn.tx_status() == b'E' && !self.replies.block_ended();
+        let (client, server) = (&mut self.statements, conn.statements_mut());
+        let plan = extended::plan(reqs, client, server, failed_tx, acts, may_repeat);
+        // Here and not where a batch is sent: it may be sent twice.
+        self.pool.counters().queries.add(plan.queries);
+        plan
     }
 
     /// The batch being answered will not be sent again.
@@ -488,11 +515,11 @@ where
                 return Ok(false);
             }
         }
-        // Planned, they are gone already, and what the batch prepares after it is there. Not planned for: the text behind
-        // the portal is not known, or it is a simple Query, which ends its batch.
-        if clears_statements(&msg) && !self.replies.head_clears() {
-            self.statements.clear();
-            conn.statements_mut().clear();
+        if matches!(msg.tag, b'C' | b'I' | b's') {
+            let cleared = clears_statements(&msg);
+            let server = conn.statements_mut();
+            self.replies
+                .check_clear(cleared, &mut self.statements, server);
         }
         self.params
             .on_batch_reply(&msg, conn.session_mut(), &self.replies);

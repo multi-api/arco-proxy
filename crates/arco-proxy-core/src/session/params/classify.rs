@@ -75,6 +75,8 @@ pub(crate) enum Act {
     ClearsStatements,
     /// `ROLLBACK`, `COMMIT` and the like, also `ROLLBACK TO SAVEPOINT`: a failed transaction block is failed no more.
     EndsFailedBlock,
+    /// The proxy cannot tell. What depends on it waits for the reply.
+    Unknown,
 }
 
 impl Act {

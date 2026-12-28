@@ -211,6 +211,48 @@ pub(crate) fn plan(
     }
 }
 
+/// Where a batch is to be planned in parts: behind each `Execute` of which nobody can tell what it does ([`Act::Unknown`])
+/// and that is followed by messages planned for what it leaves, those that name a statement. A part is planned when the
+/// one before it is answered. Data for a COPY goes along with its `Execute`. If it does not end there the batch is not
+/// divided: the server would take what follows for more of it.
+///
+/// Returns the number of messages, and of `Execute`s, up to the end of each part but the last.
+pub(crate) fn parts(reqs: &[Request], acts: &[Act]) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    if !acts.contains(&Act::Unknown) {
+        return parts;
+    }
+    let mut executes = acts.len();
+    let mut depends = false;
+    for (i, r) in reqs.iter().enumerate().rev() {
+        match r {
+            Request::Execute(_) => {
+                if depends
+                    && acts[executes - 1] == Act::Unknown
+                    && let Some(copied) = copied(&reqs[i + 1..])
+                {
+                    parts.push((i + 1 + copied, executes));
+                    depends = false;
+                }
+                executes -= 1;
+            }
+            _ => depends |= r.names_statement(),
+        }
+    }
+    parts.reverse();
+    parts
+}
+
+/// How many messages at the start of `reqs` are the data of a COPY, `None` if it does not end.
+fn copied(reqs: &[Request]) -> Option<usize> {
+    let data = |r: &&Request| matches!(r, Request::Copy { end: false, .. });
+    let data = reqs.iter().take_while(data).count();
+    match reqs.get(data) {
+        Some(Request::Copy { .. }) => Some(data + 1),
+        _ => (data == 0).then_some(0),
+    }
+}
+
 /// A plan that makes the server fail in place of a simple Query and reports `ERROR sqlstate message` followed by
 /// ReadyForQuery, as for a query that failed: the probe, then `Sync`.
 pub(crate) fn refuse_query(sqlstate: &str, message: &str) -> Plan {
@@ -400,7 +442,7 @@ impl<'a> Planner<'a> {
             Some(Act::ClearsStatements) => self.clear(),
             // Nothing to undo: if it fails, the rest is skipped.
             Some(Act::EndsFailedBlock) => self.failed_tx = false,
-            Some(Act::Other) | None => {}
+            Some(Act::Other | Act::Unknown) | None => {}
         }
     }
 
@@ -911,6 +953,50 @@ mod tests {
         );
         w.reply(vec![ok(b'3'), ok(b'3'), ok(b'n'), rfq()]);
         assert_eq!(tags(&w.seen()), "33nZ");
+    }
+
+    /// A batch waits for a reply only behind an `Execute` nobody can tell of, and only if something depends on it.
+    #[test]
+    fn a_batch_is_divided_behind_what_is_unknown() {
+        use Act::*;
+        let named = || parse("s", "select 1");
+        let (data, end) = (|| m(b'd', b"1\n"), || m(b'c', b""));
+        let (e, s) = (execute, || ok(b'S'));
+        type Case = (Vec<Message>, Vec<Act>, Vec<(usize, usize)>);
+        let cases: Vec<Case> = vec![
+            (vec![e(), named(), s()], vec![Other], vec![]),
+            (vec![e(), named(), s()], vec![ClearsStatements], vec![]),
+            (vec![e(), named(), s()], vec![EndsFailedBlock], vec![]),
+            (vec![e(), named(), s()], vec![Unknown], vec![(1, 1)]),
+            (vec![named(), e(), s()], vec![Unknown], vec![]),
+            (
+                vec![e(), parse("", "x"), bind(""), e(), s()],
+                vec![Unknown, Other],
+                vec![],
+            ),
+            (vec![e(), end(), named(), s()], vec![Unknown], vec![(2, 1)]),
+            (
+                vec![e(), data(), end(), named(), s()],
+                vec![Unknown],
+                vec![(3, 1)],
+            ),
+            (vec![e(), data(), named(), s()], vec![Unknown], vec![]),
+            // The last before the message is enough.
+            (
+                vec![e(), e(), named(), s()],
+                vec![Unknown, Unknown],
+                vec![(2, 2)],
+            ),
+            (
+                vec![e(), bind("s"), e(), e(), target(b'D', b'S', "s"), s()],
+                vec![Unknown, Unknown, Other],
+                vec![(1, 1), (3, 2)],
+            ),
+        ];
+        for (i, (msgs, acts, want)) in cases.into_iter().enumerate() {
+            let reqs: Vec<Request> = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
+            assert_eq!(parts(&reqs, &acts), want, "case {i}");
+        }
     }
 
     /// Before the first `Execute` a batch sent again must not depend on what its first send left on the connection.

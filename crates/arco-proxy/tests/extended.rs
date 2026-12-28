@@ -1239,8 +1239,23 @@ fn seen(msgs: &[arco_proxy_core::protocol::Message]) -> Vec<(char, String)> {
     msgs.iter().map(|m| (m.tag as char, shown(m))).collect()
 }
 
-/// Sends `batches`, each with a Sync after it, to PostgreSQL and through the proxy, whose only server connection has the
-/// texts of [`KNOWN`] already. The replies must be the same. Returns their tags, batch by batch.
+/// The queries that `batch` prepares, but one that fails.
+fn queries(batch: &[Frame]) -> Vec<String> {
+    let parses = batch.iter().filter(|(tag, _)| *tag == b'P');
+    let texts = parses.map(|(_, payload)| {
+        let text = payload.split(|b| *b == 0).nth(1).unwrap();
+        String::from_utf8(text.to_vec()).unwrap()
+    });
+    texts
+        .filter(|t| t.starts_with("select") && !t.contains("1/0"))
+        .collect()
+}
+
+/// Sends `batches`, each with a Sync after it unless it ends with a Query, to PostgreSQL and through the proxy, whose only
+/// server connection has the texts of [`KNOWN`] already. The replies must be the same. Returns their tags, batch by batch.
+///
+/// Afterwards other clients use the texts of [`KNOWN`] and of `batches`: what the proxy believes the connection has is what
+/// it has.
 async fn same_as_direct(env: &Env, what: &str, batches: &[Vec<Frame>]) -> Vec<String> {
     let mut other = env.raw().await;
     for (i, sql) in KNOWN.iter().enumerate() {
@@ -1253,13 +1268,27 @@ async fn same_as_direct(env: &Env, what: &str, batches: &[Vec<Frame>]) -> Vec<St
     let mut all = Vec::new();
     for (i, batch) in batches.iter().enumerate() {
         let mut batch = batch.clone();
-        batch.push(sync());
+        if batch.last().is_none_or(|(tag, _)| *tag != b'Q') {
+            batch.push(sync());
+        }
         let want = direct.exchange(&batch).await;
         let got = proxied.exchange(&batch).await;
         assert_eq!(seen(&got), seen(&want), "{what}: batch {i}");
         all.push(tags(&want));
     }
-    // What the connection has is what the proxy believes it has: the other client's statements still run.
+    let mut late = env.raw().await;
+    for (i, sql) in batches.iter().flat_map(|b| queries(b)).enumerate() {
+        let mut batch = run(&format!("l{i}"), &sql);
+        batch.push(sync());
+        let r = late.exchange(&batch).await;
+        assert_eq!(
+            seen(&r)[0].0,
+            '1',
+            "{what}: {sql} of a late client: {:?}",
+            seen(&r)
+        );
+        assert_eq!(tags(&r), "12DCZ", "{what}: {sql} of a late client");
+    }
     for (i, sql) in KNOWN
         .iter()
         .enumerate()
@@ -1435,6 +1464,10 @@ async fn a_parse_after_rollback_in_the_batch_runs() {
         "rollback and chain",
         "commit",
         "rollback to savepoint a",
+        "abort",
+        "end",
+        "prepare transaction 'x'",
+        "; rollback",
     ] {
         for name in ["", "x"] {
             let what = format!("{exit} as {name:?}");
@@ -1490,6 +1523,136 @@ async fn a_rollback_that_is_skipped_ends_nothing() {
     ];
     let r = same_as_direct(&env, "skipped", &batches).await;
     assert_eq!(r[2..], ["EZ", "EZ", "12EZ", "EZ", "12CZ", "12DCZ", "2DCZ"]);
+}
+
+/// The proxy cannot always tell that a portal clears the statements: its name is cut, there are too many of them, an error
+/// put them in doubt, or the text came with an earlier transaction. The batch and all after it go as on PostgreSQL.
+#[tokio::test]
+async fn a_clear_that_was_not_foreseen_leaves_a_true_record() {
+    let Some(env) = setup_sized("unforeseen", "", 1).await else {
+        return;
+    };
+    let long = "p".repeat(64);
+    let begin = || [run("b", "begin"), vec![parse("old", "select 1", &[])]].concat();
+    for all in ["deallocate all", "; ;deallocate all"] {
+        let d = || parse("d", all, &[]);
+        // What brings the portal, and its name.
+        let cases: Vec<(&str, Vec<Vec<Frame>>, &str)> = vec![
+            ("the same batch", vec![begin()], ""),
+            (
+                "a batch before",
+                vec![begin(), vec![d(), bind("p", "d", &[])]],
+                "p",
+            ),
+            (
+                "a long name",
+                vec![begin(), vec![d(), bind(&long, "d", &[])]],
+                &long,
+            ),
+            (
+                "many portals",
+                vec![begin(), {
+                    let binds = (0..1100).map(|i| bind(&format!("p{i}"), "d", &[]));
+                    [d()].into_iter().chain(binds).collect()
+                }],
+                "p1099",
+            ),
+            (
+                "back to a savepoint",
+                vec![
+                    begin(),
+                    vec![d(), bind("p", "d", &[])],
+                    run("sp", "savepoint a"),
+                    // What follows the error is skipped, so `p` stays what it is.
+                    [
+                        run("bad", "select 1/0"),
+                        vec![close(b'P', "p"), bind("p", "old", &[])],
+                    ]
+                    .concat(),
+                    run("back", "rollback to savepoint a"),
+                ],
+                "p",
+            ),
+        ];
+        for (what, mut batches, portal) in cases {
+            let what = format!("{all}, {what}");
+            let clear = match portal {
+                "" => run("d", all),
+                portal => vec![execute(portal, 0)],
+            };
+            // `new` is not on the connection yet, and the name `old` is free again.
+            batches.push(
+                [
+                    clear,
+                    run("new", "select 'new'"),
+                    run("old", "select 2"),
+                    run("s", "select 1"),
+                ]
+                .concat(),
+            );
+            batches.extend([run_again("new"), run_again("old"), run("c", "commit")]);
+            batches.extend([run_again("s"), run_again("new"), run_again("d")]);
+            let r = same_as_direct(&env, &what, &batches).await;
+            assert_eq!(r[r.len() - 3..], ["2DCZ", "2DCZ", "EZ"], "{what}");
+        }
+    }
+    // The unnamed statement of the transaction before, on the same connection.
+    let batches = [
+        vec![parse("old", "select 1", &[]), parse("", "discard all", &[])],
+        [
+            run_again(""),
+            run("new", "select 'new'"),
+            run("old", "select 2"),
+        ]
+        .concat(),
+        run_again("new"),
+        run_again("old"),
+    ];
+    let r = same_as_direct(&env, "an earlier transaction", &batches).await;
+    assert_eq!(r[1..], ["2C12DC12DCZ", "2DCZ", "2DCZ"]);
+}
+
+/// What a batch prepares behind a clear that starts with an empty statement is there, for its client and for others.
+#[tokio::test]
+async fn a_text_prepared_behind_an_odd_clear_is_known() {
+    let Some(env) = setup_sized("oddclear", "", 1).await else {
+        return;
+    };
+    let batch = [
+        run("d", ";deallocate all"),
+        vec![parse("s", "select 'new'", &[])],
+    ]
+    .concat();
+    let r = same_as_direct(&env, "prepared only", std::slice::from_ref(&batch)).await;
+    assert_eq!(r, ["12C1Z"]);
+    let r = same_as_direct(&env, "and used", &[batch, run_again("s")]).await;
+    assert_eq!(r, ["12C1Z", "2DCZ"]);
+}
+
+/// Portals of a `DEALLOCATE ALL` or `ROLLBACK` take no room from those of a `SET`.
+#[tokio::test]
+async fn a_set_beside_many_other_portals_is_kept() {
+    let Some(env) = setup_sized("manyportals", "", 1).await else {
+        return;
+    };
+    for sql in ["deallocate all", "rollback"] {
+        let batches = [
+            run("b", "begin"),
+            [parse("d", sql, &[])]
+                .into_iter()
+                .chain((0..1024).map(|i| bind(&format!("p{i}"), "d", &[])))
+                .collect(),
+            vec![
+                parse("set", "set statement_timeout = 12345", &[]),
+                bind("q", "set", &[]),
+                execute("q", 0),
+            ],
+            run("c", "commit"),
+            vec![query("show statement_timeout")],
+        ];
+        let r = same_as_direct(&env, sql, &batches).await;
+        assert_eq!(r[4], "TDCZ");
+    }
 }
 
 /// Every DataRow of `msgs`, all columns as text (`NULL` for null).

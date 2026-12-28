@@ -58,6 +58,18 @@ impl Request {
         matches!(self, Request::Sync(_))
     }
 
+    /// Whether it prepares or uses a named statement.
+    pub(crate) fn names_statement(&self) -> bool {
+        match self {
+            Request::Parse { name, .. }
+            | Request::Bind { stmt: name, .. }
+            | Request::Describe {
+                kind: b'S', name, ..
+            } => !name.is_empty(),
+            _ => false,
+        }
+    }
+
     /// What a named `SET` keeps beyond its text, which its [`memory_cost`] does not have: it is known when it is decoded.
     pub(crate) fn effect_cost(&self) -> usize {
         match self {
@@ -241,15 +253,7 @@ fn clears_statements(r: &Request, client: &ClientStatements) -> bool {
 /// one prepares it again or fails, and only an `Execute` with such a message before it finds something to clear, except for
 /// the first.
 fn clearing_cost(reqs: &[Request]) -> PlanCost {
-    let names = |r: &&Request| match r {
-        Request::Parse { name, .. }
-        | Request::Bind { stmt: name, .. }
-        | Request::Describe {
-            kind: b'S', name, ..
-        } => !name.is_empty(),
-        _ => false,
-    };
-    let uses = reqs.iter().filter(names).count();
+    let uses = reqs.iter().filter(|r| r.names_statement()).count();
     let executes = reqs.iter().filter(|r| matches!(r, Request::Execute(_)));
     let clears = executes.count().min(uses + 1) * CLEAR_COST;
     PlanCost {

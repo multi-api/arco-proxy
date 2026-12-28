@@ -119,10 +119,18 @@ pub fn parse_deallocate(sql: &[u8]) -> Option<Deallocate> {
         .then_some(what)
 }
 
+/// The tokens of a text but its comments, from the first that is not a semicolon: PostgreSQL drops empty statements, so
+/// `;ROLLBACK` is one statement.
+fn statement(sql: &[u8]) -> impl Iterator<Item = Result<Token<'_>, Unterminated>> {
+    Lexer::new(sql, false)
+        .filter(|t| !matches!(t, Ok(t) if t.kind == Tok::Comment))
+        .skip_while(|t| matches!(t, Ok(t) if t.kind == Tok::Semi))
+}
+
 /// Whether statement text is a `DISCARD ALL` or `DEALLOCATE [PREPARE] ALL`, after which the server has no prepared
-/// statement left. Comments are skipped.
+/// statement left. Comments and empty statements before it are skipped.
 pub(crate) fn clears_all(sql: &[u8]) -> bool {
-    let mut toks = Lexer::new(sql, false).filter(|t| !matches!(t, Ok(t) if t.kind == Tok::Comment));
+    let mut toks = statement(sql);
     let mut next = || toks.next()?.ok();
     let all = match next() {
         Some(t) if t.is("discard") => next(),
@@ -224,10 +232,10 @@ fn scan_server_names(sql: &[u8], backslash_quotes: bool) -> Result<bool, Untermi
 
 /// Whether statement text is one PostgreSQL accepts in an aborted transaction (its `IsTransactionExitStmt`):
 /// `COMMIT`/`END`, `ROLLBACK`/`ABORT` (also `ROLLBACK TO [SAVEPOINT]`), and `PREPARE TRANSACTION`. Not `COMMIT
-/// PREPARED` or `ROLLBACK PREPARED`. Decided by the leading key words, comments skipped. `None` if it begins like one
+/// PREPARED` or `ROLLBACK PREPARED`. Decided by the leading key words, comments and semicolons skipped. `None` if it begins like one
 /// but does not lex, so the caller cannot tell.
 pub fn is_transaction_exit(sql: &[u8]) -> Option<bool> {
-    let mut toks = Lexer::new(sql, false).filter(|t| !matches!(t, Ok(t) if t.kind == Tok::Comment));
+    let mut toks = statement(sql);
     let mut next = || toks.next().transpose().ok();
     let is = |t: &Option<Token<'_>>, words: &[&str]| {
         t.as_ref().is_some_and(|t| words.iter().any(|w| t.is(w)))
@@ -295,6 +303,8 @@ mod tests {
             "/* c */ DISCARD -- c\n ALL ; ; -- c",
             "DEALLOCATE ALL",
             "deallocate /* c */ prepare all;",
+            ";deallocate all",
+            "; /* c */ ;discard all;",
         ] {
             assert!(clears_all(sql.as_bytes()), "{sql}");
         }
@@ -307,6 +317,8 @@ mod tests {
             "deallocate alls",
             "deallocate \"all\"",
             "discard all; select 1",
+            "select 1; discard all",
+            ";",
             "discard all /* open",
             "select 'discard all'",
         ] {
@@ -327,6 +339,7 @@ mod tests {
             "commit",
             "COMMIT AND CHAIN",
             "-- c\ncommit;",
+            "; ;rollback",
             "PREPARE TRANSACTION 'x'",
         ] {
             assert_eq!(is_transaction_exit(sql.as_bytes()), Some(true), "{sql}");

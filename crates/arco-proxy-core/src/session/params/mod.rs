@@ -75,6 +75,7 @@
 //!
 //! Nothing here logs or formats statement text or values: `Debug` shows names at most.
 
+mod acts;
 mod classify;
 mod client;
 mod startup;
@@ -95,8 +96,9 @@ pub const MAX_PARAM_BYTES: usize = 64 * 1024;
 /// Changes held in one transaction, and at most [`MAX_PARAM_BYTES`] of names and values, those they were seen to give
 /// included; as many are kept of one batch. Beyond either, what the transaction changes is not known.
 const MAX_HELD: usize = 1024;
-/// Portals of `SET`s and of statements with an [`Act`] remembered per session until the transaction ends, with at most
-/// [`MAX_PARAM_BYTES`] of their names and statements. A `SET` run through another one counts as `Unreadable`.
+/// Portals of `SET`s remembered per session until the transaction ends, with at most [`MAX_PARAM_BYTES`] of their names and
+/// statements. A `SET` run through another one counts as `Unreadable`. As many again are remembered of statements with an
+/// [`Act`]; what another one does is [`Act::Unknown`].
 const MAX_PORTALS: usize = 1024;
 /// PostgreSQL cuts the name of a portal to this length. A longer one is not remembered.
 const MAX_PORTAL_NAME: usize = 63;
