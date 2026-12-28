@@ -122,8 +122,9 @@ what each of its errors means.
 
 ## Performance
 
-**Not measured yet.** The targets are to be measured with the released image beside PgBouncer, on a `t4g.nano` and a
-`t4g.small` in front of RDS. The whole table, and how it is taken, is in [`bench/RESULTS.md`](bench/RESULTS.md).
+**TODO: not measured yet.** The benchmarks on AWS are still to be run. The targets are to be measured with the released
+image beside PgBouncer, on a `t4g.nano` and a `t4g.small` in front of RDS. The whole table, and how it is taken, is in
+[`bench/RESULTS.md`](bench/RESULTS.md).
 
 | Target | Result |
 |---|---|
@@ -137,7 +138,8 @@ If the burst of 1,000 clients misses on a `t4g.nano`, `t4g.micro` becomes the de
 
 ## Known gaps before production
 
-- The performance targets have not been measured on real hardware. The harness is in [`bench/`](bench/README.md).
+- TODO: the performance targets have not been measured on real hardware (the benchmarks on AWS). The harness is in
+  [`bench/`](bench/README.md).
 - A password change has no grace period: the old password stops working at the reload.
 - The configuration comes only from a file.
 - A session-level advisory lock that a client leaves behind can block clients of other pools of the same database, up to
