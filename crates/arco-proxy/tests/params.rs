@@ -1128,6 +1128,32 @@ async fn a_batch_with_too_many_sets_leaves_the_client_as_it_was() {
     assert_eq!(show(&mut c, "x.kept").await, "v");
 }
 
+/// More `SET`s than are held, and more values than are kept to know the server's answer by. The client goes on with what it
+/// had before them, not with the last one that fitted.
+#[tokio::test]
+async fn too_many_sets_leave_none_from_their_middle() {
+    let Some(env) = setup("setmiddle").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    a.query("set lock_timeout = 111").await;
+    let sets: Vec<_> = (0..1100)
+        .map(|i| format!("set lock_timeout = {}", 60_000 + i))
+        .collect();
+    let sets: Vec<&str> = sets.iter().map(String::as_str).collect();
+    // Past the bound of a batch, and past that of a transaction only.
+    for size in [1100, 600] {
+        a.query("begin").await;
+        for part in sets.chunks(size) {
+            let reply = tags(&a.exchange(&one_batch(part)).await);
+            assert_eq!(reply, format!("{}Z", "12C".repeat(part.len())));
+        }
+        assert_eq!(tags(&a.query("commit").await), "CZ");
+        assert_eq!(show(&mut a, "lock_timeout").await, "111ms", "{size}");
+        assert_eq!(show(&mut b, "lock_timeout").await, "0", "{size}");
+    }
+}
+
 /// A tracked statement for a parameter does not vouch for what a function makes of the same parameter in the same
 /// transaction. `plain` never sets one; `tokyo` has set the very text that the proxy may believe is in force.
 #[tokio::test]

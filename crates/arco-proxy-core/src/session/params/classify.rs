@@ -25,7 +25,8 @@ pub enum SetStmt {
     LocalUnknown,
     /// A `SET`/`RESET` the proxy cannot replay safely.
     Unreadable,
-    /// One of a batch that has more than the proxy keeps: nothing its transaction set is known.
+    /// One of a batch that has more than the proxy keeps: nothing its transaction set is known. It is told apart from
+    /// `Unreadable`, after which what was held before still counts: here the first ones would, without the rest.
     TooMany,
 }
 

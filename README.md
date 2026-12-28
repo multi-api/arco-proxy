@@ -382,6 +382,20 @@ A connection over `max_unauthenticated` is closed at once, without a message.
   `SET SESSION CHARACTERISTICS AS TRANSACTION ...`), whether sent as a query or prepared and executed, and applies
   them on every server connection the client gets. A `SET` inside a transaction counts only if the transaction
   commits; `SET LOCAL` ends with its transaction and is not carried over. `RESET name` and `RESET ALL` are tracked.
+- **Where the proxy is certain of what a transaction made of the settings, it applies that; where it is in doubt, it
+  asks the server.** A transaction whose `SET`s and `RESET`s are simply committed, or rolled back as a whole, is certain
+  and costs nothing extra. In doubt is one with such a statement and, after it, a `ROLLBACK` or `ROLLBACK TO` in a block
+  that has a savepoint, or a `CALL` or `DO`; one with a `SET` of a parameter that PostgreSQL reports to clients in the
+  same batch as other statements; one with more than 1,024 `SET`s, or 64 KiB of them; and one in which a function gave a
+  reported parameter that the client had set another value. The proxy then asks the server for the parameters in
+  question before it tells the client that the transaction is over, so **that transaction is answered one round trip
+  later**, and the server connection is reset after it. Of a reported parameter the client gets the value the server
+  has, also one that a function gave it. Of any other the answer only tells which of the client's own values is in
+  force, since a function of another client may have left one there; after more than 1,024 `SET`s, or 64 KiB of them,
+  with more than 256 different values, that can be the value from before the transaction. **If the server does not
+  answer, for example because the client's `statement_timeout` is too small for the question, the client's settings go
+  back to those from before the transaction**, and the client is told of those that PostgreSQL reports. So it is if the
+  client would have more than 256 parameters set, or 64 KiB of them.
 - What it cannot follow is listed under [What is not detected or supported](#what-is-not-detected-or-supported).
 
 ## Reload
@@ -712,24 +726,24 @@ clients of the same (database, user) pool.
 - SQL-level `PREPARE` / `EXECUTE` across transactions, and `DEALLOCATE` outside a transaction of a name made by SQL
   `PREPARE` (the proxy answers it `26000`)
 - the unnamed prepared statement across transactions: a `Bind` without a `Parse` in the same transaction finds the
-  client's own statement only if nobody has used the server connection for a `Parse` of an unnamed statement or a
-  simple query since, and the proxy has not reset it or replayed settings on it. That can go well on a quiet pool, and
-  then costs nothing extra. Otherwise it gets `26000`, or runs the one that another client of the pool left there
-  (drivers send both together). If that sets something, it holds up to the end of the transaction. The proxy credits
-  it to nobody, and since it does not know what it does it resets the server connection after such a transaction,
-  which drops the statement: the next such `Bind` gets `26000`
+  client's own statement only if the client gets the same server connection again, nobody has used that for a `Parse` of
+  an unnamed statement or a simple query since, and the proxy has not reset it or replayed settings on it. That can go
+  well on a quiet pool, and then costs nothing extra. Otherwise it gets `26000`, or runs the one that another client of
+  the pool left there (drivers send both together). If that sets something, it holds up to the end of the transaction.
+  The proxy credits it to nobody, and since it does not know what it does it resets the server connection after such a
+  transaction, which drops the statement: the next such `Bind` gets `26000`. If anything failed in the batch of the
+  `Parse`, up to its `Sync`, the server may have skipped it, so the proxy takes the statement for an unknown one too, and
+  a `Bind` of it costs that reset, also later in the same transaction
 - replication connections (refused at login)
 - **a `SET` the proxy cannot read** (a value bound as a parameter, several statements in one query, a comment, a dollar
-  quote, a backslash or non-ASCII text in it, or one that would take the client's recorded settings past 256 parameters
-  or 64 KiB) runs, but the server connection is reset after that transaction, so the client loses
-  the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and changed settings,
-  and with a `SET` run through a cursor (portal) whose name is longer than 63 bytes, or that was opened while the
-  transaction had more than 1,024 portals of `SET`s, or 64 KiB of them with their names. A `RESET` it cannot read, of a
-  parameter the client gave at login, followed by a `SET LOCAL` of it can leave the client with the server's default
-- **more than 1,024 `SET`s, or 64 KiB of them, in one transaction**: none of what it set is kept, and the server connection
-  is reset after it. The client is told of the parameters that PostgreSQL reports. The same goes for a pipeline, up to its
-  `Sync`: if it has more of them, nothing is kept of what is set by the transaction that passes the limit, or by a later
-  one that sets more. `SET LOCAL` does not count
+  quote, a backslash or non-ASCII text in it) runs, but the server connection is reset after that transaction, so the
+  client loses the setting after it, unless PostgreSQL reports the parameter and the client had set it before, at login or
+  with a `SET`. A `RESET` it cannot read, of a parameter the client gave at login, followed by a `SET LOCAL` of it can
+  leave the client with the server's default
+- **a custom parameter (`app.tenant`) without a value can read as the empty string or as not set at all**: once any client
+  has set it on a server connection, PostgreSQL gives an empty string there after a `RESET` or a `ROLLBACK`, and on a
+  connection that never had it an error, or `NULL` from `current_setting('app.tenant', true)`. A client can meet both from
+  one transaction to the next, so treat them alike. An empty string the client sets itself is kept like any other value
 - **`set_config()` in the text of a statement** is treated as a `SET` the proxy cannot read, whichever parameter it is
   for, unless its last argument is the literal `true`: the server connection is reset after the transaction, and the
   client loses the setting if PostgreSQL does not report it. So is an `UPDATE` of `pg_settings`, and a `DO` whose body
@@ -742,11 +756,11 @@ clients of the same (database, user) pool.
   client went away in the middle of it, so nobody else gets the setting. In this case, and in the one before, the
   client keeps the value of a reported parameter if it has set that parameter itself, at login or with a `SET`, and
   loses it after the transaction otherwise. In doubt the connection is reset too: a `SET` of such a parameter in one
-  batch with other statements costs that round trip, and one more to set what the next client has set. **A value of
-  any other parameter set that way (`statement_timeout`, `role`, `app.tenant`, ...) stays on the server connection and
-  can be seen by the next clients of the same pool** (never of another pool). So does what a procedure sets and
-  commits before it fails, for the parameters that are not reported. The same goes for a `set_config()` in a statement
-  that SQL-level `PREPARE` made and an `EXECUTE` runs in a later transaction
+  batch with other statements costs that round trip, one more for the question, and one to set what the next client has
+  set. **A value of any other parameter set that way (`statement_timeout`, `role`, `app.tenant`, ...) stays on the
+  server connection and can be seen by the next clients of the same pool** (never of another pool). So does what a
+  procedure sets and commits before it fails, for the parameters that are not reported. The same goes for a
+  `set_config()` in a statement that SQL-level `PREPARE` made and an `EXECUTE` runs in a later transaction
 - **a function or procedure that changes `search_path` on its own is not detected on PostgreSQL 14 to 17**, which do
   not report that parameter: one called in a `SELECT`, by a `CALL` or by a trigger, whose body has a `SET
   search_path`, a `SET LOCAL search_path` or a `set_config()`. A statement prepared after it in the same transaction
@@ -765,8 +779,6 @@ clients of the same (database, user) pool.
   the pool's next clients on that connection get the numbers of `random()` that follow. It is not carried to the client's
   later transactions. At login, `seed`, `transaction_isolation`, `transaction_read_only`, `transaction_deferrable`, `role`
   and `session_authorization` are refused
-- what a procedure or `DO` block that commits or rolls back does to a `SET` before it in the same pipeline (possible up to
-  PostgreSQL 17) is not known: the server connection is reset, and the client keeps the value if the batch succeeded
 - `PREPARE` and `DEALLOCATE` of a name `ARCO_...` run by SQL that the server builds itself (`EXECUTE` in PL/pgSQL). The names
   cannot be guessed, only read in `pg_prepared_statements`; the server connection is closed once the proxy finds a
   statement missing

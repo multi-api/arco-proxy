@@ -41,7 +41,9 @@ pub(crate) struct SessionParams {
     /// The first of them is what a `DISCARD ALL` left, and nothing else ran since. It counted at once, and all that is not
     /// known is what the server reported of it.
     discarded: bool,
-    /// There were too many of them: none counts.
+    /// There were too many of them: none counts. `doubt` alone does not do for this. Where the server's answer is none of the
+    /// client's values that are still known, what the proxy made of the statements stands (`ask::own_value`), and that must
+    /// not be one from the middle of the transaction, the last that fitted.
     too_many: bool,
     /// An error was reported since the last ReadyForQuery.
     failed: bool,
@@ -118,7 +120,8 @@ struct Held {
 enum Gives {
     /// Its ReadyForQuery has not come.
     Open,
-    /// Something else ran along with it.
+    /// Something else ran along with it. This is not `doubt` yet: if it is rolled back nothing is asked, and what a `DISCARD
+    /// ALL` left only marks the connection.
     Unknown,
     /// Of the parameters it names: none if PostgreSQL does not report it.
     Seen(Vec<(String, String)>),
