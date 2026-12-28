@@ -71,6 +71,25 @@ impl ScramVerifier {
         Self::derive(password, salt, ITERATIONS)
     }
 
+    /// A verifier for a (database, user) pair that does not exist, that no password matches. Its salt is
+    /// `HMAC-SHA-256(secret, database \0 user)` cut to the real salt length, so it is stable per pair and differs
+    /// between pairs exactly like a real one; the iteration count is the real one. StoredKey and ServerKey are
+    /// random, so no PBKDF2 runs and the cost per request stays negligible.
+    pub(crate) fn for_unknown_user(secret: &[u8], database: &str, user: &str) -> Self {
+        let salt =
+            hmac(secret, &[database.as_bytes(), b"\0", user.as_bytes()])[..SALT_LEN].to_vec();
+        let mut stored_key = Zeroizing::new([0u8; 32]);
+        let mut server_key = Zeroizing::new([0u8; 32]);
+        rand::rng().fill(&mut stored_key[..]);
+        rand::rng().fill(&mut server_key[..]);
+        Self {
+            salt,
+            iterations: ITERATIONS,
+            stored_key,
+            server_key,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_password_with_salt(
         password: &Secret,
@@ -335,6 +354,33 @@ impl ScramClient {
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD as B64};
+
+    #[test]
+    fn unknown_user_verifier_salt_is_derived_and_shaped_like_a_real_one() {
+        let secret = [7u8; 32];
+        let a = ScramVerifier::for_unknown_user(&secret, "db", "ghost");
+        let again = ScramVerifier::for_unknown_user(&secret, "db", "ghost");
+        assert_eq!(a.salt, again.salt, "stable per (database, user)");
+        for other in [
+            ScramVerifier::for_unknown_user(&secret, "db", "ghost2"),
+            ScramVerifier::for_unknown_user(&secret, "db2", "ghost"),
+            ScramVerifier::for_unknown_user(&secret, "dbg", "host"),
+            ScramVerifier::for_unknown_user(&[8u8; 32], "db", "ghost"),
+        ] {
+            assert_ne!(a.salt, other.salt);
+        }
+        let real = ScramVerifier::from_password(&Secret::new("pw".into()));
+        assert_eq!(a.salt.len(), real.salt.len());
+        assert_eq!(a.iterations, real.iterations);
+        assert_ne!(*a.stored_key, *again.stored_key, "keys are random");
+
+        // No password is accepted.
+        let mut server = ScramServer::new(&a);
+        let mut client = ScramClient::new(&Secret::new("".into()));
+        let first = server.handle_client_first(&client.client_first()).unwrap();
+        let fin = client.handle_server_first(&first).unwrap();
+        assert_eq!(server.handle_client_final(&fin), Err(AuthError::BadProof));
+    }
 
     const C_NONCE: &str = "rOprNGfwEbeRWgbNEkqO";
     const S_SUFFIX: &str = "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";

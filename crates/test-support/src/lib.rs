@@ -165,8 +165,9 @@ impl Drop for TestProxy {
 }
 
 /// Starts the proxy binary `bin` (pass `env!("CARGO_BIN_EXE_arco-proxy")`) with `toml` as its configuration, on a free
-/// port of 127.0.0.1 (`node.listen` is set here; `toml` must not set it), and waits until the port accepts
-/// connections. Set `ARCO_TEST_PROXY_LOG=1` to see the proxy's output.
+/// port of 127.0.0.1 (`node.listen` is set here; `toml` must not set it), and waits until the proxy reports that it
+/// listens. Readiness is read from its stderr rather than probed with a connection, so no extra client ever counts
+/// against `max_clients`. Set `ARCO_TEST_PROXY_LOG=1` to see the proxy's output.
 pub async fn spawn_proxy(bin: &Path, toml: &str) -> TestProxy {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -183,22 +184,34 @@ pub async fn spawn_proxy(bin: &Path, toml: &str) -> TestProxy {
     std::fs::write(&config, toml).expect("write config");
 
     let log = std::env::var_os("ARCO_TEST_PROXY_LOG").is_some();
-    let output = || if log { Stdio::inherit() } else { Stdio::null() };
     let mut child = Command::new(bin)
         .arg("--config")
         .arg(&config)
         .stdin(Stdio::null())
-        .stdout(output())
-        .stderr(output())
+        .stdout(if log { Stdio::inherit() } else { Stdio::null() })
+        .stderr(Stdio::piped())
         .spawn()
         .expect("start the proxy binary");
 
+    // Drains stderr for the life of the process (a full pipe would block the proxy) and reports the listen line.
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("listening on") {
+                let _ = ready_tx.send(());
+            }
+            if log {
+                eprintln!("{line}");
+            }
+        }
+    });
+
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
+        if ready_rx.try_recv().is_ok() {
             break;
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -208,7 +221,7 @@ pub async fn spawn_proxy(bin: &Path, toml: &str) -> TestProxy {
             let _ = child.kill();
             panic!("the proxy did not listen on port {port} within 20 s");
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     TestProxy {
         port,

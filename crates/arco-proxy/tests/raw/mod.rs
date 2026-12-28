@@ -150,6 +150,50 @@ impl RawClient {
         }
     }
 
+    /// Starts a SCRAM login and stops after server-first; returns its salt (base64) and iteration count.
+    pub async fn scram_salt(port: u16, user: &str, database: &str) -> (String, u32) {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tcp connect");
+        let mut c = Self {
+            stream,
+            buf: BytesMut::new(),
+            params: Vec::new(),
+            backend_key: (0, Vec::new()),
+            negotiate: None,
+        };
+        let mut body = 196_608u32.to_be_bytes().to_vec();
+        for (k, v) in [("user", user), ("database", database)] {
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        let mut packet = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+        packet.extend_from_slice(&body);
+        c.stream.write_all(&packet).await.unwrap();
+        let m = c.recv().await;
+        assert_eq!(auth_code(&m), 10, "expected AuthenticationSASL");
+        let first = b"n,,n=,r=probenonce";
+        let mut p = b"SCRAM-SHA-256\0".to_vec();
+        p.extend_from_slice(&(first.len() as i32).to_be_bytes());
+        p.extend_from_slice(first);
+        c.send(b'p', &p).await;
+        let m = c.recv().await;
+        assert_eq!(auth_code(&m), 11, "expected AuthenticationSASLContinue");
+        let server_first = std::str::from_utf8(&m.payload[4..]).unwrap().to_string();
+        let (mut salt, mut iterations) = (String::new(), 0);
+        for attr in server_first.split(',') {
+            if let Some(v) = attr.strip_prefix("s=") {
+                salt = v.to_string();
+            } else if let Some(v) = attr.strip_prefix("i=") {
+                iterations = v.parse().unwrap();
+            }
+        }
+        (salt, iterations)
+    }
+
     pub async fn send(&mut self, tag: u8, payload: &[u8]) {
         let mut out = BytesMut::new();
         write_message(&mut out, tag, payload);

@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::BytesMut;
-use rand::Rng;
+use rand::TryRngCore;
+use rand::rngs::OsRng;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
@@ -34,6 +35,7 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use zeroize::Zeroizing;
 
 use crate::auth::ScramVerifier;
 use crate::cancel::{CancelKey, CancelRegistry};
@@ -43,7 +45,6 @@ use crate::protocol::{
     CodecError, MAX_MESSAGE_LEN, Message, backend_key_data, error_response, parameter_status,
     ready_for_query, write_message,
 };
-use crate::secret::Secret;
 use crate::server::{ServerConn, ServerError};
 use stream::{ClientStream, FrontendReader};
 
@@ -61,6 +62,7 @@ const SERVER_LOST: &str = "the server connection was lost";
 const NO_CONNECTION: &str = "no server connection available";
 const SHUTTING_DOWN: &str = "terminating connection because the proxy is shutting down";
 const EXTENDED_UNSUPPORTED: &str = "extended query protocol is not supported yet";
+const COPY_BOTH_UNSUPPORTED: &str = "COPY BOTH mode (replication) is not supported";
 
 /// Why a session ended abnormally. Messages are fixed text: never a password, query or server-provided string.
 #[derive(Debug)]
@@ -127,8 +129,8 @@ pub struct Shared<C: Connector> {
     pub auth_limiter: AuthLimiter,
     /// One SCRAM verifier per pool, derived from the pool's password at startup.
     verifiers: HashMap<PoolKey, ScramVerifier>,
-    /// For unknown (database, user) pairs: derived from a random password nobody knows.
-    dummy_verifier: ScramVerifier,
+    /// Key for the salts shown to unknown (database, user) pairs; random per process, from the OS RNG.
+    unknown_secret: Zeroizing<[u8; 32]>,
     tls: Option<TlsAcceptor>,
     server_params: Mutex<HashMap<PoolKey, ServerParams>>,
     clients: AtomicUsize,
@@ -146,22 +148,17 @@ impl<C: Connector> Shared<C> {
             .as_ref()
             .map(tls_acceptor)
             .transpose()?;
+        let mut unknown_secret = Zeroizing::new([0u8; 32]);
+        OsRng.try_fill_bytes(&mut unknown_secret[..]).map_err(|_| {
+            ConfigError::Parse("the operating system's random number generator failed".into())
+        })?;
         let cfg = config.clone();
-        let (verifiers, dummy_verifier) = tokio::task::spawn_blocking(move || {
-            let verifiers: HashMap<PoolKey, ScramVerifier> = cfg
-                .pools
+        // Each verifier is derived once, so a pool's salt is stable for the life of the process.
+        let verifiers = tokio::task::spawn_blocking(move || {
+            cfg.pools
                 .iter()
                 .map(|p| (p.key.clone(), ScramVerifier::from_password(&p.password)))
-                .collect();
-            let unknown: String = rand::rng()
-                .sample_iter(rand::distr::Alphanumeric)
-                .take(32)
-                .map(char::from)
-                .collect();
-            (
-                verifiers,
-                ScramVerifier::from_password(&Secret::new(unknown)),
-            )
+                .collect::<HashMap<PoolKey, ScramVerifier>>()
         })
         .await
         .map_err(|_| ConfigError::Parse("deriving the SCRAM verifiers failed".into()))?;
@@ -171,7 +168,7 @@ impl<C: Connector> Shared<C> {
             cancels: CancelRegistry::new(),
             auth_limiter: AuthLimiter::new(),
             verifiers,
-            dummy_verifier,
+            unknown_secret,
             tls,
             server_params: Mutex::new(HashMap::new()),
             clients: AtomicUsize::new(0),
@@ -475,6 +472,7 @@ where
 
     /// A simple Query: check out a connection if none is held, forward, relay the reply.
     async fn query(&mut self, msg: &Message) -> Result<(), SessionError> {
+        let in_transaction = self.checkout.is_some();
         if self.checkout.is_none() {
             match self
                 .pool
@@ -504,12 +502,12 @@ where
         if conn.send(&framed).await.is_err() {
             return self.server_lost().await;
         }
-        self.relay().await
+        self.relay(in_transaction).await
     }
 
     /// Relays server messages to the client up to ReadyForQuery. Releases the connection there if the server is
-    /// outside a transaction.
-    async fn relay(&mut self) -> Result<(), SessionError> {
+    /// outside a transaction. `in_transaction`: the connection was already pinned when this query started.
+    async fn relay(&mut self, in_transaction: bool) -> Result<(), SessionError> {
         loop {
             let conn = self.checkout.as_mut().expect("relay needs a connection");
             let msg = match conn.recv().await {
@@ -519,6 +517,9 @@ where
             if msg.tag == b'E' && is_fatal(&msg.payload) {
                 // The server is closing this connection; its text is not passed on.
                 return self.server_lost().await;
+            }
+            if msg.tag == b'W' {
+                return self.refuse_copy_both(in_transaction).await;
             }
             write_message(&mut self.out, msg.tag, &msg.payload);
             match msg.tag {
@@ -604,6 +605,22 @@ where
         }
     }
 
+    /// CopyBothResponse (replication streaming) cannot be relayed one side at a time: the server connection, now
+    /// in COPY BOTH mode, is closed. A client that was outside a transaction lost nothing and gets `ERROR 0A000`
+    /// and ReadyForQuery(I) (true: no transaction survives the closed connection). A client that was inside one
+    /// has lost it, so it gets `FATAL 0A000` and is closed rather than be told it is idle.
+    async fn refuse_copy_both(&mut self, in_transaction: bool) -> Result<(), SessionError> {
+        self.drop_connection();
+        if in_transaction {
+            self.farewell("0A000", COPY_BOTH_UNSUPPORTED).await;
+            return Err(SessionError::Server("COPY BOTH mode is not supported"));
+        }
+        self.out
+            .extend_from_slice(&error_response("ERROR", "0A000", COPY_BOTH_UNSUPPORTED));
+        self.out.extend_from_slice(&ready_for_query(b'I'));
+        self.flush().await
+    }
+
     fn drop_connection(&mut self) {
         if let Some(c) = self.checkout.take() {
             c.discard();
@@ -653,6 +670,187 @@ fn is_fatal(payload: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    use tokio::io::DuplexStream;
+    use tokio::net::TcpListener;
+
+    use crate::auth::ScramClient;
+    use crate::config::{NodeConfig, PoolConfig, Upstream, UpstreamTls};
+    use crate::connector::UpstreamConnector;
+    use crate::protocol::{command_complete, read_message, read_startup};
+    use crate::secret::Secret;
+
+    /// A scripted PostgreSQL: trust login; `BEGIN` opens a transaction; any other query answers CopyBothResponse
+    /// and then waits for the client, as a walsender would.
+    async fn copy_both_server(listener: TcpListener) {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                read_startup(&mut s).await.unwrap();
+                let mut out = BytesMut::new();
+                write_message(&mut out, b'R', &0i32.to_be_bytes());
+                out.extend_from_slice(&parameter_status("server_version", "16.0"));
+                out.extend_from_slice(&backend_key_data(1, &[0; 4]));
+                out.extend_from_slice(&ready_for_query(b'I'));
+                s.write_all(&out).await.unwrap();
+                let mut buf = BytesMut::new();
+                while let Ok(m) = read_message(&mut s, &mut buf).await {
+                    let reply = match m.tag {
+                        b'Q' if m.payload.starts_with(b"BEGIN") => {
+                            let mut r = command_complete("BEGIN").to_vec();
+                            r.extend_from_slice(&ready_for_query(b'T'));
+                            r
+                        }
+                        b'Q' => {
+                            let mut r = BytesMut::new();
+                            write_message(&mut r, b'W', &[0, 0, 0]);
+                            r.to_vec()
+                        }
+                        _ => continue,
+                    };
+                    if s.write_all(&reply).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    fn config(port: u16) -> Config {
+        let mut upstreams = BTreeMap::new();
+        upstreams.insert(
+            "main".to_string(),
+            Upstream {
+                host: "127.0.0.1".into(),
+                port,
+                upstream_max: 2,
+                tls: UpstreamTls::Disable,
+            },
+        );
+        Config {
+            node: NodeConfig::default(),
+            upstreams,
+            pools: vec![PoolConfig {
+                key: PoolKey {
+                    database: "d".into(),
+                    user: "u".into(),
+                },
+                upstream: "main".into(),
+                upstream_database: "d".into(),
+                password: Secret::new("pw".into()),
+                pool_size: 1,
+            }],
+        }
+    }
+
+    async fn send(c: &mut DuplexStream, tag: u8, payload: &[u8]) {
+        let mut out = BytesMut::new();
+        write_message(&mut out, tag, payload);
+        c.write_all(&out).await.unwrap();
+    }
+
+    async fn recv(c: &mut DuplexStream) -> Message {
+        read_message(c, &mut BytesMut::new()).await.unwrap()
+    }
+
+    /// (severity, SQLSTATE) of an ErrorResponse.
+    fn error_of(m: &Message) -> (String, String) {
+        assert_eq!(m.tag, b'E', "expected ErrorResponse, got {m:?}");
+        let (mut sev, mut code) = (String::new(), String::new());
+        for f in m.payload.split(|b| *b == 0) {
+            match f.split_first() {
+                Some((b'S', v)) => sev = String::from_utf8_lossy(v).into(),
+                Some((b'C', v)) => code = String::from_utf8_lossy(v).into(),
+                _ => {}
+            }
+        }
+        (sev, code)
+    }
+
+    async fn login(c: &mut DuplexStream) {
+        let mut body = 196_608u32.to_be_bytes().to_vec();
+        body.extend_from_slice(b"user\0u\0database\0d\0\0");
+        let mut packet = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+        packet.extend_from_slice(&body);
+        c.write_all(&packet).await.unwrap();
+        assert_eq!(recv(c).await.tag, b'R');
+        let mut scram = ScramClient::new(&Secret::new("pw".into()));
+        let first = scram.client_first();
+        let mut p = b"SCRAM-SHA-256\0".to_vec();
+        p.extend_from_slice(&(first.len() as i32).to_be_bytes());
+        p.extend_from_slice(&first);
+        send(c, b'p', &p).await;
+        let m = recv(c).await;
+        let fin = scram.handle_server_first(&m.payload[4..]).unwrap();
+        send(c, b'p', &fin).await;
+        loop {
+            if recv(c).await.tag == b'Z' {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_both_is_refused_without_hanging() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(copy_both_server(listener));
+        let cfg = Arc::new(config(port));
+        let shared = Arc::new(
+            Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
+                .await
+                .unwrap(),
+        );
+        let pool = shared
+            .registry
+            .pool(&PoolKey {
+                database: "d".into(),
+                user: "u".into(),
+            })
+            .unwrap();
+        let (mut c, server_side) = tokio::io::duplex(64 * 1024);
+        let session = tokio::spawn(serve_client(
+            server_side,
+            "127.0.0.1:1".parse().unwrap(),
+            shared.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            login(&mut c).await;
+
+            // Outside a transaction: ERROR, the connection is dropped, the client stays.
+            send(&mut c, b'Q', b"START_REPLICATION\0").await;
+            assert_eq!(
+                error_of(&recv(&mut c).await),
+                ("ERROR".into(), "0A000".into())
+            );
+            let z = recv(&mut c).await;
+            assert_eq!((z.tag, &z.payload[..]), (b'Z', &b"I"[..]));
+            assert_eq!(
+                pool.stats().active + pool.stats().idle,
+                0,
+                "connection discarded"
+            );
+
+            // Inside a transaction the transaction is lost with the connection: FATAL, client closed.
+            send(&mut c, b'Q', b"BEGIN\0").await;
+            assert_eq!(recv(&mut c).await.tag, b'C');
+            assert_eq!(&recv(&mut c).await.payload[..], b"T");
+            send(&mut c, b'Q', b"START_REPLICATION\0").await;
+            assert_eq!(
+                error_of(&recv(&mut c).await),
+                ("FATAL".into(), "0A000".into())
+            );
+            assert!(
+                read_message(&mut c, &mut BytesMut::new()).await.is_err(),
+                "closed"
+            );
+        })
+        .await
+        .expect("the session must not hang on CopyBothResponse");
+        let _ = session.await.unwrap();
+        assert_eq!(pool.stats().active + pool.stats().idle, 0);
+    }
 
     #[test]
     fn fatal_errors_are_recognised() {

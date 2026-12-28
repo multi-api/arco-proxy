@@ -200,6 +200,28 @@ async fn wrong_password_and_unknown_user_look_the_same() {
     }
     let admin = admin_client(&env.pg, "postgres").await;
     assert_eq!(backends(&admin, a).await, 0, "no server connection opened");
+
+    // The salt in server-first gives nothing away either: stable per (database, user), different between
+    // unknown users, and of the same shape and iteration count as a real user's.
+    let real = RawClient::scram_salt(port, a, a).await;
+    assert_eq!(
+        RawClient::scram_salt(port, a, a).await,
+        real,
+        "a real salt is stable"
+    );
+    let ghost1 = RawClient::scram_salt(port, "t6_ghost1", a).await;
+    let ghost2 = RawClient::scram_salt(port, "t6_ghost2", a).await;
+    assert_ne!(ghost1.0, ghost2.0, "unknown users get different salts");
+    assert_eq!(
+        RawClient::scram_salt(port, "t6_ghost1", a).await,
+        ghost1,
+        "an unknown user's salt is stable"
+    );
+    for probe in [&ghost1, &ghost2] {
+        assert_ne!(probe.0, real.0);
+        assert_eq!(probe.0.len(), real.0.len(), "same salt length");
+        assert_eq!(probe.1, real.1, "same iteration count");
+    }
 }
 
 #[tokio::test]
@@ -411,7 +433,12 @@ async fn copy_in_and_out() {
     assert_eq!(error_fields(&reply[0]).0, "57014");
     let reply = c.query("select count(*) from t where who = 'never'").await;
     let d = reply.iter().find(|m| m.tag == b'D').expect("a row");
-    assert!(d.payload.ends_with(b"0"), "no row from the failed COPY");
+    // DataRow: column count (2 bytes), value length (4 bytes), value.
+    let count: i64 = std::str::from_utf8(&d.payload[6..])
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(count, 0, "no row from the failed COPY");
 }
 
 #[tokio::test]
@@ -595,12 +622,36 @@ async fn rate_limits_failed_logins() {
 }
 
 #[tokio::test]
+async fn parallel_failures_are_limited() {
+    let Some(env) = setup("parallel", 1, "").await else {
+        return;
+    };
+    let a = env.name(0).to_string();
+    let attempts: Vec<_> = (0..30)
+        .map(|_| {
+            let (port, a) = (env.proxy.port, a.clone());
+            tokio::spawn(
+                async move { connect(port, &a, &a, "wrong").await.err().map(|e| code(&e)) },
+            )
+        })
+        .collect();
+    let (mut checked, mut limited) = (0, 0);
+    for t in attempts {
+        match t.await.unwrap().as_deref() {
+            Some("28P01") => checked += 1,
+            Some("53300") => limited += 1,
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    }
+    assert!(checked <= 10, "{checked} attempts reached the proof check");
+    assert_eq!(checked + limited, 30);
+}
+
+#[tokio::test]
 async fn max_clients_refuses_the_extra_one() {
     let Some(env) = setup("maxclients", 1, "max_clients = 3").await else {
         return;
     };
-    // spawn_proxy's readiness probe is a connection too; let the proxy see it close.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let mut clients = Vec::new();
     for _ in 0..3 {
         clients.push(env.client(0).await);

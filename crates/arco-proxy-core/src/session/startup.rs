@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::stream::{ClientStream, FrontendReader};
 use super::{SessionError, Shared};
-use crate::auth::{AuthError, ScramServer};
+use crate::auth::{AuthError, ScramServer, ScramVerifier};
 use crate::cancel::{KEY_LEN_3_0, KEY_LEN_3_2};
 use crate::config::PoolKey;
 use crate::pool::{Connector, Pool};
@@ -185,7 +185,8 @@ where
         truncate(user, MAX_SHOWN_NAME)
     );
 
-    if shared.auth_limiter.is_limited(peer.ip()) {
+    // Checked and reserved in one step, so parallel attempts cannot all pass before the first one fails.
+    let Some(mut attempt) = shared.auth_limiter.begin(peer.ip()) else {
         return refuse(
             &mut stream,
             "53300",
@@ -193,14 +194,19 @@ where
             SessionError::Refused("too many failed login attempts"),
         )
         .await;
-    }
+    };
 
-    // An unknown (database, user) pair runs the same exchange against the dummy verifier, which no password
-    // matches, so it fails exactly like a wrong password and nothing reaches the server.
+    // An unknown (database, user) pair runs the same exchange against a verifier that no password matches and whose
+    // salt is derived from the pair, so it fails exactly like a wrong password, shows a salt as stable and as
+    // distinct as a real user's, and nothing reaches the server.
     let pool = shared.registry.pool(&key);
+    let unknown;
     let verifier = match (&pool, shared.verifiers.get(&key)) {
         (Some(_), Some(v)) => v,
-        _ => &shared.dummy_verifier,
+        _ => {
+            unknown = ScramVerifier::for_unknown_user(&shared.unknown_secret[..], database, user);
+            &unknown
+        }
     };
     let mut reader = FrontendReader::new();
     let mut scram = ScramServer::new(verifier);
@@ -211,6 +217,7 @@ where
     write_flush(&mut stream, &out).await?;
     out.clear();
 
+    // Before server-first, an attempt that ends for any reason only releases its reservation.
     let msg = read_password_message(&mut stream, &mut reader).await?;
     let Some((mechanism, client_first)) = parse_sasl_initial(&msg) else {
         return sasl_violation(&mut stream).await;
@@ -222,6 +229,8 @@ where
         Ok(m) => m,
         Err(_) => return sasl_violation(&mut stream).await,
     };
+    // The salt is about to be disclosed: from here, anything but success is a failure (also when abandoned).
+    attempt.disclosed();
     auth_request(&mut out, 11, &server_first);
     write_flush(&mut stream, &out).await?;
     out.clear();
@@ -229,6 +238,7 @@ where
     let msg = read_password_message(&mut stream, &mut reader).await?;
     match (scram.handle_client_final(&msg), pool) {
         (Ok(server_final), Some(pool)) => {
+            attempt.succeeded();
             auth_request(&mut out, 12, &server_final);
             auth_request(&mut out, 0, &[]);
             write_flush(&mut stream, &out).await?;
@@ -240,9 +250,10 @@ where
             }))
         }
         (Ok(_) | Err(AuthError::BadProof), _) => {
-            shared.auth_limiter.record_failure(peer.ip());
+            attempt.failed();
             refuse(&mut stream, "28P01", &failed, SessionError::AuthFailed).await
         }
+        // A malformed client-final after the salt was sent counts as a failure (the attempt is dropped disclosed).
         (Err(_), _) => sasl_violation(&mut stream).await,
     }
 }
