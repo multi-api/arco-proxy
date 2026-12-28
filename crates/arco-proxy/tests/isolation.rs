@@ -723,7 +723,8 @@ async fn tenants_never_cross() {
 
     let names: Vec<String> = (0..TENANTS).map(tenant_name).collect();
     let mut toml = format!(
-        "[node]\nprepared_cache_size = {PREPARED_CACHE_SIZE}\nclient_write_timeout = \"{FREEZE_TIMEOUT}\"\n\
+        // 800 logins at once take an unoptimized build on a small machine longer than the default `startup_timeout`.
+        "[node]\nstartup_timeout = \"300s\"\nprepared_cache_size = {PREPARED_CACHE_SIZE}\nclient_write_timeout = \"{FREEZE_TIMEOUT}\"\n\
          idle_in_transaction_timeout = \"{FREEZE_TIMEOUT}\"\n{}",
         pg.upstream("main", UPSTREAM_MAX)
     );

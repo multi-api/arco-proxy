@@ -931,7 +931,9 @@ async fn rate_limits_failed_logins() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burst_of_valid_logins_is_not_limited() {
-    let Some(env) = setup("burst", 1, "").await else {
+    // 200 logins at once are 200 key derivations by an unoptimized build; on a small machine that also runs other
+    // tests they take longer than the default `startup_timeout`, and the proxy then closes a login without a message.
+    let Some(env) = setup("burst", 1, "startup_timeout = \"120s\"\n").await else {
         return;
     };
     let a = env.name(0).to_string();
