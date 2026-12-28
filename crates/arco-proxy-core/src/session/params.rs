@@ -855,7 +855,14 @@ impl SessionParams {
 
     fn commit(&mut self, server: &mut ServerSession) {
         self.settle();
-        for Held { stmt, gives } in std::mem::take(&mut self.held) {
+        for Held { mut stmt, gives } in std::mem::take(&mut self.held) {
+            // A `SET` may name one half of it; the record needs both.
+            if let (SetStmt::Set { name, value }, Gives::Seen(seen)) = (&mut stmt, &gives)
+                && name == "datestyle"
+                && let Some(whole) = seen.first().and_then(|(_, v)| e_literal(v))
+            {
+                *value = whole;
+            }
             let mut next = self.client.clone();
             next.apply_over(&stmt, &self.startup);
             if !next.within_limits() {

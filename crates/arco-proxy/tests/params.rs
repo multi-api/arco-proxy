@@ -946,3 +946,24 @@ async fn random_transactions_leave_no_reported_parameter_behind() {
         assert_eq!(seen, *own, "round {round}, block {block}, {end}: {sql:#?}");
     }
 }
+
+/// `DateStyle` has two halves, and a `SET` may name one: the other stays as it was. What the client has afterwards is
+/// both, on every connection, and no other client gets the half it did not name.
+#[tokio::test]
+async fn half_a_datestyle_leaves_the_other_half_alone() {
+    let Some(env) = setup("halfstyle").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    a.query("set datestyle = 'German'").await;
+    a.query("set datestyle = 'MDY'").await;
+    assert_eq!(show(&mut a, "datestyle").await, "German, MDY");
+    b.query("set datestyle = 'MDY'").await;
+    let of_b = values(&b.query("show datestyle").await).remove(0);
+    let of_a = values(&a.query("show datestyle").await).remove(0);
+    let again = values(&b.query("show datestyle").await).remove(0);
+    assert_eq!(
+        [&*of_b, &*of_a, &*again],
+        ["ISO, MDY", "German, MDY", "ISO, MDY"]
+    );
+}
