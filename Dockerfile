@@ -23,6 +23,9 @@ COPY LICENSE NOTICE /
 # examples/compose, says unknown. It is in this stage only, so that it changes nothing of the compilation.
 ARG REVISION=unknown
 LABEL org.opencontainers.image.revision="$REVISION"
+# The version in Cargo.toml, passed by scripts/release-build as well.
+ARG VERSION=unknown
+LABEL org.opencontainers.image.version="$VERSION"
 USER 65532:65532
 ENTRYPOINT ["/arco-proxy"]
 CMD ["--config", "/etc/arco-proxy/arco-proxy.toml"]

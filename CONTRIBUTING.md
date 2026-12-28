@@ -106,7 +106,8 @@ scripts/release-build --check               # or: scripts/release-build --check 
 It writes the static binary, its `.sha256` and `THIRD-PARTY-LICENSES` to `dist/` and loads the image
 `arco-proxy:<version>`; `--check` then tests both. It pushes nothing. Without an architecture it builds this machine's;
 the other one is emulated and slow. Do not run two at once, or one beside a test suite: it uses `arco-test-pg`.
-The image names the commit it was built from, marked `-dirty` if there are changes that are not committed.
+The image names the commit it was built from, marked `-dirty` if there are changes that are not committed. `--release`
+is `--check` for what will be published, and refuses to build from such a tree, or from one whose commit is unknown.
 
 ### A new dependency
 

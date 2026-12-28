@@ -1,30 +1,40 @@
 #!/usr/bin/env bash
 # Build what is published, for this machine's architecture or the one given (another one is emulated: slow).
-# Usage: scripts/release-build [--check] [amd64|arm64]
+# Usage: scripts/release-build [--check|--release] [amd64|arm64]
 # Writes dist/arco-proxy-<version>-linux-<arch>, a static binary, its .sha256 and dist/THIRD-PARTY-LICENSES, the licences
 # of what the binary contains, copies LICENSE and NOTICE beside them, and loads the image arco-proxy:<version>, which holds
 # the same. Pushes nothing. Needs only Docker. Two runs at once are not supported: they share dist/, the name of the image
 # and arco-test-pg.
 # --check then tests the two. It uses the arco-test-pg of scripts/test-pg.sh: if that is not running, it is started, and
 # removed at the end.
+# --release is --check for what will be published: it refuses to build unless the image can name a commit,
+# without changes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-check=0 arch="$(docker version --format '{{.Server.Arch}}')"
+check=0 release=0 arch="$(docker version --format '{{.Server.Arch}}')"
 for arg in "$@"; do
   case "$arg" in
     --check) check=1 ;;
+    --release) check=1 release=1 ;;
     amd64 | arm64) arch="$arg" ;;
-    *) echo "usage: $0 [--check] [amd64|arm64]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--check|--release] [amd64|arm64]" >&2; exit 2 ;;
   esac
 done
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
 file="arco-proxy-$version-linux-$arch" image="arco-proxy:$version" platform="linux/$arch"
 # The image names the commit it is built from. With changes that are not committed it says so, <commit>-dirty, instead of
-# the build being refused: trying a change before committing it is an ordinary use of this script. Without git: unknown.
+# the build being refused: trying a change before committing it is an ordinary use of this script. Without git, or
+# where these files are only a directory in another repository: unknown.
 revision=unknown
-if commit="$(git rev-parse HEAD 2>/dev/null)" && changes="$(git status --porcelain)"; then
+if inside="$(git rev-parse --show-prefix 2>/dev/null)" && [ -z "$inside" ] &&
+  commit="$(git rev-parse HEAD 2>/dev/null)" && changes="$(git status --porcelain)"; then
   revision="$commit${changes:+-dirty}"
+fi
+if [ "$release" = 1 ]; then
+  case "$revision" in
+    unknown | *-dirty) echo "a release is built from a commit without changes, not from '$revision'" >&2; exit 1 ;;
+  esac
 fi
 
 mkdir -p dist
@@ -43,7 +53,7 @@ trap 'exit 130' HUP INT TERM
 old="$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null || true)"
 docker build --platform "$platform" --target binary --output "type=local,dest=$work/binary" .
 docker build --platform "$platform" --target runtime --provenance=false --load -t "$image" \
-  --build-arg REVISION="$revision" .
+  --build-arg REVISION="$revision" --build-arg VERSION="$version" .
 # The image that had the name before is of no use to anybody without it.
 if [ -n "$old" ] && [ "$(docker image inspect --format '{{len .RepoTags}}' "$old" 2>/dev/null)" = 0 ]; then
   docker image rm "$old" >/dev/null 2>&1 || true
@@ -78,6 +88,11 @@ ok "runs as $user"
 label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
 [ "$label" = "$revision" ] || fail "the image says it was built from '$label', not $revision"
 ok "built from $label"
+label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")"
+[ "$label" = "$version" ] || fail "the image says it is version '$label', not $version"
+said="$(docker run --rm --name "$id-bare" --platform "$platform" "$image" --version)" || fail "--version: $said"
+[ "$said" = "arco-proxy $version" ] || fail "--version says '$said', not arco-proxy $version"
+ok "label and --version: $said"
 
 docker create --name "$id-files" --platform "$platform" "$image" >/dev/null
 docker export -o "$work/files.tar" "$id-files"
