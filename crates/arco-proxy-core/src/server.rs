@@ -1,15 +1,19 @@
 //! One connection from the proxy to an upstream PostgreSQL server: connect, TLS, authenticate, send and receive.
 //!
 //! Neither [`ServerConn::send`] nor [`ServerConn::recv`] is cancel-safe (a partly read or written message would corrupt
-//! the stream): never race them in `tokio::select!` and drop the connection if one of them is cancelled.
+//! the stream): never race them in `tokio::select!` and drop the connection if one of them is cancelled. To write a
+//! long batch without deadlocking against a server that blocks on its own output, use [`ServerConn::send_or_recv`].
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::{Future, poll_fn};
 use std::io;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -24,8 +28,9 @@ use tokio_rustls::rustls::{
 };
 
 use crate::auth::{ScramClient, md5_response};
-use crate::config::{PoolConfig, PoolKey, Upstream, UpstreamTls};
-use crate::protocol::{CodecError, Message, read_message, read_message_limited, write_message};
+use crate::config::{NodeConfig, PoolConfig, PoolKey, Upstream, UpstreamTls};
+use crate::protocol::{CodecError, MAX_MESSAGE_LEN, Message, read_message_limited, write_message};
+use crate::session::statements::ServerStatements;
 
 /// Amazon RDS / Aurora CA bundle, trusted next to the public roots. See `NOTICE` for its source.
 static RDS_CA_BUNDLE: &[u8] = include_bytes!("../certs/rds-global-bundle.pem");
@@ -35,6 +40,8 @@ const MAX_STARTUP_PHASE_MESSAGE: usize = 1024 * 1024;
 const PROTOCOL_3_0: u32 = 196_608;
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F];
 const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
+/// Largest step by which the receive buffer grows while a message arrives.
+const READ_CHUNK: usize = 64 * 1024;
 
 /// Why talking to an upstream server failed. Never carries a password or query text.
 #[derive(Debug)]
@@ -91,6 +98,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 /// An authenticated connection to a server, owned by one pool for its whole life.
 pub struct ServerConn {
     stream: Box<dyn Io>,
+    /// Bytes read from the server that are not yet returned as messages.
     buf: BytesMut,
     /// Set at creation, never changed: private so that nothing can move the connection to another pool.
     pool: PoolKey,
@@ -102,6 +110,8 @@ pub struct ServerConn {
     pub created_at: Instant,
     pub last_used: Instant,
     tx_status: u8,
+    /// Prepared statements this connection has; they go away with it.
+    statements: ServerStatements,
 }
 
 impl fmt::Debug for ServerConn {
@@ -167,7 +177,24 @@ impl ServerConn {
             created_at: now,
             last_used: now,
             tx_status: conn_info.tx_status,
+            statements: ServerStatements::new(NodeConfig::default().prepared_cache_size),
         })
+    }
+
+    /// Sets the size of the prepared statement cache, emptying it. For the connector, right after `connect`.
+    pub(crate) fn with_statement_cache(mut self, capacity: usize) -> Self {
+        self.statements = ServerStatements::new(capacity);
+        self
+    }
+
+    /// The prepared statements this connection has.
+    pub fn statements(&self) -> &ServerStatements {
+        &self.statements
+    }
+
+    /// For the session, which keeps the cache in step with what it sends.
+    pub(crate) fn statements_mut(&mut self) -> &mut ServerStatements {
+        &mut self.statements
     }
 
     /// Writes `bytes` (already framed messages) to the server and flushes.
@@ -182,7 +209,124 @@ impl ServerConn {
     /// Reads the next message. Keeps `params` current on ParameterStatus and `tx_status` on ReadyForQuery; the message
     /// is returned unchanged either way.
     pub async fn recv(&mut self) -> Result<Message, ServerError> {
-        let msg = read_message(&mut self.stream, &mut self.buf).await?;
+        loop {
+            if let Some(msg) = self.take_message()? {
+                return Ok(msg);
+            }
+            let want = self.read_size();
+            self.buf.reserve(want);
+            let n = self
+                .stream
+                .read_buf(&mut self.buf)
+                .await
+                .map_err(ServerError::Connect)?;
+            if n == 0 {
+                return Err(ServerError::Connect(io::ErrorKind::UnexpectedEof.into()));
+            }
+        }
+    }
+
+    /// Writes `bytes[*written..]` and flushes, reading what the server sends meanwhile, so that a long batch cannot
+    /// deadlock against a server that has stopped reading because its own output is not being read. Returns a
+    /// message as soon as one is complete (call again to go on writing; `written` keeps the progress) and `None`
+    /// once everything is written and flushed. Not cancel-safe, like `send`.
+    pub async fn send_or_recv(
+        &mut self,
+        bytes: &[u8],
+        written: &mut usize,
+    ) -> Result<Option<Message>, ServerError> {
+        loop {
+            if let Some(msg) = self.take_message()? {
+                return Ok(Some(msg));
+            }
+            let want = self.read_size();
+            if poll_fn(|cx| self.poll_write_or_read(cx, bytes, written, want)).await? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// `Ready(true)`: all written and flushed. `Ready(false)`: bytes arrived. `Pending`: both directions wait.
+    fn poll_write_or_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+        written: &mut usize,
+        want: usize,
+    ) -> Poll<Result<bool, ServerError>> {
+        loop {
+            let step = if *written < bytes.len() {
+                Pin::new(&mut self.stream).poll_write(cx, &bytes[*written..])
+            } else {
+                Pin::new(&mut self.stream).poll_flush(cx).map_ok(|()| 0)
+            };
+            match step {
+                Poll::Ready(Ok(0)) if *written < bytes.len() => {
+                    return Poll::Ready(Err(ServerError::Connect(io::ErrorKind::WriteZero.into())));
+                }
+                Poll::Ready(Ok(n)) if *written < bytes.len() => *written += n,
+                Poll::Ready(Ok(_)) => return Poll::Ready(Ok(true)),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(ServerError::Connect(e))),
+                Poll::Pending => break,
+            }
+        }
+        self.buf.reserve(want);
+        let read = pin!(self.stream.read_buf(&mut self.buf)).poll(cx);
+        match read {
+            Poll::Ready(Ok(0)) => Poll::Ready(Err(ServerError::Connect(
+                io::ErrorKind::UnexpectedEof.into(),
+            ))),
+            Poll::Ready(Ok(_)) => Poll::Ready(Ok(false)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(ServerError::Connect(e))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// The length word of the buffered message, once its header is complete.
+    fn announced_len(&self) -> Option<usize> {
+        let h = self.buf.get(..5)?;
+        Some(u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize)
+    }
+
+    /// How much to read next: the rest of the current message, in steps of at most 64 KiB.
+    fn read_size(&self) -> usize {
+        match self.announced_len() {
+            Some(len) => (1 + len)
+                .saturating_sub(self.buf.len())
+                .clamp(1, READ_CHUNK),
+            None => READ_CHUNK,
+        }
+    }
+
+    /// A complete message from the buffer, without reading.
+    fn take_message(&mut self) -> Result<Option<Message>, ServerError> {
+        let Some(len) = self.announced_len() else {
+            return Ok(None);
+        };
+        if len < 4 {
+            return Err(ServerError::Protocol("message length is below 4"));
+        }
+        if len > MAX_MESSAGE_LEN {
+            return Err(ServerError::Protocol("server message too large"));
+        }
+        if self.buf.len() < 1 + len {
+            return Ok(None);
+        }
+        let mut frame = self.buf.split_to(1 + len);
+        let tag = frame[0];
+        frame.advance(5);
+        if self.buf.is_empty() && self.buf.capacity() > 4 * READ_CHUNK {
+            self.buf = BytesMut::new();
+        }
+        let msg = Message {
+            tag,
+            payload: frame.freeze(),
+        };
+        self.track(&msg);
+        Ok(Some(msg))
+    }
+
+    fn track(&mut self, msg: &Message) {
         match msg.tag {
             b'S' => {
                 if let Some((name, value)) = parse_parameter_status(&msg.payload) {
@@ -196,7 +340,6 @@ impl ServerConn {
             }
             _ => {}
         }
-        Ok(msg)
     }
 
     /// The pool this connection was opened for.
@@ -621,7 +764,7 @@ mod tests {
     use tokio::io::{DuplexStream, duplex};
 
     use crate::Secret;
-    use crate::protocol::error_response;
+    use crate::protocol::{error_response, read_message};
 
     fn bundle_len() -> usize {
         std::str::from_utf8(RDS_CA_BUNDLE)

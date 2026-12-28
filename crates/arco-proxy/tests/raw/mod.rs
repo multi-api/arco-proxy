@@ -1,5 +1,7 @@
 //! A small raw-protocol client for the tests that need exact control over the messages (COPY, the extended
 //! protocol). It speaks protocol 3.0 and authenticates with SCRAM-SHA-256 only.
+// Each test binary uses a different part of this module.
+#![allow(dead_code)]
 
 use arco_proxy_core::Secret;
 use arco_proxy_core::protocol::{Message, read_message, write_message};
@@ -65,9 +67,29 @@ impl RawClient {
         params: &[(&str, &str)],
         password: &str,
     ) -> Result<Self, (String, String)> {
-        let stream = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .expect("tcp connect");
+        Self::connect_at("127.0.0.1", port, version, params, password).await
+    }
+
+    /// Connects to `host:port` (the proxy or a PostgreSQL server) with protocol 3.0.
+    pub async fn connect_host(
+        host: &str,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: &str,
+    ) -> Result<Self, (String, String)> {
+        let params = [("user", user), ("database", database)];
+        Self::connect_at(host, port, 196_608, &params, password).await
+    }
+
+    async fn connect_at(
+        host: &str,
+        port: u16,
+        version: u32,
+        params: &[(&str, &str)],
+        password: &str,
+    ) -> Result<Self, (String, String)> {
+        let stream = TcpStream::connect((host, port)).await.expect("tcp connect");
         let mut c = Self {
             stream,
             buf: BytesMut::new(),
@@ -206,6 +228,21 @@ impl RawClient {
             .expect("recv")
     }
 
+    /// Writes all `frames` with one write, so the receiver sees them pipelined.
+    pub async fn send_all(&mut self, frames: &[Frame]) {
+        let mut out = BytesMut::new();
+        for (tag, payload) in frames {
+            write_message(&mut out, *tag, payload);
+        }
+        self.stream.write_all(&out).await.expect("send");
+    }
+
+    /// Sends `frames` and reads up to and including ReadyForQuery.
+    pub async fn exchange(&mut self, frames: &[Frame]) -> Vec<Message> {
+        self.send_all(frames).await;
+        self.until_ready().await
+    }
+
     /// Sends a simple Query.
     pub async fn send_query(&mut self, sql: &str) {
         let mut p = sql.as_bytes().to_vec();
@@ -231,4 +268,95 @@ impl RawClient {
         self.send_query(sql).await;
         self.until_ready().await
     }
+}
+
+/// A frontend message: tag and payload.
+pub type Frame = (u8, Vec<u8>);
+
+fn cstr(v: &mut Vec<u8>, s: &str) {
+    v.extend_from_slice(s.as_bytes());
+    v.push(0);
+}
+
+pub fn query(sql: &str) -> Frame {
+    let mut p = Vec::new();
+    cstr(&mut p, sql);
+    (b'Q', p)
+}
+
+/// Parse with explicit parameter type OIDs (none: the server infers them).
+pub fn parse(name: &str, sql: &str, types: &[u32]) -> Frame {
+    let mut p = Vec::new();
+    cstr(&mut p, name);
+    cstr(&mut p, sql);
+    p.extend_from_slice(&(types.len() as i16).to_be_bytes());
+    for t in types {
+        p.extend_from_slice(&t.to_be_bytes());
+    }
+    (b'P', p)
+}
+
+/// Bind with text parameters and text results.
+pub fn bind(portal: &str, stmt: &str, params: &[&str]) -> Frame {
+    let mut p = Vec::new();
+    cstr(&mut p, portal);
+    cstr(&mut p, stmt);
+    p.extend_from_slice(&0i16.to_be_bytes());
+    p.extend_from_slice(&(params.len() as i16).to_be_bytes());
+    for v in params {
+        p.extend_from_slice(&(v.len() as i32).to_be_bytes());
+        p.extend_from_slice(v.as_bytes());
+    }
+    p.extend_from_slice(&0i16.to_be_bytes());
+    (b'B', p)
+}
+
+/// Describe or Close target: `b'S'` statement, `b'P'` portal.
+fn target(tag: u8, kind: u8, name: &str) -> Frame {
+    let mut p = vec![kind];
+    cstr(&mut p, name);
+    (tag, p)
+}
+
+pub fn describe(kind: u8, name: &str) -> Frame {
+    target(b'D', kind, name)
+}
+
+pub fn close(kind: u8, name: &str) -> Frame {
+    target(b'C', kind, name)
+}
+
+pub fn execute(portal: &str, max_rows: i32) -> Frame {
+    let mut p = Vec::new();
+    cstr(&mut p, portal);
+    p.extend_from_slice(&max_rows.to_be_bytes());
+    (b'E', p)
+}
+
+pub fn sync() -> Frame {
+    (b'S', Vec::new())
+}
+
+pub fn flush() -> Frame {
+    (b'H', Vec::new())
+}
+
+/// The tags of `msgs` as a string, e.g. `"12DCZ"`.
+pub fn tags(msgs: &[Message]) -> String {
+    msgs.iter().map(|m| m.tag as char).collect()
+}
+
+/// The first column of every DataRow in `msgs`, as text (`NULL` for null).
+pub fn values(msgs: &[Message]) -> Vec<String> {
+    msgs.iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| {
+            let len = i32::from_be_bytes(m.payload[2..6].try_into().unwrap());
+            if len < 0 {
+                "NULL".to_string()
+            } else {
+                String::from_utf8_lossy(&m.payload[6..6 + len as usize]).into_owned()
+            }
+        })
+        .collect()
 }

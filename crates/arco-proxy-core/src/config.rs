@@ -123,6 +123,10 @@ impl Config {
         if self.node.max_clients == 0 {
             return Err(ConfigError::ZeroLimit("max_clients"));
         }
+        // 0 would mean preparing and closing every statement in each batch; not supported.
+        if self.node.prepared_cache_size == 0 {
+            return Err(ConfigError::ZeroLimit("prepared_cache_size"));
+        }
         for up in self.upstreams.values() {
             if up.upstream_max == 0 {
                 return Err(ConfigError::ZeroLimit("upstream_max"));
@@ -246,6 +250,18 @@ mod tests {
             c.validate(),
             Err(ConfigError::ZeroLimit("upstream_max"))
         ));
+    }
+
+    #[test]
+    fn zero_prepared_cache_size_is_rejected() {
+        let mut c = config(vec![]);
+        c.node.prepared_cache_size = 0;
+        let e = c.validate().unwrap_err();
+        assert!(matches!(e, ConfigError::ZeroLimit("prepared_cache_size")));
+        assert_eq!(
+            e.to_string(),
+            "prepared_cache_size must be greater than zero"
+        );
     }
 
     #[test]

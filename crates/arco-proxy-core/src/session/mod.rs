@@ -1,7 +1,16 @@
-//! Client sessions: startup, TLS, SCRAM authentication and transaction pooling with the simple query protocol.
+//! Client sessions: startup, TLS, SCRAM authentication and transaction pooling with the simple and the extended
+//! query protocol.
 //!
 //! A session holds a server connection (a [`Checkout`]) only while the server reports a transaction (`T` or `E`)
-//! at ReadyForQuery; in `I` the connection goes straight back to its pool.
+//! at ReadyForQuery, or while extended-protocol messages sent to it await a `Sync`; at ReadyForQuery `I` the
+//! connection goes straight back to its pool.
+//!
+//! # Extended protocol
+//!
+//! Extended-protocol messages are buffered until `Sync` or `Flush` (or a simple `Query` in their midst). Then a
+//! connection is checked out if none is held, the batch is planned against the client's and the connection's
+//! prepared statements ([`extended`]), sent, and the replies are put back in the order PostgreSQL would have sent
+//! them. A batch that ends with `Flush` keeps the connection until a later `Sync` is answered.
 //!
 //! # Reading both sides
 //!
@@ -10,10 +19,13 @@
 //! ReadyForQuery, except during COPY FROM STDIN (after CopyInResponse), when it reads the client until CopyDone or
 //! CopyFail. During copy-out the client has nothing to send. The client side is read with [`FrontendReader`], whose
 //! buffer survives a cancelled read, so the only race (an idle client's next message against the shutdown signal)
-//! is cancel-safe by construction.
+//! is cancel-safe by construction. A batch is written with `ServerConn::send_or_recv`, which reads the server's
+//! replies while the write is blocked, so a long pipeline cannot deadlock against the server.
 
+mod extended;
 mod limiter;
 mod startup;
+pub mod statements;
 mod stream;
 
 pub use limiter::AuthLimiter;
@@ -42,10 +54,12 @@ use crate::cancel::{CancelKey, CancelRegistry};
 use crate::config::{ClientTls, Config, ConfigError, PoolKey};
 use crate::pool::{Checkout, CheckoutError, Connector, Pool, Registry};
 use crate::protocol::{
-    CodecError, MAX_MESSAGE_LEN, Message, backend_key_data, error_response, parameter_status,
-    ready_for_query, write_message,
+    CodecError, MAX_MESSAGE_LEN, Message, backend_key_data, command_complete, error_response,
+    parameter_status, ready_for_query, write_message,
 };
 use crate::server::{ServerConn, ServerError};
+use extended::{Event, Replies, Request};
+use statements::{ClientStatements, Deallocate, parse_deallocate};
 use stream::{ClientStream, FrontendReader};
 
 /// Startup, TLS and authentication must finish within this time, so a stalled client holds only a socket.
@@ -56,12 +70,15 @@ const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Relay output is flushed to the client at this size (and at ReadyForQuery, COPY starts, notices).
 const FLUSH_AT: usize = 64 * 1024;
+/// Bound on the extended-protocol messages buffered until `Sync` or `Flush`: one message of the largest size the
+/// codec accepts plus room for the small messages around it.
+const MAX_BATCH_BYTES: usize = MAX_MESSAGE_LEN + 64 * 1024;
 
 const UPSTREAM_UNAVAILABLE: &str = "could not open a server connection";
 const SERVER_LOST: &str = "the server connection was lost";
 const NO_CONNECTION: &str = "no server connection available";
 const SHUTTING_DOWN: &str = "terminating connection because the proxy is shutting down";
-const EXTENDED_UNSUPPORTED: &str = "extended query protocol is not supported yet";
+const BATCH_TOO_LARGE: &str = "extended query batch exceeds 64 MiB before Sync or Flush";
 const COPY_BOTH_UNSUPPORTED: &str = "COPY BOTH mode (replication) is not supported";
 
 /// Why a session ended abnormally. Messages are fixed text: never a password, query or server-provided string.
@@ -316,6 +333,11 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         shared: shared.clone(),
         pool: login.pool,
         checkout: None,
+        statements: ClientStatements::new(),
+        batch: Vec::new(),
+        batch_bytes: 0,
+        replies: Replies::default(),
+        unsynced: false,
     };
     let params = match shared.client_params(&session.pool).await {
         Ok(p) => p,
@@ -353,8 +375,17 @@ struct Session<S, C: Connector> {
     out: BytesMut,
     shared: Arc<Shared<C>>,
     pool: Arc<Pool<C>>,
-    /// Held only while the server reports a transaction.
+    /// Held only while the server reports a transaction or extended-protocol messages await a `Sync`.
     checkout: Option<Checkout<C>>,
+    /// The client's named prepared statements.
+    statements: ClientStatements,
+    /// Extended-protocol messages read since the last `Sync` or `Flush`, and their size on the wire.
+    batch: Vec<Message>,
+    batch_bytes: usize,
+    /// Replies still owed for what was sent, and whether the server skips to the next `Sync`.
+    replies: Replies,
+    /// Extended-protocol messages reached the server after its last ReadyForQuery.
+    unsynced: bool,
 }
 
 enum Next {
@@ -375,8 +406,6 @@ where
 
     async fn serve(&mut self) -> Result<(), SessionError> {
         let mut shutdown = self.shared.shutdown.subscribe();
-        // After an extended-protocol message: everything up to the next Sync is dropped.
-        let mut discarding = false;
         loop {
             let next = if self.checkout.is_none() {
                 tokio::select! {
@@ -405,23 +434,14 @@ where
             };
             match msg.tag {
                 b'X' => return Ok(()),
-                b'S' => {
-                    discarding = false;
-                    let status = self.tx_status();
-                    self.out.extend_from_slice(&ready_for_query(status));
-                    self.flush().await?;
+                b'Q' if self.extended_idle() => self.query(&msg).await?,
+                b'P' | b'B' | b'D' | b'E' | b'C' => self.buffer(msg).await?,
+                b'S' | b'H' | b'Q' => {
+                    self.buffer(msg).await?;
+                    self.flush_batch().await?;
                 }
-                _ if discarding => {}
-                b'Q' => self.query(&msg).await?,
-                b'P' | b'B' | b'D' | b'E' | b'C' | b'H' => {
-                    discarding = true;
-                    self.out.extend_from_slice(&error_response(
-                        "ERROR",
-                        "0A000",
-                        EXTENDED_UNSUPPORTED,
-                    ));
-                    self.flush().await?;
-                }
+                // Inside a batch they go along: a COPY in it may read them.
+                b'd' | b'c' | b'f' if !self.extended_idle() => self.buffer(msg).await?,
                 b'F' => {
                     self.out.extend_from_slice(&error_response(
                         "ERROR",
@@ -447,6 +467,11 @@ where
         self.checkout.as_ref().map_or(b'I', |c| c.tx_status())
     }
 
+    /// No extended-protocol message is buffered, unanswered or being skipped.
+    fn extended_idle(&self) -> bool {
+        self.batch.is_empty() && !self.unsynced && !self.replies.discarding()
+    }
+
     async fn flush(&mut self) -> Result<(), SessionError> {
         if !self.out.is_empty() {
             self.stream.write_all(&self.out).await?;
@@ -470,31 +495,41 @@ where
         .await;
     }
 
-    /// A simple Query: check out a connection if none is held, forward, relay the reply.
-    async fn query(&mut self, msg: &Message) -> Result<(), SessionError> {
-        let in_transaction = self.checkout.is_some();
-        if self.checkout.is_none() {
-            match self
-                .pool
-                .checkout(self.shared.config.node.query_wait_timeout)
-                .await
-            {
-                Ok(conn) => {
-                    self.shared.note_params(&conn);
-                    self.checkout = Some(conn);
-                }
-                Err(CheckoutError::WaitTimeout) => {
-                    self.out
-                        .extend_from_slice(&error_response("ERROR", "53300", NO_CONNECTION));
-                    self.out.extend_from_slice(&ready_for_query(b'I'));
-                    return self.flush().await;
-                }
-                Err(CheckoutError::Connect(e)) => {
-                    log_upstream(self.pool.key(), &e);
-                    self.farewell("08006", UPSTREAM_UNAVAILABLE).await;
-                    return Err(SessionError::Server("could not open a server connection"));
-                }
+    /// Takes a connection from the pool. On a wait timeout writes `ERROR 53300` (nothing else) and returns false.
+    async fn checkout(&mut self) -> Result<bool, SessionError> {
+        match self
+            .pool
+            .checkout(self.shared.config.node.query_wait_timeout)
+            .await
+        {
+            Ok(conn) => {
+                self.shared.note_params(&conn);
+                self.checkout = Some(conn);
+                Ok(true)
             }
+            Err(CheckoutError::WaitTimeout) => {
+                self.out
+                    .extend_from_slice(&error_response("ERROR", "53300", NO_CONNECTION));
+                Ok(false)
+            }
+            Err(CheckoutError::Connect(e)) => {
+                log_upstream(self.pool.key(), &e);
+                self.farewell("08006", UPSTREAM_UNAVAILABLE).await;
+                Err(SessionError::Server("could not open a server connection"))
+            }
+        }
+    }
+
+    /// A simple Query: check out a connection if none is held, forward, relay the reply. A query that is exactly a
+    /// `DEALLOCATE` of the client's own statements is answered here.
+    async fn query(&mut self, msg: &Message) -> Result<(), SessionError> {
+        if self.deallocate(msg) {
+            return self.flush().await;
+        }
+        let in_transaction = self.checkout.is_some();
+        if self.checkout.is_none() && !self.checkout().await? {
+            self.out.extend_from_slice(&ready_for_query(b'I'));
+            return self.flush().await;
         }
         let mut framed = BytesMut::with_capacity(5 + msg.payload.len());
         write_message(&mut framed, b'Q', &msg.payload);
@@ -503,6 +538,35 @@ where
             return self.server_lost().await;
         }
         self.relay(in_transaction).await
+    }
+
+    /// Answers `DEALLOCATE name` for a statement of the client's and `DEALLOCATE ALL` without a server, as
+    /// PostgreSQL would (prepared statements are not transactional). Returns false, changing nothing, for anything
+    /// else: other queries, names the client did not prepare through the protocol (left to the server, which
+    /// knows SQL-level `PREPARE`s), and a failed transaction (the server reports the error).
+    fn deallocate(&mut self, msg: &Message) -> bool {
+        let Some(sql) = msg
+            .payload
+            .strip_suffix(&[0])
+            .and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            return false;
+        };
+        let status = self.tx_status();
+        if status == b'E' {
+            return false;
+        }
+        let tag = match parse_deallocate(sql) {
+            Some(Deallocate::All) => {
+                self.statements.clear();
+                "DEALLOCATE ALL"
+            }
+            Some(Deallocate::Name(name)) if self.statements.remove(&name) => "DEALLOCATE",
+            _ => return false,
+        };
+        self.out.extend_from_slice(&command_complete(tag));
+        self.out.extend_from_slice(&ready_for_query(status));
+        true
     }
 
     /// Relays server messages to the client up to ReadyForQuery. Releases the connection there if the server is
@@ -514,6 +578,10 @@ where
                 Ok(m) => m,
                 Err(_) => return self.server_lost().await,
             };
+            if clears_statements(&msg) {
+                self.statements.clear();
+                conn.statements_mut().clear();
+            }
             if msg.tag == b'E' && is_fatal(&msg.payload) {
                 // The server is closing this connection; its text is not passed on.
                 return self.server_lost().await;
@@ -538,6 +606,158 @@ where
                 _ => {}
             }
         }
+    }
+
+    /// Adds an extended-protocol message to the batch.
+    async fn buffer(&mut self, msg: Message) -> Result<(), SessionError> {
+        self.batch_bytes += 5 + msg.payload.len();
+        if self.batch_bytes > MAX_BATCH_BYTES {
+            self.batch = Vec::new();
+            // A transaction the client believes intact cannot go on without these messages: close the session.
+            self.farewell("54000", BATCH_TOO_LARGE).await;
+            return Err(SessionError::Protocol("extended query batch too large"));
+        }
+        self.batch.push(msg);
+        Ok(())
+    }
+
+    /// Sends the buffered batch (it ends with Sync, Flush or Query) and relays the replies.
+    async fn flush_batch(&mut self) -> Result<(), SessionError> {
+        self.batch_bytes = 0;
+        let mut reqs = Vec::with_capacity(self.batch.len());
+        for msg in std::mem::take(&mut self.batch) {
+            match extended::decode(msg) {
+                Ok(r) => reqs.push(r),
+                Err(_) => {
+                    self.farewell("08P01", "invalid message from the client")
+                        .await;
+                    return Err(SessionError::Protocol("malformed extended query message"));
+                }
+            }
+        }
+        if self.checkout.is_none() {
+            if self.replies.discarding() {
+                // An earlier batch failed before reaching a server: skip to the Sync, as PostgreSQL would.
+                if reqs.iter().any(Request::is_sync) {
+                    self.replies.synced();
+                    self.out.extend_from_slice(&ready_for_query(b'I'));
+                }
+                return self.flush().await;
+            }
+            if extended::answer_locally(&reqs, &mut self.statements, &mut self.out) {
+                return self.flush().await;
+            }
+            if !self.checkout().await? {
+                // The error stands at the first message; the rest is skipped up to Sync.
+                if reqs.iter().any(Request::is_sync) {
+                    self.out.extend_from_slice(&ready_for_query(b'I'));
+                } else {
+                    self.replies.start_discarding();
+                }
+                return self.flush().await;
+            }
+        }
+        let conn = self.checkout.as_mut().expect("checked out above");
+        let plan = extended::plan(reqs, &mut self.statements, conn.statements_mut());
+        self.unsynced = true;
+        self.replies.push(plan.slots);
+        self.replies
+            .advance(&mut self.out, &mut self.statements, conn.statements_mut());
+        self.exchange(&plan.out).await
+    }
+
+    /// Writes `batch` to the server while relaying its replies, then relays the rest of them.
+    async fn exchange(&mut self, batch: &[u8]) -> Result<(), SessionError> {
+        let mut written = 0;
+        let mut client_copy = false;
+        // A ReadyForQuery that releases the connection can only follow the last byte, but stop if it did.
+        while let Some(conn) = self.checkout.as_mut() {
+            match conn.send_or_recv(batch, &mut written).await {
+                Ok(Some(msg)) => client_copy |= self.on_server(msg).await?,
+                Ok(None) => break,
+                Err(_) => return self.server_lost().await,
+            }
+        }
+        loop {
+            if client_copy {
+                client_copy = false;
+                self.copy_in().await?;
+            }
+            // The server sends nothing more before the client's next Sync or Flush (after a COPY fed by the client).
+            if !self.replies.awaiting() {
+                return self.flush_or_drop().await;
+            }
+            let Some(conn) = self.checkout.as_mut() else {
+                return self.desync().await;
+            };
+            let msg = match conn.recv().await {
+                Ok(m) => m,
+                Err(_) => return self.server_lost().await,
+            };
+            client_copy |= self.on_server(msg).await?;
+        }
+    }
+
+    /// Passes one server message through the reply slots. Returns whether COPY data must now come from the client.
+    async fn on_server(&mut self, msg: Message) -> Result<bool, SessionError> {
+        if msg.tag == b'E' && is_fatal(&msg.payload) {
+            return self.server_lost().await.map(|()| false);
+        }
+        let conn = self.checkout.as_mut().expect("a reply needs a connection");
+        if clears_statements(&msg) {
+            self.statements.clear();
+            conn.statements_mut().clear();
+        }
+        let event = self.replies.on_server(
+            &msg,
+            &mut self.out,
+            &mut self.statements,
+            conn.statements_mut(),
+        );
+        match event {
+            Err(_) => self.desync().await.map(|()| false),
+            Ok(Event::Relayed) => {
+                if self.out.len() >= FLUSH_AT || matches!(msg.tag, b'N' | b'A') {
+                    self.flush_or_drop().await?;
+                }
+                Ok(false)
+            }
+            Ok(Event::CopyIn) => {
+                self.flush_or_drop().await?;
+                match self.replies.copy_in_started() {
+                    Ok(from_client) => Ok(from_client),
+                    Err(_) => {
+                        self.drop_connection();
+                        self.farewell("08P01", "unexpected message during COPY")
+                            .await;
+                        Err(SessionError::Protocol("unexpected message during COPY"))
+                    }
+                }
+            }
+            // The client may be inside a batch it believes intact: close the session.
+            Ok(Event::CopyBoth) => self.refuse_copy_both(true).await.map(|()| false),
+            Ok(Event::Ready(_)) => {
+                self.unsynced = false;
+                if !self.replies.is_empty() {
+                    return self.desync().await.map(|()| false);
+                }
+                if conn.tx_status() == b'I' {
+                    self.checkout.take().expect("held").release();
+                }
+                self.flush_or_drop().await?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// The server sent a reply the batch does not allow: the connection is out of step and is closed.
+    async fn desync(&mut self) -> Result<(), SessionError> {
+        eprintln!(
+            "arco-proxy: pool {}/{}: unexpected server reply in an extended query batch; connection closed",
+            self.pool.key().database,
+            self.pool.key().user
+        );
+        self.server_lost().await
     }
 
     /// Flushes to the client. If that fails while a connection is held (the server may be mid-reply), the
@@ -639,6 +859,24 @@ where
         let Some(mut conn) = self.checkout.take() else {
             return;
         };
+        if self.unsynced {
+            // Extended-protocol messages ran without a Sync: their implicit transaction is still open (a Sync now
+            // would commit it). ROLLBACK aborts it; after an error the server only listens for Sync, which then
+            // ends the already failed transaction.
+            let discarding = self.replies.discarding();
+            let settled = tokio::time::timeout(ROLLBACK_TIMEOUT, async {
+                if discarding {
+                    sync(&mut conn).await
+                } else {
+                    conn.simple("ROLLBACK").await
+                }
+            })
+            .await;
+            if !matches!(settled, Ok(Ok(()))) {
+                conn.discard();
+                return;
+            }
+        }
         if conn.tx_status() == b'I' {
             conn.release();
             return;
@@ -648,6 +886,20 @@ where
             _ => conn.discard(),
         }
     }
+}
+
+/// Sends Sync and reads up to ReadyForQuery.
+async fn sync(conn: &mut ServerConn) -> Result<(), ServerError> {
+    let mut out = BytesMut::new();
+    write_message(&mut out, b'S', &[]);
+    conn.send(&out).await?;
+    while conn.recv().await?.tag != b'Z' {}
+    Ok(())
+}
+
+/// CommandComplete of a statement after which the server has no prepared statements left.
+fn clears_statements(msg: &Message) -> bool {
+    msg.tag == b'C' && matches!(&msg.payload[..], b"DISCARD ALL\0" | b"DEALLOCATE ALL\0")
 }
 
 /// Whether an ErrorResponse has severity FATAL or PANIC (the server closes the connection after it).

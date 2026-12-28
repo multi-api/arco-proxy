@@ -669,20 +669,19 @@ async fn max_clients_refuses_the_extra_one() {
 }
 
 #[tokio::test]
-async fn extended_protocol_is_refused_and_session_stays_usable() {
+async fn extended_protocol_works_and_session_stays_usable() {
     let Some(env) = setup("extended", 1, "").await else {
         return;
     };
     let c = env.client(0).await;
-    let Err(e) = c.query("select 1", &[]).await else {
-        panic!("not supported yet")
-    };
-    assert_eq!(code(&e), "0A000", "{e}");
+    let r = c.query("select $1::int + 1", &[&1i32]).await.unwrap();
+    assert_eq!(r[0].get::<_, i32>(0), 2);
     assert_eq!(row(&c, "select 2").await, vec!["2"]);
-    // Inside a transaction the refusal keeps the transaction and its backend.
+    // Inside a transaction the extended protocol runs on the pinned backend.
     c.batch_execute("BEGIN").await.unwrap();
     let pid = row(&c, "select pg_backend_pid()").await;
-    assert!(c.query("select 1", &[]).await.is_err());
+    let r = c.query("select pg_backend_pid()::text", &[]).await.unwrap();
+    assert_eq!(vec![r[0].get::<_, String>(0)], pid);
     assert_eq!(row(&c, "select pg_backend_pid()").await, pid);
     c.batch_execute("COMMIT").await.unwrap();
 }
