@@ -1013,13 +1013,52 @@ fn past_the_bound_there_is_no_answer() {
         assert!(p.touched.over && p.touched.names.is_empty() && p.touched.bytes == 0);
         assert_eq!(p.names_in_question(), None);
     }
-    // The records count too.
+    // The records count too, where they are asked about.
     let mut p = SessionParams::new(state(&[("x.login", "1")]));
+    p.start_query(b"reset all");
     for i in 0..MAX_PARAMS {
         p.start_query(format!("reset x.p{i}").as_bytes());
     }
     assert!(!p.touched.over);
     assert_eq!(p.names_in_question(), None);
+}
+
+/// Nothing can come of the answer about a name in the record that nobody touched and PostgreSQL does not report.
+#[test]
+fn a_name_not_touched_is_asked_about_if_it_is_reported() {
+    let mut p = SessionParams::new(state(&[("timezone", "E'UTC'"), ("x.login", "1")]));
+    p.told_at_login(&pairs(&[("TimeZone", "UTC")]));
+    p.start_query(b"set x.a = 1");
+    assert_eq!(asked(&p), ["timezone", "x.a"]);
+    p.start_query(b"reset all");
+    assert_eq!(asked(&p), ["timezone", "x.a", "x.login"]);
+    p.transaction_over();
+    assert_eq!(asked(&p), ["timezone"]);
+}
+
+/// The values have bounds of their own: past them a name is still asked about.
+#[test]
+fn the_values_of_a_transaction_are_bounded() {
+    let many: Vec<String> = (0..=MAX_PARAMS).map(|i| format!("set x.a = {i}")).collect();
+    let long: Vec<String> = (0..=MAX_PARAM_BYTES / 1000)
+        .map(|i| format!("set x.a = 'v{i:0>997}'"))
+        .collect();
+    for sql in [many, long] {
+        let mut p = SessionParams::new(ParamState::default());
+        let (last, within) = sql.split_last().unwrap();
+        for sql in within {
+            // Twice the same is one.
+            p.start_query(sql.as_bytes());
+            p.start_query(sql.as_bytes());
+        }
+        assert!(!p.touched.values_over);
+        assert_eq!(p.touched.names["x.a"].values.len(), within.len());
+        assert!(p.touched.value_bytes <= MAX_PARAM_BYTES);
+        p.start_query(last.as_bytes());
+        p.start_query(within[0].as_bytes());
+        assert!(p.touched.values_over && p.touched.names["x.a"].values.is_empty());
+        assert_eq!(asked(&p), ["x.a"]);
+    }
 }
 
 #[test]
@@ -1064,6 +1103,8 @@ fn names_end_with_the_transaction() {
 fn the_record_before_is_kept_until_the_end() {
     let login = state(&[("x.login", "1")]);
     let mut p = SessionParams::new(login.clone());
+    // As if PostgreSQL reported them.
+    p.told_at_login(&pairs(&[("x.A", "0"), ("x.b", "0"), ("x.login", "1")]));
     let mut srv = ServerSession::default();
     run(&mut p, &mut srv, "set x.a = 1", &[cc("SET"), rfq(b'I')]);
     assert!(p.before.is_none(), "the transaction is over");
@@ -1169,6 +1210,7 @@ fn what_is_in_doubt() {
 #[test]
 fn a_reported_value_that_differs_is_in_doubt() {
     let mut p = SessionParams::new(state(&[("timezone", "E'UTC'")]));
+    p.told_at_login(&pairs(&[("TimeZone", "UTC"), ("DateStyle", "ISO, MDY")]));
     p.compared(&[]);
     assert!(!p.in_doubt());
     p.compared(&["DateStyle".into()]);

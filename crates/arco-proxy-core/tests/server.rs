@@ -744,8 +744,8 @@ async fn the_question_uses_nothing_of_the_client() {
     sql += "CREATE OPERATOR mine.= (LEFTARG = text, RIGHTARG = text, FUNCTION = mine.eq); \
             CREATE OPERATOR mine.> (LEFTARG = integer, RIGHTARG = integer, FUNCTION = mine.gt); \
             CREATE COLLATION mine.\"C\" (provider = icu, locale = 'tr'); \
-            CREATE VIEW mine.pg_settings AS SELECT mine.boom() AS name, mine.boom() AS source; \
-            CREATE TEMP VIEW pg_settings AS SELECT mine.boom() AS name, mine.boom() AS source; \
+            CREATE VIEW mine.pg_settings AS {SETTINGS}; \
+            CREATE TEMP VIEW pg_settings AS {SETTINGS}; \
             CREATE DOMAIN mine.text AS pg_catalog.text CHECK (false); \
             CREATE DOMAIN mine.name AS pg_catalog.name CHECK (false); \
             CREATE DOMAIN mine.int4 AS pg_catalog.int4 CHECK (false); \
@@ -753,6 +753,9 @@ async fn the_question_uses_nothing_of_the_client() {
             SET app.tenant = 'x'; SET intervalstyle = 'iso_8601'; \
             SET standard_conforming_strings = off; SET backslash_quote = on; \
             SET search_path = mine, pg_catalog, public";
+    let settings = ["name", "source", "vartype", "unit", "setting", "reset_val"];
+    let settings = settings.map(|column| format!("mine.boom() AS {column}"));
+    let sql = sql.replace("{SETTINGS}", &format!("SELECT {}", settings.join(", ")));
     conn.simple(&sql).await.expect("the client's own objects");
 
     let asked = names(&["app.tenant", "intervalstyle", "search_path"]);

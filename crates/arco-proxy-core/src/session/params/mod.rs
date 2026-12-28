@@ -28,8 +28,21 @@
 //!
 //! Where the proxy cannot be certain what a transaction made of the client's settings, it asks the server when the
 //! transaction has ended, before the client gets its ReadyForQuery (`Session::settle_params`). It asks for the values of
-//! the names in question ([`question`]): those in the client's record, those it gave at login, and those that the tracked
-//! statements of the transaction name, whether they ran or not. The answer becomes the client's record ([`answer`]). The
+//! the names in question ([`question`]): those that the tracked statements of the transaction name, whether they ran or
+//! not, and those in the client's record that PostgreSQL reports, or all of these after a `RESET ALL` or `DISCARD ALL`.
+//!
+//! What the answer is worth depends on the parameter (`ask::answer`). A connection on which a reported one does not
+//! have the value of its record is never handed out, so what the session has is the client's, and becomes its record.
+//! Any other may have a value that a function left there for another client, without a word. Of these the answer is
+//! evidence, not authority:
+//! - a name that the transaction did not touch keeps the value it had before;
+//! - for one that it did, the answer tells which of the client's own values is in force: the one before, that of one of
+//!   its `SET`s, or, after a `RESET`, the login value. The record gets the text the client wrote. `own::Said::is` tells
+//!   which text the server's spelling stands for;
+//! - if it is none of them, what the proxy made of the statements by itself stands. The value may be another client's.
+//!
+//! So a value that a function, or a `SET` that is `Unreadable`, gave the client in such a transaction is lost if
+//! PostgreSQL does not report the parameter. The
 //! connection is marked dirty in any case, and reset on its way back to its pool. Without an answer (an error, a time-out,
 //! too many names, or a connection whose replies were not as planned) the record goes back to what it was before the
 //! transaction, and the client is told what differs; it gets no error, since its own transaction was answered.
@@ -95,10 +108,11 @@ mod acts;
 mod ask;
 mod classify;
 mod client;
+mod own;
 mod startup;
 mod state;
 
-pub(crate) use ask::{MAX_ANSWER_BYTES, answer, question};
+pub(crate) use ask::{MAX_ANSWER_BYTES, answer_of_the_server, question};
 pub(crate) use classify::{Act, Effect, classify_bytes};
 pub use classify::{SetStmt, classify};
 pub(crate) use client::{SessionParams, Tags};

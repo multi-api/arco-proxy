@@ -19,6 +19,10 @@ const LIST_QUOTE: [&str; 4] = [
     "session_preload_libraries",
 ];
 
+pub(super) fn is_list(name: &str) -> bool {
+    LIST_QUOTE.contains(&name)
+}
+
 /// Whether the startup parameter `replication` asks for an ordinary connection: PostgreSQL's spellings of "false".
 fn declines_replication(value: &str) -> bool {
     let v = value.to_ascii_lowercase();
@@ -122,7 +126,7 @@ fn split_options(options: &str) -> Vec<String> {
 /// The SQL text of a startup value, for `SET name = `. A list parameter ([`LIST_QUOTE`]) is split as PostgreSQL
 /// splits it and each element becomes a literal. `None` if the value contains NUL or the list does not parse.
 pub(super) fn startup_literal(name: &str, raw: &str) -> Option<String> {
-    if LIST_QUOTE.contains(&name) && !raw.trim().is_empty() {
+    if is_list(name) && !raw.trim().is_empty() {
         let elements = split_identifiers(raw)?;
         let literals = elements
             .iter()
@@ -159,7 +163,7 @@ pub(super) fn e_literal(raw: &str) -> Option<String> {
 /// A comma-separated list of identifiers as PostgreSQL's `SplitIdentifierString` reads it: double quotes keep case
 /// (`""` for a quote), unquoted names fold to lower case. Between quotes an identifier may be empty: `""` is what
 /// `SHOW search_path` gives after `SET search_path = ''`.
-fn split_identifiers(raw: &str) -> Option<Vec<String>> {
+pub(super) fn split_identifiers(raw: &str) -> Option<Vec<String>> {
     let b = raw.as_bytes();
     let skip_ws = |mut i: usize| {
         while i < b.len() && b[i].is_ascii_whitespace() {

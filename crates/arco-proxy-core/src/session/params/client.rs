@@ -6,7 +6,7 @@ use bytes::{Bytes, BytesMut};
 use super::super::extended::{Replies, Request, query_text};
 use super::super::statements::{ClientStatements, split_cstr};
 use super::acts::Acts;
-use super::ask::answer;
+use super::ask::{Known, answer};
 use super::classify::tracks;
 use super::startup::e_literal;
 use super::state::Touched;
@@ -254,17 +254,28 @@ impl SessionParams {
         server.due.clear();
     }
 
-    /// What to ask the server about: the names in the client's record before the transaction and now, and those of
-    /// the statements bound or sent in it. `None` if they are more, or longer, than a record holds.
+    /// What to ask the server about: the names of the statements bound or sent in the transaction, and those in the
+    /// client's record before it and now that PostgreSQL reports, or all of these if it reset them all. `None` if they are
+    /// more, or longer, than a record holds.
     pub(crate) fn names_in_question(&self) -> Option<BTreeSet<String>> {
         if self.touched.over {
             return None;
         }
-        let mut names = self.touched.names.clone();
+        let mut names: BTreeSet<String> = self.touched.names.keys().cloned().collect();
         let records = self.before.iter().chain([&self.client]);
-        names.extend(records.flat_map(|r| r.0.keys().cloned()));
+        let recorded = records.flat_map(|r| r.0.keys());
+        names.extend(
+            recorded
+                .filter(|n| self.touched.all || self.reported(n))
+                .cloned(),
+        );
         let bytes: usize = names.iter().map(String::len).sum();
         (names.len() <= MAX_PARAMS && bytes <= MAX_PARAM_BYTES).then_some(names)
+    }
+
+    /// Whether PostgreSQL reports `name`, in lower case.
+    fn reported(&self, name: &str) -> bool {
+        self.told.keys().any(|k| k.eq_ignore_ascii_case(name))
     }
 
     /// At the end of a transaction: `names` are those whose last reported value is not the one that goes with the record
@@ -302,7 +313,14 @@ impl SessionParams {
         names: &BTreeSet<String>,
         rows: Vec<Vec<Option<Bytes>>>,
     ) -> Option<ParamState> {
-        answer(names, rows, &self.startup).ok()
+        let known = Known {
+            startup: &self.startup,
+            before: self.before.as_ref().unwrap_or(&self.client),
+            tracked: &self.client,
+            touched: &self.touched,
+            reported: &|name| self.reported(name),
+        };
+        answer(names, rows, &known).ok()
     }
 
     /// The server said what the settings are.
@@ -636,6 +654,7 @@ impl SessionParams {
                         // Whatever was in doubt is no more, and nothing of before comes back.
                         self.before = None;
                         self.told_before = None;
+                        self.touched.reset_all();
                         self.doubt = false;
                         self.unreadable = false;
                         server.state = ParamState::default();

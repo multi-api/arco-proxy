@@ -587,13 +587,13 @@ async fn what_the_next_client_pays() {
         "rollback to s",
         "commit",
     ];
-    // A list as a function takes it, which the client then has in another spelling.
-    let list = [
+    // A reported value that a function gave, which is the client's from then on.
+    let function = [
         "begin",
-        "set search_path = a",
+        "set timezone = 'UTC'",
         "savepoint s",
         "rollback to s",
-        "select set_config('search_path', 'App,b', false)",
+        "select set_config('timezone', 'Europe/Rome', false)",
         "commit",
     ];
     let one = ["select 1"];
@@ -608,7 +608,7 @@ async fn what_the_next_client_pays() {
         ),
         // The next client's reset of it, and its replay.
         ("set before", &["set lock_timeout = 111"], &one, 2),
-        ("a list of a function", &list, &one, 2),
+        ("a value of a function", &function, &one, 2),
         // The question and the reset, and the replay.
         ("in doubt", &doubt, &doubt, 3),
     ];
@@ -1561,22 +1561,14 @@ async fn a_function_sets_a_name_nobody_touched() {
 /// connection is reset, not closed, and nobody hears of it.
 #[tokio::test]
 async fn without_an_answer_the_client_has_what_it_had_before() {
-    let big = format!("set app.big = '{}'", "x".repeat(40_000));
     let cases = [
         // An alias of `work_mem`: it can be set, but `pg_settings` does not have it.
-        ("setalias", "", "set sort_mem = '2MB'", "select 1"),
+        ("setalias", "set sort_mem = '2MB'", "select 1"),
         // Refused, but asked about: the role may not read it either.
-        (
-            "setsecret",
-            "",
-            "select 1",
-            "set dynamic_library_path = 'x'",
-        ),
-        // Two digits for each byte do not fit in a message, which would cost the connection.
-        ("setbig", "max_server_message = \"64KiB\"", &big, "select 1"),
+        ("setsecret", "select 1", "set dynamic_library_path = 'x'"),
     ];
-    for (test, node, before, after) in cases {
-        let Some(env) = setup_with(test, node).await else {
+    for (test, before, after) in cases {
+        let Some(env) = setup(test).await else {
             return;
         };
         let (mut a, mut b) = (env.raw().await, env.raw().await);
@@ -1603,8 +1595,34 @@ async fn without_an_answer_the_client_has_what_it_had_before() {
     }
 }
 
+/// Two digits for each byte of the value do not fit in a message, which would cost the connection. So it is not sent, and
+/// cannot be told from another client's: it is lost, but nothing else is.
+#[tokio::test]
+async fn a_value_too_long_for_the_answer_is_lost_alone() {
+    let Some(env) = setup_with("setbig", "max_server_message = \"64KiB\"").await else {
+        return;
+    };
+    let mut a = env.raw().await;
+    let backend = pid(&mut a).await;
+    let big = format!("set app.big = '{}'", "x".repeat(40_000));
+    for sql in [
+        "set app.big = 'small'",
+        "begin",
+        "set lock_timeout = 222",
+        &big,
+        "savepoint s",
+        "rollback to s",
+        "commit",
+    ] {
+        assert!(!tags(&a.query(sql).await).contains('E'));
+    }
+    assert_eq!(show(&mut a, "lock_timeout").await, "222ms");
+    assert_eq!(show(&mut a, "app.big").await, "small");
+    assert_eq!(pid(&mut a).await, backend, "the same connection");
+}
+
 /// `RESET` gives the server's default, and the login's value comes back with the client's next transaction. A custom name
-/// has no default: the server says that it is empty, and that is all the proxy knows of it then.
+/// has no default: the server says that it is empty.
 #[tokio::test]
 async fn a_reset_of_a_login_value_in_doubt() {
     let Some(env) = setup("setlogin").await else {
@@ -1625,7 +1643,125 @@ async fn a_reset_of_a_login_value_in_doubt() {
     }
     assert_eq!(told.get("TimeZone"), "Asia/Tokyo", "before it is used");
     assert_eq!(told.show(&mut a, "TimeZone").await, "Asia/Tokyo");
-    assert_eq!(show(&mut a, "app.tenant").await, "");
+    assert_eq!(show(&mut a, "app.tenant").await, "login");
+}
+
+/// Ends the server connection of the pool: the next client gets a new one.
+async fn end_backend(env: &Env, pid: &str) {
+    let admin = admin_client(&env.pg, "postgres").await;
+    let sql = format!("select pg_terminate_backend({pid}, 5000)");
+    // The time to wait is new in PostgreSQL 14.
+    assert_eq!(first(&admin, &sql).await, "t");
+    // The proxy finds out in its own time.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+async fn pid(c: &mut RawClient) -> String {
+    values(&c.query("select pg_backend_pid()").await).remove(0)
+}
+
+/// PostgreSQL does not report what a function gives such a name, so it is still there when the server is asked about
+/// another client's transaction. It is that client's in no case: neither on this connection, which is reset, nor on
+/// the next one.
+#[tokio::test]
+async fn a_value_another_client_left_is_never_adopted() {
+    let Some(env) = setup("setleft").await else {
+        return;
+    };
+    for (name, left, own, none) in [
+        ("app.tenant", "A", "B", ""),
+        ("lock_timeout", "111", "222", "0"),
+    ] {
+        let (mut a, mut b) = (env.raw().await, env.raw().await);
+        a.query(&format!("select set_config('{name}', '{left}', false)"))
+            .await;
+        let backend = pid(&mut b).await;
+        for sql in [
+            "begin",
+            "savepoint s",
+            &format!("set {name} = '{own}'"),
+            "select 1/0",
+            "rollback to s",
+            "commit",
+        ] {
+            b.query(sql).await;
+        }
+        assert_eq!(pid(&mut b).await, backend, "the same connection");
+        assert_eq!(shown_value(&mut b, &format!("show {name}")).await, none);
+        end_backend(&env, &backend).await;
+        let now = shown_value(&mut b, &format!("show {name}")).await;
+        assert_ne!(pid(&mut b).await, backend);
+        let none = if none.is_empty() { UNKNOWN } else { none };
+        assert_eq!(now, none, "{name}, on a new connection");
+    }
+}
+
+/// Two clients that have set the same text share a connection without a replay, and what a function of one then leaves is
+/// not the other's, whether it has named the parameter in its transaction or not.
+#[tokio::test]
+async fn a_value_left_behind_with_the_same_text_is_not_adopted() {
+    let Some(env) = setup("setleftsame").await else {
+        return;
+    };
+    for touched in [false, true] {
+        let (mut a, mut b) = (env.raw().await, env.raw().await);
+        for c in [&mut a, &mut b] {
+            c.query("set app.tenant = 'same'").await;
+            c.query("set lock_timeout = 111").await;
+        }
+        for call in ["'app.tenant', 'A'", "'lock_timeout', '999'"] {
+            a.query(&format!("select set_config({call}, false)")).await;
+        }
+        for sql in [
+            "begin",
+            "set statement_timeout = 60001",
+            "savepoint s",
+            if touched {
+                "set app.tenant = 'B'"
+            } else {
+                "select 1"
+            },
+            if touched {
+                "set lock_timeout = 222"
+            } else {
+                "select 1"
+            },
+            "rollback to s",
+            "commit",
+        ] {
+            b.query(sql).await;
+        }
+        assert_eq!(show(&mut b, "app.tenant").await, "same", "{touched}");
+        assert_eq!(show(&mut b, "lock_timeout").await, "111ms", "{touched}");
+        // What the client did itself is not lost.
+        if !touched {
+            assert_eq!(show(&mut b, "statement_timeout").await, "60001ms");
+        }
+    }
+}
+
+/// `SET LOCAL` after a `RESET` makes PostgreSQL call the default a value of the session.
+#[tokio::test]
+async fn a_reset_before_a_set_local_gives_the_login_value() {
+    let Some(env) = setup("setmasked").await else {
+        return;
+    };
+    let login = [("TimeZone", "Asia/Tokyo"), ("lock_timeout", "111")];
+    let mut a = env.raw_with(&login).await.expect("log in");
+    for sql in [
+        "begin",
+        "reset timezone",
+        "set local timezone = 'Europe/Rome'",
+        "reset lock_timeout",
+        "set local lock_timeout = 222",
+        "savepoint s",
+        "rollback to s",
+        "commit",
+    ] {
+        a.query(sql).await;
+    }
+    assert_eq!(first_value(&mut a, "timezone").await, "Asia/Tokyo");
+    assert_eq!(show(&mut a, "lock_timeout").await, "111ms");
 }
 
 /// The parameters of the random test: one PostgreSQL reports, two it does not (`search_path` is reported from
@@ -1738,8 +1874,6 @@ struct History {
     shown: [String; 2],
     /// The transaction was not over when it was asked.
     in_transaction: bool,
-    /// The client has just logged in, in place of one that went away in the round.
-    fresh: bool,
     /// PostgreSQL reports the parameter.
     reported: [bool; 4],
     /// The client gave it at login.
@@ -1763,6 +1897,15 @@ struct History {
     /// The proxy is certain to ask the server when it ends, or at least to reset the connection.
     asks: bool,
     resets: bool,
+    /// The values that its `SET`s and `RESET`s give, run or not, and those another client may have left on the connection
+    /// when the server was asked about them.
+    tried: [Vec<String>; 4],
+    met: [Vec<String>; 4],
+    /// Something other than a `RESET` gave it the server's default.
+    defaulted: [bool; 4],
+    /// There was a `SET LOCAL` of it, and a `RESET` in a query of several statements.
+    local: [bool; 4],
+    unread_reset: [bool; 4],
 }
 
 /// Values as `SHOW` puts them. What a transaction gave goes when it is rolled back, but not what a `ROLLBACK TO` undoes.
@@ -1771,14 +1914,12 @@ struct Given {
     /// By `SET` and `RESET`.
     written: [Vec<String>; 4],
     reset: [bool; 4],
-    /// There was a `SET LOCAL` of it.
-    local: [bool; 4],
     /// The client has a value of its own, which it set.
     own: [bool; 4],
     /// By functions and `DO` blocks, and by `SET`s the proxy cannot read.
     by_function: [Vec<String>; 4],
     unreadable: [Vec<String>; 4],
-    /// Those of functions that may still be on the server connection.
+    /// Those of functions, of any client, that may still be on the server connection.
     left: [Vec<String>; 4],
 }
 
@@ -1787,7 +1928,7 @@ impl History {
         let given = &mut self.given;
         match does {
             Does::Nothing => {}
-            Does::Local(p) => given.local[p] = true,
+            Does::Local(p) => self.local[p] = true,
             Does::Set(p, v) => {
                 given.written[p].push(forms.set[p][v].clone());
                 given.own[p] = true;
@@ -1836,6 +1977,7 @@ impl History {
             Does::Set(p, v) => self.note(Does::Unreadable(p, v), forms),
             Does::Reset(p) => {
                 self.given.reset[p] = true;
+                self.unread_reset[p] = true;
                 self.given.unreadable[p].push(self.base[p].clone());
                 self.resets = true;
             }
@@ -1853,6 +1995,24 @@ impl History {
         replies: &[Message],
         forms: &Forms,
     ) {
+        let statements: Vec<&Stmt> = statements.into_iter().collect();
+        for s in &statements {
+            if let Does::Set(p, v)
+            | Does::Unreadable(p, v)
+            | Does::Called(p, v)
+            | Does::Done(p, v) = s.does
+            {
+                self.defaulted[p] |= same(p, &forms.set[p][v], &self.default[p]);
+            }
+            match s.does {
+                Does::Set(p, v) => self.tried[p].push(forms.set[p][v].clone()),
+                Does::Reset(p) => self.tried[p].push(self.base[p].clone()),
+                Does::ResetAll => {
+                    (0..4).for_each(|p| self.tried[p].push(self.base[p].clone()));
+                }
+                _ => {}
+            }
+        }
         for (s, tag) in statements.into_iter().zip(done(replies)) {
             match tag {
                 // Also of a `COMMIT` after an error.
@@ -1888,8 +2048,8 @@ impl History {
         }
         self.asks |= self.resets && self.touched.contains(&true);
         if self.asks {
-            // Whatever gave it, the client has the value that a parameter it named has.
-            for p in (0..4).filter(|p| self.touched[*p]) {
+            // Whatever gave it, the client has the value that a reported parameter it named has.
+            for p in (0..4).filter(|p| self.touched[*p] && self.reported[*p]) {
                 self.given.by_function[p].truncate(self.lost[p].0);
                 self.given.unreadable[p].truncate(self.lost[p].1);
             }
@@ -1907,7 +2067,10 @@ impl History {
             );
         }
         if self.asks || self.resets {
-            self.given.left = Default::default();
+            let left = std::mem::take(&mut self.given.left);
+            for (met, left) in self.met.iter_mut().zip(left) {
+                met.extend(left);
+            }
         }
         self.begun = self.given.clone();
         self.touched = [false; 4];
@@ -1943,21 +2106,45 @@ fn accepted(name: &str, history: &History) -> Option<&'static str> {
         if without_function {
             return Some("an unreported parameter set by a function");
         }
-        // What a function gave the client that went away is still on the server connection.
-        if history.fresh && is(&given.left[p], mine) && same(p, theirs, &history.base[p]) {
-            return Some("an unreported parameter set by a function");
+        // What a function gave another client is still on the server connection. It is not once the server was asked or
+        // the connection reset: a client that has it then has made it its own.
+        let believed = same(p, &history.start[p], theirs)
+            || same(p, &history.base[p], theirs)
+            || is(&given.written[p], theirs);
+        if is(&given.left[p], mine) && believed {
+            return Some("what a function of another client left");
+        }
+        // Nobody can tell the two apart.
+        if is(&history.met[p], mine) && is(&history.tried[p], mine) && believed {
+            return Some("a value of its own that was undone, and that another client had left");
         }
     }
-    // It lasts if the server is asked: of a custom name it says that it is empty, and of another, after a `SET LOCAL`, that
-    // the value is one of the session.
-    let lasts = given.local[p] || (p == TENANT && mine.is_empty());
-    if (history.in_transaction || lasts)
+    if history.in_transaction
         && history.login[p]
         && given.reset[p]
         && same(p, mine, &history.default[p])
         && same(p, theirs, &history.base[p])
     {
         return Some("RESET of a login value, inside the transaction that resets it");
+    }
+    // If the server is asked. It says the same of both where a `SET LOCAL` followed, or the name is a custom one.
+    if history.login[p]
+        && (history.defaulted[p] || same(p, &history.start[p], &history.default[p]))
+        && is(&history.tried[p], &history.base[p])
+        && (same(p, mine, &history.default[p]) || same(p, mine, &history.base[p]))
+        && (same(p, theirs, &history.default[p]) || same(p, theirs, &history.base[p]))
+    {
+        return Some("a RESET of a login value, or a SET of the server's default");
+    }
+    // The server calls the default a value of the session, and the proxy does not know of the `RESET`.
+    if history.login[p]
+        && history.reported[p]
+        && history.unread_reset[p]
+        && history.local[p]
+        && same(p, mine, &history.default[p])
+        && same(p, theirs, &history.base[p])
+    {
+        return Some("a RESET the proxy cannot read, then a SET LOCAL");
     }
     if is(&given.unreadable[p], theirs) && before {
         return Some("a SET the proxy cannot read");
@@ -1966,7 +2153,7 @@ fn accepted(name: &str, history: &History) -> Option<&'static str> {
     if p == TENANT && mine.is_empty() && theirs == UNKNOWN {
         return Some(EMPTY_CUSTOM);
     }
-    if history.reported[p] && without_function {
+    if history.reported[p] && without_function && !given.own[p] && !history.login[p] {
         return Some("a function set a name nobody set, which is never adopted");
     }
     None
@@ -2145,10 +2332,16 @@ impl Drop for Round {
 }
 
 /// The statements of one round: few of each kind and all about one parameter or two, so that those that matter
-/// together often meet. A function may well give the value that was there.
-fn statements(r: &mut StdRng) -> Vec<Stmt> {
+/// together often meet. A function may well give the value that was there. `left`: a parameter of which another client's
+/// value is on the connection, for them to be about more often: half of the time they are one `SET` of it that is undone,
+/// after which only the server knows what is in force.
+fn statements(r: &mut StdRng, left: Option<usize>) -> Vec<Stmt> {
     // TimeZone most often: it is reported, so there are two ways to get it wrong.
     let p = [0, 0, 1, 2, 3][r.random_range(0..5)];
+    let p = left.filter(|_| r.random_bool(0.7)).unwrap_or(p);
+    // Nothing but a value that stays behind.
+    let leaves = r.random_bool(0.1);
+    let p = if leaves { r.random_range(1..4) } else { p };
     let q = r.random_range(0..4);
     let pick = |r: &mut StdRng, p: usize| r.random_range(0..VALUES[p].len());
     let (name, other) = (NAMES[p], NAMES[q]);
@@ -2169,6 +2362,19 @@ fn statements(r: &mut StdRng) -> Vec<Stmt> {
         stmt(format!("set {other} = {second}"), Does::Set(q, w)),
         stmt(format!("reset {other}"), Does::Reset(q)),
     ];
+    let call = |local: bool| format!("select set_config('{name}', '{argument}', {local})");
+    if leaves {
+        return vec![stmt(call(false), Does::Called(p, v))];
+    }
+    if left.is_some() && r.random_bool(0.5) {
+        let undone = [
+            stmt("begin", Does::Nothing),
+            stmt("savepoint s", Does::Savepoint),
+            own,
+            stmt("rollback to s", Does::RollbackTo),
+        ];
+        return undone.to_vec();
+    }
     let ends = [
         "begin",
         "commit",
@@ -2189,7 +2395,6 @@ fn statements(r: &mut StdRng) -> Vec<Stmt> {
     ];
     let mut kinds: Vec<&[Stmt]> = vec![&tracked, &tracked, &beside, &ends, &ends, &rest];
 
-    let call = |local: bool| format!("select set_config('{name}', '{argument}', {local})");
     let functions = [
         stmt(call(false), Does::Called(p, v)),
         stmt(call(true), Does::Local(p)),
@@ -2531,6 +2736,9 @@ async fn random_transactions_leave_every_client_its_own() {
         number: 0,
         sent: Vec::new(),
     };
+    // What functions left on the server connection in earlier rounds.
+    let mut left: [Vec<String>; 4] = Default::default();
+    let mut survived = 0;
     for n in 0..rounds {
         round.number = n;
         round.sent.clear();
@@ -2541,12 +2749,18 @@ async fn random_transactions_leave_every_client_its_own() {
             login: a.login,
             default: defaults.clone(),
             base: a.base.clone(),
+            given: Given {
+                left: std::mem::take(&mut left),
+                ..Given::default()
+            },
             ..History::default()
         };
-        // Nothing that others did since its last round is to be seen.
+        history.begun = history.given.clone();
+        // Nothing that others did since its last round is to be seen, but for what a function left.
         for (p, name) in NAMES.iter().enumerate() {
             let shown = a.show(p).await;
-            if !same(p, &shown[0], &shown[1]) {
+            let is_left = history.given.left[p].iter().any(|v| same(p, v, &shown[0]));
+            if !same(p, &shown[0], &shown[1]) && (reported[p] || !is_left) {
                 wrong.push(format!(
                     "seed {seed}, round {n}, before it began, {name}: {:?} for {:?}",
                     shown[0], shown[1]
@@ -2555,7 +2769,10 @@ async fn random_transactions_leave_every_client_its_own() {
             history.start[p] = shown[1].clone();
         }
         let bound = r.random_ratio(1, 50);
-        let sql = statements(&mut r);
+        let sql = statements(
+            &mut r,
+            (0..4).find(|p| !reported[*p] && !history.given.left[*p].is_empty()),
+        );
         if sql
             .iter()
             .any(|s| matches!(s.does, Does::Called(p, _) | Does::Done(p, _) if reported[p]))
@@ -2671,7 +2888,6 @@ async fn random_transactions_leave_every_client_its_own() {
             // A client that has just logged in has nothing of the one before it, but for what stays on the server
             // connection.
             history = History {
-                fresh: true,
                 reported,
                 login: pairs[i].login,
                 default: defaults.clone(),
@@ -2753,10 +2969,27 @@ async fn random_transactions_leave_every_client_its_own() {
                 }
             }
         }
-        // What a function left is cleared now, so that it is not there in the rounds after it; and after a difference
-        // the client begins anew, so that it is not counted again.
+        // What a function left stays there for the rounds after it, most of the time, and is cleared otherwise. The client
+        // begins anew either way, and after a difference, so that it is not counted again.
         if (0..4).any(|p| !reported[p] && !history.given.left[p].is_empty()) {
-            if end == "gone" {
+            if r.random_bool(0.7) {
+                left = history.given.left;
+                survived += 1;
+                if end != "gone" {
+                    let login: Vec<_> = NAMES
+                        .into_iter()
+                        .zip(pairs[i].base.clone())
+                        .zip(pairs[i].login)
+                        .filter_map(|(given, login)| login.then_some(given))
+                        .collect();
+                    let login: Vec<_> = login.iter().map(|(n, v)| (*n, v.as_str())).collect();
+                    let old = pairs.remove(i);
+                    leave(old.proxied, Leave::Terminate).await;
+                    leave(old.reference.direct, Leave::Terminate).await;
+                    pairs.insert(i, Pair::open(&env, &login).await);
+                }
+                differs = false;
+            } else if end == "gone" {
                 plain.query("discard all").await;
             } else {
                 differs = true;
@@ -2775,6 +3008,7 @@ async fn random_transactions_leave_every_client_its_own() {
             break;
         }
     }
+    println!("seed {seed}: what a function left survived {survived} of {rounds} rounds");
     println!("seed {seed}, {rounds} rounds, accepted differences: {tally:#?}");
     assert!(wrong.is_empty(), "seed {seed}, {}: {wrong:#?}", wrong.len());
 }

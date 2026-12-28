@@ -110,7 +110,7 @@ pub(crate) fn settings_answer(
     rows: Vec<Vec<Option<Bytes>>>,
     startup: &params::ParamState,
 ) -> Option<params::ParamState> {
-    params::answer(names, rows, startup).ok()
+    params::answer_of_the_server(names, rows, startup)
 }
 
 /// What a session keeps of the statements of a transaction that stays open.

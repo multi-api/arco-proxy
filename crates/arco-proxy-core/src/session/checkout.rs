@@ -207,6 +207,10 @@ where
         let usable = self.ask_params().await;
         self.params.tell_restored(&mut self.out);
         if !usable {
+            let counters = self.pool.counters();
+            self.shared
+                .events
+                .server_lost(counters, "settings_unanswered");
             self.drop_connection();
         }
         Ok(())

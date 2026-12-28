@@ -87,33 +87,104 @@ impl ParamState {
 }
 
 /// Names of the tracked SETs and RESETs bound or sent since the client was last outside a transaction: at most
-/// [`MAX_PARAMS`] names of [`MAX_PARAM_BYTES`] in all.
+/// [`MAX_PARAMS`] names of [`MAX_PARAM_BYTES`] in all. And the values they give, within the same bounds of their own.
 #[derive(Default)]
 pub(super) struct Touched {
-    pub(super) names: BTreeSet<String>,
+    pub(super) names: BTreeMap<String, Given>,
     pub(super) bytes: usize,
     /// There were more: none is kept.
     pub(super) over: bool,
+    /// A `RESET ALL` or `DISCARD ALL` was among them.
+    pub(super) all: bool,
+    pub(super) values: usize,
+    pub(super) value_bytes: usize,
+    /// There were more values: none is kept, but the names are.
+    pub(super) values_over: bool,
+}
+
+/// What the statements of a transaction give one parameter.
+#[derive(Default)]
+pub(super) struct Given {
+    /// The texts of the `SET`s.
+    pub(super) values: BTreeSet<String>,
+    pub(super) reset: bool,
+    /// The last one was a `RESET`.
+    reset_last: bool,
 }
 
 impl Touched {
-    /// Keeps the name `s` sets or resets. `RESET ALL` has none: what it changes is in the client's record.
+    /// Keeps the name `s` sets or resets, and the value. `RESET ALL` has no name: what it changes is in the client's
+    /// record.
     pub(super) fn add(&mut self, s: &SetStmt) {
+        if *s == SetStmt::ResetAll {
+            self.reset_all();
+        }
         let (SetStmt::Set { name, .. } | SetStmt::Reset { name }) = s else {
             return;
         };
-        if self.over || self.names.contains(name) {
+        self.add_name(name);
+        let Some(given) = self.names.get_mut(name) else {
+            return;
+        };
+        match s {
+            SetStmt::Set { value, .. } => {
+                given.reset_last = false;
+                if self.values_over || given.values.contains(value) {
+                    return;
+                }
+                self.values += 1;
+                self.value_bytes += value.len();
+                if self.values > MAX_PARAMS || self.value_bytes > MAX_PARAM_BYTES {
+                    self.values_over = true;
+                    self.names.values_mut().for_each(|g| g.values.clear());
+                    return;
+                }
+                given.values.insert(value.clone());
+            }
+            _ => (given.reset, given.reset_last) = (true, true),
+        }
+    }
+
+    pub(super) fn reset_all(&mut self) {
+        self.all = true;
+        self.names.values_mut().for_each(|g| g.reset_last = true);
+    }
+
+    /// Whether the statements may have changed `name`.
+    pub(super) fn touches(&self, name: &str) -> bool {
+        self.all || self.names.contains_key(name)
+    }
+
+    /// Whether the last of them that did was a `RESET`.
+    pub(super) fn reset_last(&self, name: &str) -> bool {
+        self.names.get(name).map_or(self.all, |g| g.reset_last)
+    }
+
+    /// One of the values they give `name`.
+    pub(super) fn value_that(&self, name: &str, is: impl Fn(&str) -> bool) -> Option<&str> {
+        let mut values = self.names.get(name)?.values.iter();
+        values.find(|v| is(v)).map(String::as_str)
+    }
+
+    /// Whether a `RESET` of `name` was among the statements.
+    pub(super) fn resets(&self, name: &str) -> bool {
+        self.all || self.names.get(name).is_some_and(|g| g.reset)
+    }
+
+    fn add_name(&mut self, name: &str) {
+        if self.over || self.names.contains_key(name) {
             return;
         }
         if self.names.len() >= MAX_PARAMS || self.bytes + name.len() > MAX_PARAM_BYTES {
             *self = Self {
                 over: true,
+                all: self.all,
                 ..Self::default()
             };
             return;
         }
         self.bytes += name.len();
-        self.names.insert(name.clone());
+        self.names.insert(name.to_string(), Given::default());
     }
 }
 

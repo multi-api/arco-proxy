@@ -128,6 +128,10 @@ impl Zone {
                     source.map(String::from),
                     value.map(|v| v.len().to_string()),
                     value.map(hex),
+                    source.map(|_| "string".into()),
+                    None,
+                    None,
+                    source.map(|s| if s == "default" { "t" } else { "f" }.into()),
                 ]
             })
             .collect()
@@ -400,6 +404,8 @@ async fn a_question_that_fails_goes_back_to_the_record_before() {
             let replay = format!("SET timezone = '{zone}'");
             assert_eq!(log[from..].contains(&replay), before.is_some());
             assert_eq!(connections(&shared), 1);
+            let lost = pool_now(&shared).server_lost_total;
+            assert_eq!(lost, u64::from(!kept), "{answer:?}");
         }
     }
 }

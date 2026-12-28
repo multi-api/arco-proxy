@@ -6,8 +6,10 @@ use std::fmt;
 
 use bytes::Bytes;
 
+use super::own::Said;
 use super::startup::startup_literal;
-use super::{MAX_PARAM_BYTES, MAX_PARAMS, ParamState, SetStmt};
+use super::state::Touched;
+use super::{MAX_PARAM_BYTES, MAX_PARAMS, ParamState};
 
 /// PostgreSQL cuts every identifier in the text of a statement to this length.
 const MAX_IDENTIFIER: usize = 63;
@@ -19,21 +21,25 @@ const ENCODING: &str = "server_encoding";
 /// record.
 ///
 /// - the values: [`MAX_PARAM_BYTES`] (64 KiB) in all, two digits for each byte: 131,072;
-/// - for each of [`MAX_PARAMS`] (256) names and for [`ENCODING`], what `rows` charges for a row of four columns
-///   (24 + 4 * 32 = 152 on a 64-bit machine), an index of up to 3 digits, a source of up to 20 bytes (`environment
-///   variable`) and a length of up to 5 digits: 180 * 257 = 46,260;
+/// - for each of [`MAX_PARAMS`] (256) names and for [`ENCODING`], what `rows` charges for a row of [`COLUMNS`]
+///   (24 + 8 * 32 = 280 on a 64-bit machine) and [`SHORT_COLUMNS`] (72): 352 * 257 = 90,464;
 /// - the name of the encoding, of up to 63 bytes: 126.
 ///
-/// 177,458 bytes in all.
+/// 221,662 bytes in all.
 pub(crate) const MAX_ANSWER_BYTES: usize = 2 * MAX_PARAM_BYTES
     + (MAX_PARAMS + 1)
-        * (size_of::<Vec<Option<Bytes>>>() + 4 * size_of::<Option<Bytes>>() + 3 + 20 + 5)
+        * (size_of::<Vec<Option<Bytes>>>() + COLUMNS * size_of::<Option<Bytes>>() + SHORT_COLUMNS)
     + 2 * 63;
 
+const COLUMNS: usize = 8;
+
+/// The most that the columns but the value take: an index of 3 digits, a source of 20 bytes (`environment variable`), a
+/// length of 5 digits, a type of 7 bytes, a unit of 4, a number of 32 and a boolean.
+const SHORT_COLUMNS: usize = 3 + 20 + 5 + 7 + 4 + 32 + 1;
+
 /// What a row of an answer takes in a message besides the hex of the value: the length word (4), the number of columns
-/// (2), the length of each of the four (16), an index of up to 3 digits, a source of up to 20 bytes and a length of up to 5
-/// digits.
-const ROW_REST: usize = 4 + 2 + 16 + 3 + 20 + 5;
+/// (2), the length of each (4) and the other columns.
+const ROW_REST: usize = 4 + 2 + 4 * COLUMNS + SHORT_COLUMNS;
 
 /// Settings that have a value, are not in `pg_settings` and accept no other value, if any: two of older versions, and one
 /// that says who the user is. There is nothing to carry.
@@ -71,6 +77,9 @@ impl fmt::Display for Unanswered {
 /// The third column is the length of the value, and one too long for a record is not sent: the proxy would have to hold it
 /// all before it could refuse it. Neither is one whose row would be longer than `max_message`, the longest message the
 /// proxy takes from the server: that would cost the connection.
+///
+/// The last four are what it takes to recognise a value of the client's in the server's spelling ([`Said::is`]) and the
+/// one that `RESET` gives. After a `SET LOCAL` the server calls that one a value of the session.
 pub(crate) fn question(names: &BTreeSet<String>, max_message: usize) -> Option<String> {
     let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'.';
     if names.is_empty() || !names.iter().all(|n| !n.is_empty() && n.bytes().all(plain)) {
@@ -88,7 +97,11 @@ pub(crate) fn question(names: &BTreeSet<String>, max_message: usize) -> Option<S
     Some(format!(
         "SELECT v.i, s.source, pg_catalog.octet_length({VALUE}), \
          CASE WHEN pg_catalog.octet_length({VALUE}) OPERATOR(pg_catalog.>) {longest} THEN NULL \
-         ELSE pg_catalog.encode(pg_catalog.convert_to({VALUE}, 'UTF8'), 'hex') END \
+         ELSE pg_catalog.encode(pg_catalog.convert_to({VALUE}, 'UTF8'), 'hex') END, \
+         s.vartype, s.unit, \
+         CASE WHEN s.vartype OPERATOR(pg_catalog.=) 'integer' OR s.vartype OPERATOR(pg_catalog.=) 'real' \
+         THEN s.setting END, \
+         s.setting OPERATOR(pg_catalog.=) s.reset_val \
          FROM (VALUES {}) AS v(i, n) \
          LEFT JOIN pg_catalog.pg_settings AS s \
          ON pg_catalog.lower(s.name COLLATE pg_catalog.\"C\") OPERATOR(pg_catalog.=) v.n",
@@ -105,8 +118,23 @@ fn as_the_server_cuts(name: &str) -> String {
     parts.join(".")
 }
 
-/// What the client's record becomes: of `names`, what the session set, else the login value, else nothing. `rows` is
-/// what the server answered to [`question`] of the same names.
+/// What the proxy knows of a client's settings at the end of a transaction in doubt.
+pub(crate) struct Known<'a> {
+    pub(super) startup: &'a ParamState,
+    /// The record before the transaction, and what the proxy itself made of it since.
+    pub(super) before: &'a ParamState,
+    pub(super) tracked: &'a ParamState,
+    pub(super) touched: &'a Touched,
+    /// Whether PostgreSQL reports the parameter.
+    pub(super) reported: &'a dyn Fn(&str) -> bool,
+}
+
+/// What the client's record becomes by `rows`, the server's answer to [`question`] of `names`.
+///
+/// Of a parameter that PostgreSQL reports, what the session has is the client's: a connection on which such a value is not
+/// the one of its record is never handed out. Of any other a function of the client before may have left a value on
+/// the connection without a word, so there the answer is evidence only: it decides which of the client's own values is in
+/// force ([`own_value`]), and never brings one into the record.
 ///
 /// The server is the client's own, so nothing is taken for granted: anything but one well-formed row for each name is
 /// no answer. Neither is what could not be replayed, or not be replayed as it is: a rejected replay ends the client's
@@ -114,44 +142,120 @@ fn as_the_server_cuts(name: &str) -> String {
 pub(crate) fn answer(
     names: &BTreeSet<String>,
     rows: Vec<Vec<Option<Bytes>>>,
-    startup: &ParamState,
+    known: &Known<'_>,
 ) -> Result<ParamState, Unanswered> {
     let mut said = in_order(rows, names.len() + 1)?;
     let encoding = said.pop().and_then(|s| s.value).ok_or(Unanswered)?;
-    let mut record = ParamState::default();
-    for (name, Said { source, value }) in names.iter().zip(said) {
-        // Such a database takes any bytes in a value, but no escape for them (see `e_literal`).
-        if encoding == "SQL_ASCII" && value.as_ref().is_some_and(|v| !v.is_ascii()) {
-            return Err(Unanswered);
-        }
-        let set = |value: &str| startup_literal(name, value).ok_or(Unanswered);
-        let value = match (source.as_deref(), value) {
-            (Some(b"session"), Some(value)) => Some(set(&value)?),
-            (Some(b"session"), None) => return Err(Unanswered),
+    // What the transaction did not touch stays.
+    let mut record = known.tracked.clone();
+    for (name, said) in names.iter().zip(said) {
+        let value = if FIXED.contains(&name.as_str()) && said.source.is_none() {
             // The `SET` of it that failed is asked about too.
-            (None, _) if FIXED.contains(&name.as_str()) => None,
-            // A custom name, which the catalogue does not list. Where its value comes from is not known: it may be a
-            // default of the role. So an empty one is recorded too, since it may hide such a default.
-            (None, Some(value)) if name.contains('.') => Some(set(&value)?),
+            None
+        } else if said.source.is_none() && !name.contains('.') && said.value.is_some() {
             // It has a value, but under another name: `sort_mem` is `work_mem`.
-            (None, Some(_)) => return Err(Unanswered),
-            (None, None) => None,
-            (Some(_), _) => startup.get(name).map(str::to_string),
+            return Err(Unanswered);
+        } else if (known.reported)(name) {
+            // Such a database takes any bytes in a value, but no escape for them (see `e_literal`).
+            if encoding == "SQL_ASCII" && said.value.as_ref().is_some_and(|v| !v.is_ascii()) {
+                return Err(Unanswered);
+            }
+            session_value(name, &said, known)?
+        } else {
+            own_value(name, &said, known).map(str::to_string)
         };
-        if let Some(value) = value {
-            record.apply(&SetStmt::Set {
-                name: name.clone(),
-                value,
-            });
-        }
+        match value {
+            Some(value) => record.0.insert(name.clone(), value),
+            None => record.0.remove(name),
+        };
     }
     record.within_limits().then_some(record).ok_or(Unanswered)
 }
 
-/// What the server said of one setting.
-struct Said {
-    source: Option<Bytes>,
-    value: Option<String>,
+/// [`answer`] where all the names are of parameters that PostgreSQL reports: what the server says is what counts.
+pub(crate) fn answer_of_the_server(
+    names: &BTreeSet<String>,
+    rows: Vec<Vec<Option<Bytes>>>,
+    startup: &ParamState,
+) -> Option<ParamState> {
+    let known = Known {
+        startup,
+        before: startup,
+        tracked: &ParamState::default(),
+        touched: &Touched::default(),
+        reported: &|_| true,
+    };
+    answer(names, rows, &known).ok()
+}
+
+/// The value of a reported parameter, whoever gave it.
+fn session_value(name: &str, said: &Said, known: &Known<'_>) -> Result<Option<String>, Unanswered> {
+    if said.too_long {
+        return Err(Unanswered);
+    }
+    let startup = known.startup.get(name).map(str::to_string);
+    let set = |value: &str| startup_literal(name, value).map(Some).ok_or(Unanswered);
+    match (said.source.as_deref(), &said.value) {
+        (Some("session"), Some(_)) if known.is_reset(name, said) => Ok(startup),
+        (Some("session"), Some(value)) => set(value),
+        (Some("session"), None) => Err(Unanswered),
+        // A custom name, which the catalogue does not list.
+        (None, Some(value)) => set(value),
+        (None, None) => Ok(None),
+        (Some(_), _) => Ok(startup),
+    }
+}
+
+/// The value of a parameter that is not reported: the client's own, in its own text, that the server's answer shows to
+/// be in force. If it shows none, it is that of another client, or of a function, and what the proxy made of the
+/// statements stands.
+fn own_value<'a>(name: &str, said: &Said, known: &Known<'a>) -> Option<&'a str> {
+    let (startup, before) = (known.startup.get(name), known.before.get(name));
+    let tracked = known.tracked.get(name);
+    if !known.touched.touches(name) {
+        return before;
+    }
+    if said.source.as_deref().is_some_and(|s| s != "session") {
+        // Nothing has been set, or not any more.
+        return if known.touched.resets(name) {
+            startup
+        } else {
+            tracked.filter(|_| before.is_some())
+        };
+    }
+    if known.is_reset(name, said) {
+        return startup;
+    }
+    let is = |literal: &&str| said.is(name, literal);
+    // Of two that are the same to the server, the later one.
+    let own = tracked.filter(is).or(before.filter(is));
+    if let Some(value) = own.or_else(|| known.touched.value_that(name, |v| said.is(name, v))) {
+        return Some(value);
+    }
+    // The first `SET` of a custom name leaves it empty when it is undone.
+    tracked.filter(|_| before.is_some() || !said.is_empty_custom())
+}
+
+impl Known<'_> {
+    /// Whether the value said is there because of a `RESET`, although the server does not say so: it calls it a value of
+    /// the session if a `SET LOCAL` came after the `RESET`, and does not list a custom name, which is empty then. A `SET`
+    /// of that very value looks the same. If there was one, it is taken for the reason; for a custom name, the later of the
+    /// two.
+    fn is_reset(&self, name: &str, said: &Said) -> bool {
+        let empty = said.is_empty_custom();
+        if !(said.as_reset || empty) || !self.touched.resets(name) {
+            return false;
+        }
+        let tracked = self.tracked.get(name);
+        if tracked != self.startup.get(name) && tracked.is_some_and(|v| said.is(name, v)) {
+            return false;
+        }
+        (empty && self.touched.reset_last(name))
+            || self
+                .touched
+                .value_that(name, |v| said.is(name, v))
+                .is_none()
+    }
 }
 
 /// The `count` rows of an answer, each in the place it names.
@@ -161,22 +265,32 @@ fn in_order(rows: Vec<Vec<Option<Bytes>>>, count: usize) -> Result<Vec<Said>, Un
     }
     let mut said: Vec<Option<Said>> = (0..count).map(|_| None).collect();
     for row in rows {
-        let [Some(i), source, length, value] = &row[..] else {
+        let [Some(i), source, length, value, kind, unit, number, as_reset] = &row[..] else {
             return Err(Unanswered);
         };
         let i: Option<usize> = std::str::from_utf8(i).ok().and_then(|i| i.parse().ok());
         let place = i.and_then(|i| said.get_mut(i)).ok_or(Unanswered)?;
-        // A length without a value: it was too long to be sent.
-        if place.is_some() || length.is_some() != value.is_some() {
+        if place.is_some() || (value.is_some() && length.is_none()) {
             return Err(Unanswered);
         }
         let value = match value {
             Some(hex) => Some(text(hex).ok_or(Unanswered)?),
             None => None,
         };
+        let word = |column: &Option<Bytes>| match column {
+            Some(b) => String::from_utf8(b.to_vec())
+                .map(Some)
+                .map_err(|_| Unanswered),
+            None => Ok(None),
+        };
         *place = Some(Said {
-            source: source.clone(),
+            source: word(source)?,
+            too_long: length.is_some() && value.is_none(),
             value,
+            kind: word(kind)?,
+            unit: word(unit)?,
+            number: word(number)?,
+            as_reset: as_reset.as_deref() == Some(b"t"),
         });
     }
     // As many rows as places, no two in the same one: none is empty.
@@ -222,6 +336,10 @@ mod tests {
             source.map(text),
             value.map(|v| text(&v.len().to_string())),
             value.map(|v| text(&hex(v))),
+            None,
+            None,
+            None,
+            None,
         ]
     }
 
@@ -233,7 +351,7 @@ mod tests {
         login: &ParamState,
     ) -> Result<ParamState, Unanswered> {
         rows.push(row(names.len(), Some("default"), Some(encoding)));
-        super::answer(names, rows, login)
+        answer_of_the_server(names, rows, login).ok_or(Unanswered)
     }
 
     fn answer(
@@ -264,10 +382,10 @@ mod tests {
         let app = names(&["app.a"]);
         let of = |max| super::question(&app, max).unwrap();
         let limit = |n: usize| format!("OPERATOR(pg_catalog.>) {n} THEN NULL");
-        // The least that `max_server_message` can be: 50 + 2 * 32,743 = 65,536.
-        assert!(of(65_536).contains(&limit(32_743)));
-        assert!(of(131_122).contains(&limit(MAX_PARAM_BYTES)));
-        assert!(of(131_121).contains(&limit(MAX_PARAM_BYTES - 1)));
+        // The least that `max_server_message` can be: 110 + 2 * 32,713 = 65,536.
+        assert!(of(65_536).contains(&limit(32_713)));
+        assert!(of(131_182).contains(&limit(MAX_PARAM_BYTES)));
+        assert!(of(131_181).contains(&limit(MAX_PARAM_BYTES - 1)));
     }
 
     #[test]
@@ -280,7 +398,11 @@ mod tests {
                  CASE WHEN pg_catalog.octet_length(pg_catalog.current_setting(v.n, true)) \
                  OPERATOR(pg_catalog.>) 65536 THEN NULL \
                  ELSE pg_catalog.encode(pg_catalog.convert_to(\
-                 pg_catalog.current_setting(v.n, true), 'UTF8'), 'hex') END \
+                 pg_catalog.current_setting(v.n, true), 'UTF8'), 'hex') END, \
+                 s.vartype, s.unit, \
+                 CASE WHEN s.vartype OPERATOR(pg_catalog.=) 'integer' \
+                 OR s.vartype OPERATOR(pg_catalog.=) 'real' THEN s.setting END, \
+                 s.setting OPERATOR(pg_catalog.=) s.reset_val \
                  FROM (VALUES (0, 'app.tenant'), (1, 'timezone'), (2, 'server_encoding')) AS v(i, n) \
                  LEFT JOIN pg_catalog.pg_settings AS s \
                  ON pg_catalog.lower(s.name COLLATE pg_catalog.\"C\") OPERATOR(pg_catalog.=) v.n"
@@ -414,7 +536,7 @@ mod tests {
     fn without_the_encoding_there_is_no_answer() {
         let none = ParamState::default();
         let app = names(&["app.a"]);
-        let of = |rows| super::answer(&app, rows, &none);
+        let of = |rows| answer_of_the_server(&app, rows, &none).ok_or(Unanswered);
         let a = row(0, None, Some("1"));
         assert!(of(vec![row(1, None, Some("UTF8")), a.clone()]).is_ok());
         assert!(of(vec![a.clone()]).is_err());
@@ -448,7 +570,7 @@ mod tests {
             bad[0] = i.map(Bytes::from);
             assert!(of(vec![a.clone(), bad]).is_err(), "{i:?}");
         }
-        for columns in [0, 3, 5] {
+        for columns in [0, 4, 7, 9] {
             let mut bad = b.clone();
             bad.resize(columns, None);
             assert!(of(vec![a.clone(), bad]).is_err(), "{columns} columns");
@@ -464,6 +586,10 @@ mod tests {
                 source.map(Bytes::from),
                 Some(Bytes::from("1")),
                 Some(Bytes::from(value)),
+                None,
+                None,
+                None,
+                None,
             ];
             answer(&names(&[name]), vec![row], &none)
         };
@@ -515,5 +641,244 @@ mod tests {
         let e = one("app.sesame", Some("session"), None, &ParamState::default()).unwrap_err();
         assert_eq!(format!("{e:?}"), "Unanswered");
         assert!(!e.to_string().contains("sesame"));
+    }
+
+    /// What the client has of `name`, in one case of the rule for a parameter that is not reported.
+    struct Case<'a> {
+        name: &'a str,
+        login: Option<&'a str>,
+        before: Option<&'a str>,
+        /// What the proxy made of the statements.
+        tracked: Option<&'a str>,
+        statements: &'a [&'a str],
+    }
+
+    impl Case<'_> {
+        fn is(&self, row: Vec<Option<Bytes>>, want: Option<&str>) {
+            let record =
+                |v: Option<&str>| v.map_or_else(ParamState::default, |v| state(&[(self.name, v)]));
+            let mut touched = Touched::default();
+            for sql in self.statements {
+                touched.add(&super::super::classify(sql).unwrap());
+            }
+            let known = Known {
+                startup: &record(self.login),
+                before: &record(self.before),
+                tracked: &record(self.tracked),
+                touched: &touched,
+                reported: &|_| false,
+            };
+            let rows = vec![row, self::row(1, Some("default"), Some("UTF8"))];
+            let got = super::answer(&names(&[self.name]), rows, &known).unwrap();
+            assert_eq!(got.get(self.name), want, "{:?}", self.statements);
+        }
+    }
+
+    fn custom(value: Option<&str>) -> Vec<Option<Bytes>> {
+        row(0, None, value)
+    }
+
+    fn timeout(source: &str, shown: &str, ms: &'static str, as_reset: bool) -> Vec<Option<Bytes>> {
+        let mut row = row(0, Some(source), Some(shown));
+        row[4] = Some("integer".into());
+        row[5] = Some("ms".into());
+        row[6] = Some(ms.into());
+        row[7] = Some(if as_reset { "t" } else { "f" }.into());
+        row
+    }
+
+    const TENANT: Case<'_> = Case {
+        name: "app.tenant",
+        login: None,
+        before: None,
+        tracked: None,
+        statements: &["set app.tenant = 'B'"],
+    };
+
+    #[test]
+    fn a_value_that_is_none_of_the_client_is_never_taken() {
+        // One that another client left, with a `SET` undone, and with one that counts.
+        TENANT.is(custom(Some("A")), None);
+        Case {
+            tracked: Some("'B'"),
+            ..TENANT
+        }
+        .is(custom(Some("A")), Some("'B'"));
+        let before = Case {
+            before: Some("'old'"),
+            tracked: Some("'old'"),
+            ..TENANT
+        };
+        before.is(custom(Some("A")), Some("'old'"));
+        // Not named: whatever is said, it is as before.
+        let untouched = Case {
+            statements: &["set app.other = 'B'"],
+            ..before
+        };
+        for value in [Some("A"), Some(""), None] {
+            untouched.is(custom(value), Some("'old'"));
+        }
+        Case {
+            statements: &[],
+            ..TENANT
+        }
+        .is(custom(Some("A")), None);
+        // Nor after a RESET, of it or of all.
+        for sql in ["reset app.tenant", "reset all"] {
+            let reset = Case {
+                statements: &[sql],
+                login: Some("E'login'"),
+                tracked: Some("E'login'"),
+                ..TENANT
+            };
+            reset.is(custom(Some("A")), Some("E'login'"));
+            Case {
+                login: None,
+                tracked: None,
+                ..reset
+            }
+            .is(custom(Some("A")), None);
+        }
+        // Too long to be sent.
+        let mut long = custom(Some("A"));
+        long[3] = None;
+        before.is(long, Some("'old'"));
+        let lock = Case {
+            name: "lock_timeout",
+            statements: &["set lock_timeout = 222"],
+            ..TENANT
+        };
+        lock.is(timeout("session", "111ms", "111", false), None);
+    }
+
+    #[test]
+    fn the_answer_tells_which_of_the_values_of_the_client_is_in_force() {
+        let two = Case {
+            before: Some("'old'"),
+            tracked: Some("'old'"),
+            statements: &["set app.tenant = 'a'", "set app.tenant = 'b'"],
+            ..TENANT
+        };
+        two.is(custom(Some("a")), Some("'a'"));
+        two.is(custom(Some("b")), Some("'b'"));
+        two.is(custom(Some("old")), Some("'old'"));
+        two.is(custom(Some("B")), Some("'old'"));
+        // In the client's own spelling.
+        let lock = Case {
+            name: "lock_timeout",
+            statements: &["set lock_timeout = '7s'"],
+            ..TENANT
+        };
+        lock.is(timeout("session", "7s", "7000", false), Some("'7s'"));
+        Case {
+            statements: &["set lock_timeout = 7000"],
+            ..lock
+        }
+        .is(timeout("session", "7s", "7000", false), Some("7000"));
+        // Nothing is set.
+        lock.is(timeout("default", "0", "0", true), None);
+        Case {
+            login: Some("1"),
+            before: Some("1"),
+            tracked: Some("1"),
+            ..lock
+        }
+        .is(timeout("default", "0", "0", true), Some("1"));
+        // It is no more than a rollback leaves.
+        TENANT.is(custom(Some("")), None);
+        TENANT.is(custom(None), None);
+        Case {
+            statements: &["set app.tenant = ''"],
+            tracked: Some("''"),
+            before: Some("'x'"),
+            ..TENANT
+        }
+        .is(custom(Some("")), Some("''"));
+    }
+
+    #[test]
+    fn a_reset_gives_the_login_value() {
+        for login in [None, Some("E'login'")] {
+            for before in [login, Some("'old'")] {
+                // Whether the proxy could follow it or not.
+                for tracked in [login, before] {
+                    let case = Case {
+                        login,
+                        before,
+                        tracked,
+                        statements: &["reset app.tenant"],
+                        ..TENANT
+                    };
+                    case.is(custom(Some("")), login);
+                    case.is(
+                        custom(Some("old")),
+                        if before == Some("'old'") {
+                            before
+                        } else {
+                            tracked
+                        },
+                    );
+                    Case {
+                        statements: &["reset all"],
+                        ..case
+                    }
+                    .is(custom(Some("")), login);
+                }
+            }
+        }
+        // Also where the server calls the default a value of the session.
+        let lock = Case {
+            name: "lock_timeout",
+            login: Some("111"),
+            before: Some("222"),
+            tracked: Some("222"),
+            statements: &["reset lock_timeout"],
+        };
+        for source in ["default", "session"] {
+            lock.is(timeout(source, "0", "0", true), Some("111"));
+        }
+        lock.is(timeout("session", "222ms", "222", false), Some("222"));
+        lock.is(timeout("session", "333ms", "333", false), Some("222"));
+    }
+
+    /// `RESET` and then `SET LOCAL`, of a parameter that is reported.
+    #[test]
+    fn a_reported_default_after_a_reset_is_the_login_value() {
+        let login = state(&[("timezone", "E'Asia/Tokyo'")]);
+        let mut touched = Touched::default();
+        let mut row = row(0, Some("session"), Some("UTC"));
+        row[7] = Some("t".into());
+        let mut of = |sql: &str, tracked: &ParamState| {
+            touched.add(&super::super::classify(sql).unwrap());
+            let known = Known {
+                startup: &login,
+                before: &login,
+                tracked,
+                touched: &touched,
+                reported: &|_| true,
+            };
+            let rows = vec![row.clone(), self::row(1, Some("default"), Some("UTF8"))];
+            super::answer(&names(&["timezone"]), rows, &known).unwrap()
+        };
+        let utc = state(&[("timezone", "E'UTC'")]);
+        assert_eq!(of("set x.a = 1", &login), utc, "no RESET");
+        assert_eq!(of("reset timezone", &login), login);
+        assert_eq!(of("reset timezone", &utc), utc, "a SET came last");
+        assert_eq!(of("set timezone = 'UTC'", &login), utc, "it gives the same");
+    }
+
+    /// `RESET` of a custom name leaves it empty, and so does a `SET` to nothing.
+    #[test]
+    fn of_two_that_look_the_same_the_later_counts() {
+        let of = |statements| Case {
+            login: Some("E'login'"),
+            before: Some("E'login'"),
+            tracked: Some("E'login'"),
+            statements,
+            ..TENANT
+        };
+        of(&["set app.tenant = ''", "reset app.tenant"]).is(custom(Some("")), Some("E'login'"));
+        of(&["set app.tenant = ''", "reset all"]).is(custom(Some("")), Some("E'login'"));
+        of(&["reset app.tenant", "set app.tenant = ''"]).is(custom(Some("")), Some("''"));
     }
 }
