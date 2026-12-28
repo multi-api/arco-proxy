@@ -29,6 +29,10 @@ const LOGIN_KEYS: usize = 256;
 /// Longest server message logged.
 const MAX_SERVER_TEXT: usize = 512;
 
+/// Failed connects counted together: the pool, the reason and the operating system's error number, if any. Bounded:
+/// pools and reasons are fixed, and the numbers are the system's few.
+type ConnectKey = (PoolKey, &'static str, Option<i32>);
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct LoginKey {
     database: String,
@@ -44,7 +48,7 @@ pub(super) struct Events {
     refused: Throttle<Refusal>,
     startup_timeout: Throttle<()>,
     memory: Throttle<()>,
-    connect_failed: Throttle<(PoolKey, &'static str)>,
+    connect_failed: Throttle<ConnectKey>,
     wait_timeout: Throttle<PoolKey>,
     server_lost: Throttle<(PoolKey, &'static str)>,
     accept_failed: Throttle<Cause>,
@@ -242,12 +246,43 @@ fn connect_fields<'a>(
         ServerError::Fatal { sqlstate } if is_sqlstate(sqlstate) => {
             fields.push(("sqlstate", Value::Str(sqlstate)));
         }
-        // A failed lookup has nothing to add to its reason: its text is the system's.
-        ServerError::Resolve(_)
-        | ServerError::Fatal { .. }
-        | ServerError::Tls(_)
-        | ServerError::Timeout => {}
+        // The text of a failed lookup is the system's. Its number, if it has one (`EAI_SYSTEM`), says that the lookup
+        // failed for a local cause, such as no descriptor left, rather than at DNS.
+        ServerError::Resolve(_) => {
+            fields.extend(errno(e).map(|n| ("errno", Value::I64(n.into()))));
+        }
+        ServerError::Fatal { .. } | ServerError::Tls(_) | ServerError::Timeout => {}
     }
+    fields
+}
+
+/// The operating system's number of a failed lookup or connect.
+fn errno(e: &ServerError) -> Option<i32> {
+    match e {
+        ServerError::Resolve(e) | ServerError::Connect(e) => e.raw_os_error(),
+        _ => None,
+    }
+}
+
+fn connect_key(pool: &PoolKey, e: &ServerError) -> ConnectKey {
+    (pool.clone(), connect_reason(e), errno(e))
+}
+
+/// The fields of the line that sums up failed connects held back by the rate limit.
+fn held_connect_fields<'a>(
+    pool: &'a PoolKey,
+    reason: &'a str,
+    errno: Option<i32>,
+    count: u64,
+) -> Vec<(&'static str, Value<'a>)> {
+    let [database, user] = pool_fields(pool);
+    let mut fields = vec![
+        database,
+        user,
+        ("reason", Value::Str(reason)),
+        ("count", Value::U64(count)),
+    ];
+    fields.extend(errno.map(|n| ("errno", Value::I64(n.into()))));
     fields
 }
 
@@ -330,8 +365,7 @@ impl Events {
     pub(super) fn connect_failed(&self, pool: &stats::Pool, upstream: &str, e: &ServerError) {
         pool.server_connect_errors.inc();
         let pool = &pool.key;
-        let reason = connect_reason(e);
-        let Some((_, count)) = self.connect_failed.hit((pool.clone(), reason)) else {
+        let Some((_, count)) = self.connect_failed.hit(connect_key(pool, e)) else {
             return;
         };
         let mut kind = String::new();
@@ -438,15 +472,10 @@ impl Events {
             }
         }
         for (key, count) in self.connect_failed.drain(all) {
-            if let Some((pool, reason)) = key {
-                // The cause of each was in the line that opened the window.
-                let [database, user] = pool_fields(&pool);
-                let fields = [
-                    database,
-                    user,
-                    ("reason", Value::Str(reason)),
-                    ("count", Value::U64(count)),
-                ];
+            if let Some((pool, reason, errno)) = key {
+                // The line that opened the window had this reason and errno. Its other fields (`kind`, `sqlstate`,
+                // `message`, `detail`) need not be those of every failure counted here, so none is repeated.
+                let fields = held_connect_fields(&pool, reason, errno, count);
                 log::event(Level::Error, "server_connect_failed", &fields);
             }
         }
@@ -491,6 +520,39 @@ mod tests {
             &accept_fields((buffers.kind(), buffers.raw_os_error()), 1, &mut kind),
         );
         assert!(line.contains("\"errno\":105"), "{line}");
+    }
+
+    /// A lookup that fails for want of a descriptor is not a failure of DNS, and the log must show it.
+    #[test]
+    fn a_failed_lookup_keeps_its_errno() {
+        let line = connect_line(&ServerError::Resolve(io::Error::from_raw_os_error(24)));
+        assert!(line.contains("\"reason\":\"resolve\""), "{line}");
+        assert!(line.contains("\"errno\":24"), "{line}");
+    }
+
+    /// Failures with different numbers are not counted under one another, and each summary says which it counts.
+    #[test]
+    fn held_connect_failures_are_told_apart_by_errno() {
+        let pool = PoolKey {
+            database: "d".into(),
+            user: "u".into(),
+        };
+        let key = |e: &ServerError| connect_key(&pool, e);
+        let os = |n| ServerError::Connect(io::Error::from_raw_os_error(n));
+        assert!(key(&os(24)) != key(&os(105)));
+        assert!(key(&os(24)) != key(&ServerError::Connect(io::Error::other("x"))));
+        assert!(key(&os(24)) == key(&os(24)));
+        let (pool, reason, errno) = key(&os(105));
+        let line = log::encode(
+            Level::Error,
+            "server_connect_failed",
+            &held_connect_fields(&pool, reason, errno, 3),
+        );
+        assert!(
+            line.contains("\"errno\":105,") || line.contains("\"errno\":105}"),
+            "{line}"
+        );
+        assert!(line.contains("\"count\":3"), "{line}");
     }
 
     #[test]
