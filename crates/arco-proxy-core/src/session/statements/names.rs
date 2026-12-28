@@ -1,0 +1,525 @@
+use super::lexer::{Lexer, Tok, Token, Unterminated};
+#[cfg(doc)]
+use super::maps::StatementId;
+
+/// What a simple query consisting of exactly one `DEALLOCATE` frees.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Deallocate {
+    All,
+    /// The statement name as bytes: folded to lower case (ASCII only, as PostgreSQL does) unless quoted.
+    Name(Vec<u8>),
+}
+
+/// The bytes a `"..."` identifier stands for: without its quotes, `""` as one.
+fn unquoted(text: &[u8]) -> impl Iterator<Item = u8> {
+    let body = &text[1..text.len() - 1];
+    let mut second = false;
+    body.iter().copied().filter(move |&b| {
+        second = b == b'"' && !second;
+        b != b'"' || second
+    })
+}
+
+/// Whether the token names a statement of the proxy. For a `U&"..."` identifier, whose `\XXXX`, `\+XXXXXX` and `\\` stand
+/// for characters, `true` also when the proxy cannot tell what it names (an invalid escape); that a `UESCAPE` clause
+/// may change the escape character is for the caller.
+fn may_be_server_name(token: Token<'_>) -> bool {
+    match token.kind {
+        // One with a doubled quote is none.
+        Tok::Quoted => is_server_name(&token.text[1..token.text.len() - 1]),
+        Tok::Unicode => unicode_name(&token.text[2..]).is_none_or(|n| is_server_name(n.bytes())),
+        _ => false,
+    }
+}
+
+/// The start of a name, as long as it can be one of the proxy's and one byte more.
+#[derive(Default)]
+struct Start {
+    bytes: [u8; SERVER_NAME_LEN + 1],
+    len: usize,
+}
+
+impl Start {
+    fn push(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if let Some(to) = self.bytes.get_mut(self.len) {
+                *to = b;
+                self.len += 1;
+            }
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// The name a `U&"..."` identifier (given from its quote on) stands for, in UTF-8. `None`: an escape is invalid.
+fn unicode_name(quoted: &[u8]) -> Option<Start> {
+    let mut name = Start::default();
+    let mut body = unquoted(quoted);
+    while let Some(b) = body.next() {
+        if b != b'\\' {
+            name.push(&[b]);
+            continue;
+        }
+        let mut digits = [0; 6];
+        let len = match body.next()? {
+            b'\\' => {
+                name.push(b"\\");
+                continue;
+            }
+            b'+' => {
+                for d in &mut digits {
+                    *d = body.next()?;
+                }
+                6
+            }
+            first => {
+                digits[0] = first;
+                for d in &mut digits[1..4] {
+                    *d = body.next()?;
+                }
+                4
+            }
+        };
+        let code = u32::from_str_radix(std::str::from_utf8(&digits[..len]).ok()?, 16).ok()?;
+        name.push(char::from_u32(code)?.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    Some(name)
+}
+
+/// The longest name the proxy takes from SQL text. PostgreSQL cuts identifiers to 63 bytes, so a longer one never names
+/// what the client prepared by protocol under it.
+pub(crate) const MAX_NAME_BYTES: usize = 1024;
+
+/// Recognises `DEALLOCATE [PREPARE] { name | ALL }` with optional trailing semicolons and whitespace, and nothing
+/// else (no comments, no second statement, no name beyond [`MAX_NAME_BYTES`]: those are the server's to answer).
+/// Unquoted names fold to lower case as PostgreSQL does; quoted names keep their case, with `""` for a quote.
+pub fn parse_deallocate(sql: &[u8]) -> Option<Deallocate> {
+    let mut toks = Lexer::new(sql, false);
+    let mut next = || toks.next()?.ok();
+    if !next()?.is("deallocate") {
+        return None;
+    }
+    let mut target = next()?;
+    if target.is("prepare") {
+        target = next()?;
+    }
+    if target.text.len() > MAX_NAME_BYTES {
+        return None;
+    }
+    let what = match target.kind {
+        Tok::Word if target.is("all") => Deallocate::All,
+        Tok::Word if !target.is("prepare") => Deallocate::Name(target.text.to_ascii_lowercase()),
+        Tok::Quoted if target.text.len() > 2 => Deallocate::Name(unquoted(target.text).collect()),
+        _ => return None,
+    };
+    toks.all(|t| t.is_ok_and(|t| t.kind == Tok::Semi))
+        .then_some(what)
+}
+
+/// The length of [`StatementId::server_name`].
+const SERVER_NAME_LEN: usize = 21;
+
+/// Whether `name` has the shape of a statement name the proxy uses on the server, [`StatementId::server_name`].
+pub fn is_server_name(name: &[u8]) -> bool {
+    name.len() == SERVER_NAME_LEN
+        && name.starts_with(b"ARCO_")
+        && name[5..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+/// Whether SQL text `PREPARE`s or `DEALLOCATE`s a statement under a name of the proxy's server-side shape
+/// ([`is_server_name`]), anywhere outside literals and comments: such text could replace or drop a statement other
+/// clients share. Unquoted names fold to lower case, so only a quoted (or `U&"..."`) name can match.
+///
+/// The text is checked both with and without backslash escapes in ordinary literals, since the server's
+/// `standard_conforming_strings` is not known here, and a `U&"..."` name whose escapes the proxy cannot decode
+/// counts as a match. The server rejects text with a literal or comment that does not end; should it be the proxy that
+/// misread it, a name may be hidden in what it took for a literal, so such text counts as a match if it contains `arco_`
+/// in any case. If it ends in the reading without backslash escapes, which is the usual one, only a name of the full shape
+/// counts: `'C:\'` is a common literal, and a table may well be called `arco_users`. In either reading such text counts if
+/// it has a `U&"` and a `PREPARE` or `DEALLOCATE`: the name may be spelled with escapes.
+///
+/// Residual gap: SQL the server builds and runs itself — `EXECUTE` in PL/pgSQL (`DO` blocks, functions), and
+/// statements a function runs through SPI — is not visible here. A statement dropped that way makes the proxy's
+/// cache disagree with the server; the connection is then discarded at the end of its transaction (see
+/// `Replies::poisoned`), and the shared names are unpredictable (keyed by a per-process secret).
+pub fn touches_server_names(sql: &[u8]) -> bool {
+    // Cheap filter: a matching name contains `ARCO_` literally, unless spelled with U& escapes.
+    let plausible = sql.contains(&b'&') || names_server(sql, false);
+    if !plausible {
+        return false;
+    }
+    let hidden = |whole| names_server(sql, whole) || may_name_by_escapes(sql);
+    scan_server_names(sql, false).unwrap_or_else(|_| hidden(false))
+        || scan_server_names(sql, true).unwrap_or_else(|_| hidden(true))
+}
+
+/// Whether the text has a `U&"` and one of the words without which the name after it does no harm, wherever they stand.
+fn may_name_by_escapes(sql: &[u8]) -> bool {
+    let has = |word: &[u8]| {
+        let first = [word[0], word[0].to_ascii_uppercase()];
+        let starts = sql.iter().enumerate().filter(|(_, b)| first.contains(b));
+        starts.into_iter().any(|(at, _)| {
+            sql.get(at..at + word.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(word))
+        })
+    };
+    has(b"u&\"") && (has(b"prepare") || has(b"deallocate"))
+}
+
+/// Whether `arco_` stands anywhere in the text: `whole`, as the start of a name of the proxy.
+fn names_server(sql: &[u8], whole: bool) -> bool {
+    sql.iter().enumerate().any(|(at, b)| {
+        let start = at.wrapping_sub(4);
+        *b == b'_'
+            && if whole {
+                let name = sql.get(start..start.wrapping_add(SERVER_NAME_LEN));
+                name.is_some_and(is_server_name)
+            } else {
+                sql.get(start..at)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"arco"))
+            }
+    })
+}
+
+fn scan_server_names(sql: &[u8], backslash_quotes: bool) -> Result<bool, Unterminated> {
+    // A `UESCAPE` anywhere puts every `U&"..."` name in doubt.
+    let (mut found, mut unicode, mut uescape) = (false, false, false);
+    // The last token but comments was PREPARE or DEALLOCATE (or both: `DEALLOCATE PREPARE`).
+    let mut named_next = false;
+    for token in Lexer::new(sql, backslash_quotes) {
+        let token = token?;
+        if token.kind == Tok::Comment {
+            continue;
+        }
+        if named_next {
+            found |= may_be_server_name(token);
+            unicode |= token.kind == Tok::Unicode;
+        }
+        uescape |= token.is("uescape");
+        named_next = token.is("prepare") || token.is("deallocate");
+    }
+    Ok(found || (unicode && uescape))
+}
+
+/// Whether statement text is one PostgreSQL accepts in an aborted transaction (its `IsTransactionExitStmt`):
+/// `COMMIT`/`END`, `ROLLBACK`/`ABORT` (also `ROLLBACK TO [SAVEPOINT]`), and `PREPARE TRANSACTION`. Not `COMMIT
+/// PREPARED` or `ROLLBACK PREPARED`. Decided by the leading key words, comments skipped. `None` if it begins like one
+/// but does not lex, so the caller cannot tell.
+pub fn is_transaction_exit(sql: &[u8]) -> Option<bool> {
+    let mut toks = Lexer::new(sql, false).filter(|t| !matches!(t, Ok(t) if t.kind == Tok::Comment));
+    let mut next = || toks.next().transpose().ok();
+    let is = |t: &Option<Token<'_>>, words: &[&str]| {
+        t.as_ref().is_some_and(|t| words.iter().any(|w| t.is(w)))
+    };
+    let first = next()?;
+    let exit = if is(&first, &["commit", "end", "rollback", "abort"]) {
+        !is(&next()?, &["prepared"])
+    } else {
+        is(&first, &["prepare"]) && is(&next()?, &["transaction"])
+    };
+    if exit && toks.any(|t| t.is_err()) {
+        return None;
+    }
+    Some(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_deallocate_forms() {
+        use Deallocate::{All, Name};
+        let name = |s: &[u8]| Some(Name(s.to_vec()));
+        let p = |s: &str| parse_deallocate(s.as_bytes());
+        assert_eq!(p("DEALLOCATE x"), name(b"x"));
+        assert_eq!(p("deallocate prepare \"x\""), name(b"x"));
+        assert_eq!(p("DEALLOCATE ALL;"), Some(All));
+        assert_eq!(p("DEALLOCATE PREPARE all"), Some(All));
+        assert_eq!(p("  deallocate  x ;  \n\t"), name(b"x"));
+        assert_eq!(
+            p("DEALLOCATE pdo_stmt_0000000a"),
+            name(b"pdo_stmt_0000000a")
+        );
+        // Unquoted names fold to lower case, quoted ones keep case and doubled quotes.
+        assert_eq!(p("DEALLOCATE Pdo_Stmt"), name(b"pdo_stmt"));
+        assert_eq!(p("DEALLOCATE \"My \"\"S\"\"\""), name(b"My \"S\""));
+        assert_eq!(p("DEALLOCATE \"ALL\""), name(b"ALL"));
+        // Names are bytes: text in another client encoding is not UTF-8.
+        assert_eq!(
+            parse_deallocate(b"DEALLOCATE \"caf\xe9\""),
+            name(b"caf\xe9")
+        );
+        for not in [
+            "select 'deallocate x'",
+            "DEALLOCATE",
+            "DEALLOCATE PREPARE",
+            "DEALLOCATE x y",
+            "DEALLOCATE x; select 1",
+            "DEALLOCATE \"\"",
+            "DEALLOCATE \"x",
+            "DEALLOCATEx",
+            "DEALLOCATE 1x",
+            "DEALLOCATE x -- comment",
+            "DISCARD ALL",
+        ] {
+            assert_eq!(p(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn transaction_exit_statements_are_recognised() {
+        for sql in [
+            "rollback",
+            "  /* c */ ROLLBACK TO sp",
+            "ROLLBACK TO SAVEPOINT sp",
+            "rollback work",
+            "end",
+            "END TRANSACTION",
+            "abort",
+            "commit",
+            "COMMIT AND CHAIN",
+            "-- c\ncommit;",
+            "PREPARE TRANSACTION 'x'",
+        ] {
+            assert_eq!(is_transaction_exit(sql.as_bytes()), Some(true), "{sql}");
+        }
+        for sql in [
+            "select 1",
+            "rollbackx",
+            "ROLLBACK PREPARED 'x'",
+            "COMMIT PREPARED 'x'",
+            "PREPARE p AS select 1",
+            "begin",
+            "",
+            "/* only a comment */",
+        ] {
+            assert_eq!(is_transaction_exit(sql.as_bytes()), Some(false), "{sql}");
+        }
+        assert_eq!(is_transaction_exit(b"rollback /* unterminated"), None);
+    }
+
+    #[test]
+    fn sql_touching_server_names_is_recognised() {
+        let name = "\"ARCO_0123456789abcdef\"";
+        for sql in [
+            format!("PREPARE {name} AS select 1"),
+            format!("prepare {name}(int) as select $1"),
+            format!("DEALLOCATE {name}"),
+            format!("deallocate prepare {name};"),
+            format!("select 1; DEALLOCATE {name}"),
+            format!("/* x */ DEALLOCATE /* y */ {name}"),
+            format!("select 'a''b'; DEALLOCATE {name}"),
+            format!("select $q$x$q$; DEALLOCATE {name}"),
+            "DEALLOCATE U&\"\\0041RCO_0123456789abcdef\"".to_string(),
+            "DEALLOCATE U&\"!0041RCO_0123456789abcdef\" UESCAPE '!'".to_string(),
+            // Visible with standard_conforming_strings on (off, the literal never ends).
+            format!("select 'a\\'; DEALLOCATE {name}; select 1"),
+            // Hidden in a literal with it on, visible with it off.
+            format!("select 'a\\''; DEALLOCATE {name}; select 1 --'"),
+        ] {
+            assert!(touches_server_names(sql.as_bytes()), "{sql}");
+        }
+        for sql in [
+            format!("select 'DEALLOCATE {name}'"),
+            format!("select E'\\' DEALLOCATE {name}'"),
+            format!("select $$PREPARE {name} AS select 1$$"),
+            format!("select $tag$ DEALLOCATE {name} $tag$"),
+            format!("select 1 -- DEALLOCATE {name}"),
+            format!("select 1 /* PREPARE {name} /* nested */ AS select 1 */"),
+            "PREPARE arco_users AS select 1".to_string(),
+            "PREPARE ARCO_0123456789abcdef AS select 1".to_string(),
+            "DEALLOCATE \"ARCO_0123456789ABCDEF\"".to_string(),
+            "DEALLOCATE \"ARCO_users\"".to_string(),
+            format!("select {name} from t"),
+            "PREPARE TRANSACTION 'ARCO_0123456789abcdef'".to_string(),
+            "select * from arco_0123456789abcdef".to_string(),
+        ] {
+            assert!(!touches_server_names(sql.as_bytes()), "{sql}");
+        }
+    }
+
+    /// The check for the proxy's names sees all of a long text: a name behind it is found, one inside a comment or a
+    /// literal that ends behind it is not.
+    #[test]
+    fn server_names_are_found_behind_a_long_text() {
+        const LONG: usize = 1 << 20;
+        let name = "\"ARCO_0123456789abcdef\"";
+        let escaped = "U&\"\\0041RCO_0123456789abcdef\"";
+        let other = "U&\"!0041RCO_0123456789abcdef\"";
+        let hidden = [
+            format!("deallocate {name}"),
+            format!("deallocate prepare {name}"),
+            format!("PREPARE /* c */ {name} as select 1"),
+            format!("deallocate {escaped}"),
+            format!("prepare {escaped} as select 1"),
+            // Not decodable, so it may name anything.
+            "deallocate U&\"\\00\"".to_string(),
+        ];
+        // Text that ends where it stands: what follows is outside.
+        let ended = [
+            ("", ";", ""),
+            ("", "ARCO_ ", ";"),
+            ("select '", "a", "';"),
+            ("select '", "''", "';"),
+            ("select e'", "\\'", "';"),
+            ("select $a$", "$b$", "$a$;"),
+            ("/*", "/* */", "*/"),
+            ("--", "x", "\n"),
+            ("select \"", "\"\"", "\";"),
+            ("select U&'", "\\0041", "';"),
+            ("select ", "a,", "1;"),
+        ];
+        for (open, fill, close) in ended {
+            let long = format!("{open}{}{close}", fill.repeat(LONG / fill.len()));
+            for sql in &hidden {
+                let text = format!("{long}{sql}");
+                assert!(touches_server_names(text.as_bytes()), "{open} {fill} {sql}");
+            }
+            // The clause that changes the escape character comes last, or first.
+            for text in [
+                format!("{long}deallocate {other} uescape '!'"),
+                format!("deallocate {other};{long}select U&'a' uescape '!'"),
+                format!("select U&'a' uescape '!';{long}deallocate {other}"),
+            ] {
+                assert!(touches_server_names(text.as_bytes()), "{open} {fill}");
+            }
+            let text = format!("{long}deallocate {other}");
+            assert!(!touches_server_names(text.as_bytes()), "{open} {fill}");
+        }
+        let within = [
+            ("select '", "a", "'"),
+            ("select e'\\'", "a", "'"),
+            ("select $a$", "$b$", "$a$"),
+            ("/*", "/* */", "*/"),
+            ("--", "x", ""),
+        ];
+        for (open, fill, close) in within {
+            let long = format!("{open}{}", fill.repeat(LONG / fill.len()));
+            for sql in &hidden {
+                // Its comment ends no line comment, and nests in the other.
+                let text = format!("{long} {sql} {close}");
+                assert!(
+                    !touches_server_names(text.as_bytes()),
+                    "{open} {fill} {sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_names_are_the_servers_to_deallocate() {
+        let of = |n: usize| "x".repeat(n);
+        assert_eq!(
+            parse_deallocate(format!("deallocate {}", of(MAX_NAME_BYTES)).as_bytes()),
+            Some(Deallocate::Name(of(MAX_NAME_BYTES).into_bytes()))
+        );
+        let long = of(MAX_NAME_BYTES + 1);
+        assert_eq!(
+            parse_deallocate(format!("deallocate {long}").as_bytes()),
+            None
+        );
+        assert_eq!(
+            parse_deallocate(format!("deallocate \"{long}\"").as_bytes()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_name_after_a_continued_literal_is_seen() {
+        let name = "\"ARCO_0123456789abcdef\"";
+        for open in [
+            r"select E'a'
+'\'' , 'x\', 1;",
+            r"select E'a' -- c
+ '\'' , 'x\', 1;",
+        ] {
+            let sql = format!("{open} deallocate {name}");
+            assert!(touches_server_names(sql.as_bytes()), "{sql}");
+        }
+        // Read with backslash escapes, the pieces of a `U&'...'` have none.
+        let sql = format!("select U&'a'\n'\\', 1; deallocate {name}; select '\\'");
+        assert!(touches_server_names(sql.as_bytes()), "{sql}");
+    }
+
+    /// Text the proxy cannot read to its end is not known to leave the names alone.
+    #[test]
+    fn a_name_in_text_that_does_not_end_is_suspect() {
+        for sql in [
+            "select 'open; deallocate \"ARCO_0123456789abcdef\"",
+            "select 1 /* open deallocate \"arco_x\"",
+            "select $a$ Arco_",
+            "deallocate \"ARCO_0123456789abcdef",
+        ] {
+            assert!(touches_server_names(sql.as_bytes()), "{sql}");
+        }
+        for sql in [
+            "select 'open",
+            "select $a$ marco",
+            // It ends when backslashes are ordinary characters, which they may not be: only a name of the proxy counts.
+            r"select * from arco_users where path = 'C:\'",
+        ] {
+            assert!(!touches_server_names(sql.as_bytes()), "{sql}");
+        }
+        let sql = r#"select 'C:\', "ARCO_0123456789abcdef""#;
+        assert!(touches_server_names(sql.as_bytes()));
+    }
+
+    /// Bit and hex strings have no escapes, not even a doubled quote, whatever `standard_conforming_strings` says.
+    #[test]
+    fn bit_strings_have_no_escapes() {
+        const NAME: &str = "deallocate \"ARCO_0123456789abcdef\"";
+        for b in ["b", "B", "x", "X"] {
+            for sql in [
+                // The one ends where the server sees it end only if `\` is an ordinary byte in it.
+                format!(r"select '\''; alter table a set default {b}'\'; {NAME}; select '--'"),
+                // Two literals: the second is an ordinary one.
+                format!(r"select '\'', {b}'0''\''; {NAME}; select '--'"),
+                // Goes on after a newline, as a bit string.
+                format!("select '\\'', {b}'0'\n'\\'; {NAME}; select '--'"),
+                // After a number, which PostgreSQL 14 ends where the letter begins.
+                format!(r"select '\'', 1{b}'\'; {NAME}; select '--'"),
+            ] {
+                assert!(touches_server_names(sql.as_bytes()), "{sql}");
+            }
+        }
+        // `n'...'` is an ordinary literal after a key word, and so is one after a longer word.
+        for word in ["n", "N", "ab", "_x"] {
+            let sql = format!(r"select {word}'\''; {NAME}; select '--'");
+            assert!(touches_server_names(sql.as_bytes()), "{sql}");
+            let hidden = format!("select {word}' {NAME} '");
+            assert!(!touches_server_names(hidden.as_bytes()), "{hidden}");
+        }
+        assert!(!touches_server_names(
+            format!("select x' {NAME} '").as_bytes()
+        ));
+    }
+
+    /// Text the proxy cannot read to its end is suspect also if a name in it may be spelled with escapes.
+    #[test]
+    fn an_escaped_name_in_text_that_does_not_end_is_suspect() {
+        for (sql, suspect) in [
+            (
+                r#"deallocate U&"\0041RCO_0123456789abcdef"; select '"#,
+                true,
+            ),
+            (
+                r#"select 'C:\'; deallocate u&"!0041RCO_0123456789abcdef" uescape '!'"#,
+                true,
+            ),
+            (
+                r#"select '; PREPARE U&"\+000041RCO_0123456789abcdef" as select 1"#,
+                true,
+            ),
+            (r#"select 'C:\', U&"\0041" from t"#, false),
+            (r#"select 'C:\'; deallocate a & b"#, false),
+        ] {
+            assert_eq!(touches_server_names(sql.as_bytes()), suspect, "{sql}");
+        }
+    }
+}
