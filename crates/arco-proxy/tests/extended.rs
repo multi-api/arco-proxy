@@ -1748,6 +1748,68 @@ async fn a_set_beside_many_other_portals_is_kept() {
     }
 }
 
+/// A text that a batch prepares after it changed the `search_path` is not the one another client prepares under the path of
+/// before: its tables have another shape, or its parameters another type.
+#[tokio::test]
+#[ignore = "Task 13: a search_path the proxy does not know"]
+async fn a_text_parsed_after_a_path_change_is_not_shared_with_the_old_path() {
+    let Some(env) = setup_sized("oldpath", "", 1).await else {
+        return;
+    };
+    // `"$user"`, the first of the default path, and `app`.
+    let mut c = env.direct().await;
+    for sql in [
+        format!("create schema authorization \"{}\"", env.name),
+        "create schema app".to_string(),
+        format!("create table \"{}\".t (a date)", env.name),
+        "create table app.t (a timestamp, b int)".to_string(),
+        "insert into app.t values ('2026-01-01 10:00', 1)".to_string(),
+    ] {
+        assert_eq!(tags(&c.query(&sql).await), "CZ", "{sql}");
+    }
+    let mut wrong = Vec::new();
+    for change in [
+        "discard all".to_string(),
+        format!("set search_path = \"{}\"", env.name),
+    ] {
+        for (i, (sql, params)) in [
+            ("select * from t", vec![]),
+            ("select 1 from t where a = $1", vec!["2026-01-01 10:00"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Nothing of the case before is on the connection.
+            let sql = format!("{sql} /* {} {i} */", change.len());
+            let mut replies = Vec::new();
+            for direct in [true, false] {
+                let (mut a, mut b) = if direct {
+                    (env.direct().await, env.direct().await)
+                } else {
+                    (env.raw().await, env.raw().await)
+                };
+                for c in [&mut a, &mut b] {
+                    assert_eq!(tags(&c.query("set search_path = app").await), "CZ");
+                }
+                let mut batch = run("", &change);
+                batch.extend([parse("s2", &sql, &[]), sync()]);
+                assert_eq!(tags(&a.exchange(&batch).await), "12C1Z");
+                let mut batch = vec![parse("x", &sql, &[])];
+                batch.extend(bind_exec("x", &params));
+                replies.push(seen(&b.exchange(&batch).await));
+            }
+            println!(
+                "{sql}\n  PostgreSQL {:?}\n  proxy      {:?}",
+                replies[0], replies[1]
+            );
+            if replies[0] != replies[1] {
+                wrong.push(sql);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not as PostgreSQL: {wrong:?}");
+}
+
 /// Every DataRow of `msgs`, all columns as text (`NULL` for null).
 fn rows(msgs: &[arco_proxy_core::protocol::Message]) -> Vec<Vec<String>> {
     msgs.iter()
