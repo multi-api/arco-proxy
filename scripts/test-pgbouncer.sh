@@ -11,7 +11,7 @@ name=arco-test-pgbouncer
 image=edoburu/pgbouncer:v1.26.2-p0@sha256:001ba8507c02529935f25116d7ca678b95a1112c7b1d8b682f6d986b8c76f28c
 case "${1:-}" in
   up)
-    docker ps --format '{{.Names}}' | grep -qx arco-test-pg || { echo "run scripts/test-pg.sh up first" >&2; exit 1; }
+    grep -qx arco-test-pg <<<"$(docker ps --format '{{.Names}}')" || { echo "run scripts/test-pg.sh up first" >&2; exit 1; }
     docker rm -f -v "$name" >/dev/null 2>&1 || true
     # The databases, their pool sizes and query_wait_timeout are those of the proxy in differential.rs.
     docker run -d --name "$name" --network arco-test -e SUPERUSER_PASSWORD=adminpw --entrypoint sh "$image" -c '
@@ -39,7 +39,7 @@ server_tls_sslmode = disable
 INI
       exec pgbouncer /tmp/pgbouncer.ini' >/dev/null
     for _ in $(seq 1 30); do
-      if docker logs "$name" 2>&1 | grep -q 'process up'; then exit 0; fi
+      if grep -q 'process up' <<<"$(docker logs "$name" 2>&1)"; then exit 0; fi
       sleep 0.5
     done
     docker logs "$name" >&2

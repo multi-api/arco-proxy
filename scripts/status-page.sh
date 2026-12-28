@@ -27,7 +27,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 port="${ARCO_PAGE_PORT:-9187}"
-docker ps --format '{{.Names}}' | grep -qx arco-test-pg || { echo "run scripts/test-pg.sh up first" >&2; exit 1; }
+grep -qx arco-test-pg <<<"$(docker ps --format '{{.Names}}')" || { echo "run scripts/test-pg.sh up first" >&2; exit 1; }
 "$root/scripts/dev" cargo build -q -p arco-proxy
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/arco-page.XXXXXX")"

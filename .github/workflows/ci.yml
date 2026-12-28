@@ -2,12 +2,19 @@ name: CI
 
 # Every step runs the same scripts a developer runs locally (scripts/dev, scripts/test-pg.sh, php/run.sh), so this file
 # adds no logic of its own: the Rust toolchain, PostgreSQL and PHP all run in Docker on the runner.
-# Mark every job below as a required status check in the branch protection of `main`.
+#
+# While the repository is private its minutes are counted, so a push or a pull request runs only what is never conditional:
+# `check`, `release-build` and `isolation`. The other jobs have an `if:` and run when somebody starts this workflow by hand
+# (Actions, CI, Run workflow). Once the repository is public they all run every time; nothing has to be edited.
+# Then mark every job below as a required status check in the branch protection of `main`.
+#
+# A test without a server skips itself. ARCO_TEST_REQUIRED=1 makes that a failure in the jobs that start one.
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,6 +25,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # shellcheck 0.12.0
+      - name: Shell scripts
+        run: >-
+          docker run --rm -v "$PWD":/repo:ro -w /repo
+          koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f scripts/*
       - name: Format
         run: scripts/dev cargo fmt --all -- --check
       - name: Clippy
@@ -29,13 +41,26 @@ jobs:
       - name: Memory and time per statement text, 16 MiB instead of 2
         run: ARCO_COST_MIB=16 scripts/dev cargo test --locked --release -p arco-proxy-core --test classifier_cost
 
+  # The published binary and image, made and checked as a release makes them, for amd64 only.
+  release-build:
+    name: release build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and check
+        run: scripts/release-build --check
+
   integration:
     name: integration suites, PostgreSQL ${{ matrix.pg }}
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         pg: ["14", "15", "16", "17", "18"]
+    env:
+      ARCO_TEST_REQUIRED: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL ${{ matrix.pg }}
@@ -46,6 +71,7 @@ jobs:
   # The same scripts through the proxy and through PgBouncer. The image is pinned in scripts/test-pgbouncer.sh.
   differential:
     name: comparison with PgBouncer
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -63,6 +89,7 @@ jobs:
   # The oldest Rust that Cargo.toml says is enough (`rust-version`): it only has to build.
   minimum-rust:
     name: build with Rust 1.95
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: ubuntu-latest
     env:
       ARCO_RUST_IMAGE: rust:1.95-bookworm
@@ -74,6 +101,7 @@ jobs:
   # The same suites and gate with the proxy connected to PostgreSQL over TLS, verifying the certificate, as to RDS.
   upstream-tls:
     name: suites and isolation gate over TLS, PostgreSQL ${{ matrix.pg }}
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -82,6 +110,7 @@ jobs:
         pg: ["16", "18"]
     env:
       ARCO_TEST_UPSTREAM_TLS: "1"
+      ARCO_TEST_REQUIRED: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL ${{ matrix.pg }}
@@ -91,6 +120,7 @@ jobs:
       - name: Isolation gate (prints its seed; rerun with ARCO_ISOLATION_SEED)
         run: scripts/dev cargo test --locked -p arco-proxy --test isolation -- --ignored --nocapture
 
+  # Never conditional.
   isolation:
     name: tenant isolation gate, PostgreSQL ${{ matrix.pg }}
     runs-on: ubuntu-latest
@@ -99,6 +129,8 @@ jobs:
       fail-fast: false
       matrix:
         pg: ["16", "18"]
+    env:
+      ARCO_TEST_REQUIRED: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL ${{ matrix.pg }}
@@ -110,6 +142,7 @@ jobs:
 
   pdo:
     name: PDO suite, PHP ${{ matrix.php }}, PostgreSQL ${{ matrix.pg }}
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -117,9 +150,12 @@ jobs:
       matrix:
         pg: ["16", "18"]
         php: ["8.3", "8.4", "8.5"]
+    env:
+      # For php/run.sh too, which starts a server itself if there is none.
+      PG_VERSION: ${{ matrix.pg }}
     steps:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL ${{ matrix.pg }}
-        run: PG_VERSION=${{ matrix.pg }} scripts/test-pg.sh up
+        run: scripts/test-pg.sh up
       - name: PDO cases through the proxy and directly
         run: php/run.sh ${{ matrix.php }}
