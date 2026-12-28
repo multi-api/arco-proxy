@@ -1,8 +1,170 @@
 # arco-proxy
 
-A PostgreSQL connection pooler written in Rust.
+A PostgreSQL connection pooler written in Rust, built for many small tenants on shared PostgreSQL instances (Amazon
+RDS and Aurora in particular) and for short-lived clients such as AWS Lambda functions running PHP.
 
-**Status: early development.** Nothing here is ready for production use, and the documentation is still a stub.
+## Status
+
+**Pre-release.** Milestone 1 is done: the core proxy with configuration from a file. Not there yet: the admin
+console, metrics, configuration reload, AWS SSM Parameter Store as a configuration source, and Arco Cloud mode. Do
+not run it in production yet.
+
+## What it is
+
+- A transaction pooler. A client holds a server connection only from the first statement of a transaction until the
+  server reports that the transaction is over; between transactions it holds nothing.
+- One pool per (database, user) pair. A server connection is opened for one pool and never serves another, so a
+  client can never run a statement on another tenant's connection. This is tested by the isolation gate below.
+- `pool_size` limits each pool; `upstream_max` limits all pools of one PostgreSQL instance together, with a fair
+  queue between pools, so one busy tenant cannot starve the others. A full pool queues clients up to
+  `query_wait_timeout` (default 30 s) and then answers `53300`; it never closes or bans the pool.
+- No server connection is kept while a pool is idle (they close after `server_idle_timeout`, default 60 s), and no
+  keep-alive query is ever sent, so an Aurora cluster scaled to 0 ACU can pause.
+- Clients use the same database name, user and password they would use against PostgreSQL directly.
+
+## What it is not
+
+- Not a session pooler or a statement pooler: transaction pooling only.
+- No read/write splitting, no query routing, no sharding, no query cache.
+- No load balancing or failover between instances. A new server connection resolves the host name again, which
+  follows an Aurora failover.
+
+## Supported clients
+
+PHP with PDO (`pdo_pgsql`) is the supported client. The PDO suite (`php/run.sh`) runs these cases through the proxy
+and directly against PostgreSQL and requires the same output from both, on PHP 8.3, 8.4 and 8.5: server-side and
+emulated prepares, transactions with nested savepoints, statement objects freed inside and outside a transaction,
+`DEALLOCATE name` and `DEALLOCATE ALL` sent by the application, persistent connections (`ATTR_PERSISTENT`),
+reconnecting, the `SET` sequence of Laravel's PostgreSQL connector, a 100,000-row result, `COPY` in both directions,
+recovery from an error inside a transaction, a `search_path` per client, and two tenants interleaved in one process.
+
+`pdo_pgsql` frees a prepared statement (when a statement object is destroyed) in one of two ways, and the proxy
+handles both: it answers either one itself and never forwards it, since server-side statements are shared. Which one
+a build sends was observed by `php/run.sh` with the official `php:<version>-cli` images, from the server log of a
+direct connection:
+
+| PHP    | libpq | Frees a statement with             |
+|--------|-------|------------------------------------|
+| 8.3.38 | 17.12 | a plain `DEALLOCATE pdo_stmt_...` query |
+| 8.4.29 | 17.12 | a protocol `Close` message          |
+| 8.5.14 | 17.12 | a protocol `Close` message          |
+
+So the PHP version decides as well as libpq: PHP 8.3 sends `DEALLOCATE` even when linked against libpq 17.
+
+Other clients are not tested as such. The Rust integration tests drive the proxy with `tokio-postgres` and with a
+raw protocol client.
+
+The Rust test suites pass against PostgreSQL 14, 15, 16, 17 and 18; the isolation gate and the PDO suite run against
+PostgreSQL 16 and 18.
+
+## Things you must know
+
+- **Client authentication is SCRAM-SHA-256 only.** No MD5, no `trust`. Toward PostgreSQL the proxy answers whatever
+  the server asks, SCRAM-SHA-256 or MD5, with the password from its configuration.
+- **TLS toward PostgreSQL verifies the certificate and the host name by default** (`tls = "verify-full"`), against the
+  Amazon RDS CA bundle embedded in the binary plus an optional `ca_file`, **not** against the public CAs of the
+  operating system. Other options: `tls = "require"` (encrypted, not verified) and `tls = "disable"`.
+- **TLS toward clients** is off unless `[node.tls]` gives a certificate and key; `required = true` refuses clients
+  that do not ask for TLS.
+- **Prepared statements are shared.** A named statement a client prepares (protocol `Parse`) is kept per client and
+  prepared on server connections under a name the proxy chooses (`ARCO_` and 16 hex digits), shared by all clients
+  of the same (database, user) pool that prepare the same text. A client must not use statement names of the form
+  `ARCO_...` in SQL. SQL-level `PREPARE` and `EXECUTE` sent as queries are not tracked: they run on whatever server
+  connection the transaction gets.
+- **`DEALLOCATE name` and `DEALLOCATE ALL`** sent as a query are answered by the proxy and only remove the client's
+  own statements; so is a protocol `Close`. `DISCARD ALL` is forwarded and clears the client's statements too.
+- **Session settings.** The proxy tracks, per client, its startup parameters and each session-level `SET` it can read
+  (`SET [SESSION] name = value`, `SET name TO value`, `SET TIME ZONE`, `SET NAMES`,
+  `SET SESSION CHARACTERISTICS AS TRANSACTION ...`), whether sent as a query or prepared and executed, and applies
+  them on every server connection the client gets. A `SET` inside a transaction counts only if the transaction
+  commits; `SET LOCAL` is not tracked. `RESET name` and `RESET ALL` are tracked.
+- **A `SET` the proxy cannot read** (a value bound as a parameter, several statements in one query, a comment, a
+  dollar quote or non-ASCII text in it) runs, but the server connection is reset after that transaction, so the
+  client loses the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and
+  changed settings.
+- **`set_config()`, and settings changed inside functions, are not detected.** A value set that way can stay on the
+  server connection and be seen by the next client of the same pool (never by another pool).
+- **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user); beyond that,
+  attempts get `53300` instead of an answer about their password. Successful logins are never limited.
+- **No retry when a pooled server connection turns out to be dead.** The client whose statement finds it gets
+  `08006` and is disconnected; it must reconnect.
+- **`query_wait_timeout` bounds the whole wait for a server connection**, including opening a new one. A client
+  waiting for an Aurora cluster to resume from 0 ACU needs a `query_wait_timeout` long enough for that
+  (`connect_timeout`, default 120 s, bounds the opening itself).
+- **Cancel requests** reach the server connection the client holds at that moment, and nothing at any other time.
+
+## Unsupported session features
+
+Transaction pooling shares server connections between clients of the same pool, so state that must survive a
+transaction does not work:
+
+- `LISTEN` / `NOTIFY` listeners
+- session-level advisory locks (`pg_advisory_lock`; transaction-level ones work)
+- `WITH HOLD` cursors
+- temporary tables kept across transactions
+- `SET SESSION AUTHORIZATION` and `SET ROLE` across transactions
+- SQL-level `PREPARE` / `EXECUTE` across transactions
+
+The proxy does not try to detect all of these. Whatever such state is left behind can only ever be seen by clients
+of the same (database, user) pool.
+
+## Configuration
+
+A minimal configuration file:
+
+```toml
+[node]
+listen = "0.0.0.0:6432"
+
+[upstreams.main]
+host = "mydb.abc123.us-east-1.rds.amazonaws.com"
+port = 5432
+upstream_max = 20
+
+[[pools]]
+upstream = "main"
+database = "shop"
+user = "shop"
+password = { env = "SHOP_DB_PASSWORD" }
+pool_size = 10
+```
+
+Run it with `arco-proxy --config arco-proxy.toml`. Clients connect to port 6432 with database `shop`, user `shop` and
+the same password. The pool's password comes from `{ env = "NAME" }`, `{ file = "/path" }` or `{ value = "..." }`.
+
+Optional settings: in `[node]`, `max_clients` (5000), `query_wait_timeout` ("30s"), `server_idle_timeout` ("60s"),
+`server_lifetime` ("1h"), `connect_timeout` ("120s"), `prepared_cache_size` (200 statements per server connection)
+and `[node.tls]` with `cert_file`, `key_file` and `required`; per upstream, `tls` and `ca_file`; per pool,
+`upstream_database` when the database has another name on the server. Durations are written like `"500ms"`, `"30s"`,
+`"5m"` or `"1h"`. A configuration with an error is refused as a whole, and error messages never show a password.
+
+## Running the tests
+
+Everything runs in Docker; no local Rust or PHP is needed.
+
+```sh
+scripts/test-pg.sh up                       # throwaway PostgreSQL (PG_VERSION=14..18, default 16)
+scripts/dev cargo test --workspace          # unit and integration tests (integration tests skip without it)
+scripts/dev cargo test -p arco-proxy --test isolation -- --ignored --nocapture   # the isolation gate
+php/run.sh 8.4                              # the PDO suite on PHP 8.4 (also 8.3, 8.5)
+scripts/test-pg.sh down
+```
+
+`scripts/dev` runs any command in a Rust toolchain container on the `arco-test` Docker network, e.g.
+`scripts/dev cargo clippy --workspace --all-targets -- -D warnings`.
+
+The **isolation gate** runs 400 clients of 4 tenants (100 each) on one PostgreSQL through pools of 3 server
+connections under an `upstream_max` of 8, 200 iterations each: a prepared select by key, a transaction with an insert
+and a rollback, a plain query and a statement prepared and closed on the spot, plus, with 5 % probability each, an
+abrupt disconnect inside a transaction, a cancel of a `pg_sleep`, and a `SET application_name` of the client's own.
+Every row is checked for `current_user`, `current_database()`, the tenant's own `who` column and the client's own
+`application_name`; the first mismatch, an unexpected cancel or a hang fails it. It also fails if PostgreSQL ever
+shows more than 8 tenant backends, or if fewer than 95 % of the iterations succeed. It prints its seed; set
+`ARCO_ISOLATION_SEED` to repeat the clients' decisions.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## License
 

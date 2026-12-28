@@ -1,23 +1,73 @@
 name: CI
 
+# Every step runs the same scripts a developer runs locally (scripts/dev, scripts/test-pg.sh, php/run.sh), so this file
+# adds no logic of its own: the Rust toolchain, PostgreSQL and PHP all run in Docker on the runner.
+# Mark every job below as a required status check in the branch protection of `main`.
+
 on:
   push:
     branches: [main]
   pull_request:
 
-env:
-  CARGO_TERM_COLOR: always
+permissions:
+  contents: read
 
 jobs:
   check:
+    name: fmt, clippy, build, unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - name: Format
-        run: cargo fmt --all -- --check
+        run: scripts/dev cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit tests
-        run: cargo test --workspace
+        run: scripts/dev cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build
+        run: scripts/dev cargo build --locked --workspace --all-targets
+      - name: Unit tests (integration suites skip without PostgreSQL)
+        run: scripts/dev cargo test --locked --workspace
+
+  integration:
+    name: integration suites, PostgreSQL ${{ matrix.pg }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["14", "15", "16", "17", "18"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL ${{ matrix.pg }}
+        run: PG_VERSION=${{ matrix.pg }} scripts/test-pg.sh up
+      - name: All tests
+        run: scripts/dev cargo test --locked --workspace
+
+  isolation:
+    name: tenant isolation gate, PostgreSQL ${{ matrix.pg }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["16", "18"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL ${{ matrix.pg }}
+        run: PG_VERSION=${{ matrix.pg }} scripts/test-pg.sh up
+      - name: Isolation gate (prints its seed; rerun with ARCO_ISOLATION_SEED)
+        run: scripts/dev cargo test --locked -p arco-proxy --test isolation -- --ignored --nocapture
+
+  pdo:
+    name: PDO suite, PHP ${{ matrix.php }}, PostgreSQL ${{ matrix.pg }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["16", "18"]
+        php: ["8.3", "8.4", "8.5"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL ${{ matrix.pg }}
+        run: PG_VERSION=${{ matrix.pg }} scripts/test-pg.sh up
+      - name: PDO cases through the proxy and directly
+        run: php/run.sh ${{ matrix.php }}
