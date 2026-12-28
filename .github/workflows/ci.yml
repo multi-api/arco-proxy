@@ -32,7 +32,7 @@ jobs:
         run: >-
           docker run --rm -v "$PWD":/repo:ro -w /repo
           koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f
-          scripts/* php/run.sh
+          scripts/* php/run.sh bench/*.sh
       - name: Format
         run: scripts/dev cargo fmt --all -- --check
       - name: Clippy

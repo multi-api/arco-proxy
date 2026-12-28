@@ -877,6 +877,21 @@ Other limits that are easy to miss, each described where the link goes:
   proxy's own ([Timeouts](#timeouts-and-what-a-client-sees))
 - `arco_proxy_server_connect_errors_total` also counts attempts given up at `query_wait_timeout` ([Metrics](#metrics))
 
+## Performance
+
+**Not measured yet.** The targets are to be measured with the released image beside PgBouncer, on a `t4g.nano` and a
+`t4g.small` in front of RDS. The whole table, and how it is taken, is in [`bench/RESULTS.md`](bench/RESULTS.md).
+
+| Target | Result |
+|---|---|
+| 5,000 idle TLS clients within 200 MB resident on a `t4g.nano` | not measured yet |
+| no more than 10 KB for an idle client without TLS | not measured yet |
+| `pgbench`, simple and prepared, within 10 % of PgBouncer on one vCPU | not measured yet |
+| `pgbench`, simple and prepared, above PgBouncer on two vCPUs | not measured yet |
+| 1,000 clients at once, TLS and SCRAM, all logged in within 5 s on a `t4g.nano` without error | not measured yet |
+
+If the burst of 1,000 clients misses on a `t4g.nano`, `t4g.micro` becomes the default size.
+
 ## Known gaps before production
 
 - The performance targets have not been measured on real hardware. The harness is in [`bench/`](bench/README.md).
