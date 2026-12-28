@@ -349,13 +349,17 @@ A connection over `max_unauthenticated` is closed at once, without a message.
   server connection, and prepared again when the client next uses it. So it is after a `ROLLBACK TO` in a transaction
   that used `SET LOCAL search_path`. A temporary table that is not `ON COMMIT DROP` ends the sharing on its server
   connection until that is closed or gets a `DISCARD ALL`. It does not hide the table: another client's `select ...
-  from t` still reads the temporary `t` if it runs on that connection. None of this adds a round trip, unless more
-  than 256 statements wait to be closed: then the connection is reset at once. **An application that calls
-  `set_config(..., true)` in every transaction, as for row-level security, so has its named statements prepared again
-  in every transaction. Use `SET LOCAL app.tenant = '...'` instead**: a `SET LOCAL` of a parameter that has nothing to
-  do with names keeps the sharing. [A function that changes the path on its own](#what-is-not-detected-or-supported)
-  is not noticed. A client must not use statement names of the form `ARCO_...` in SQL. SQL-level `PREPARE` and
-  `EXECUTE` sent as queries are not tracked: they run on whatever server connection the transaction gets.
+  from t` still reads the temporary `t` if it runs on that connection. None of this adds a round trip, with two
+  exceptions: a `set_config()` whose last argument is not the literal `true`, and a `DO` whose body may change a
+  setting, cost a reset of the server connection after the transaction ([see
+  below](#what-is-not-detected-or-supported)); and if more than 256 statements wait to be closed, the connection is
+  reset at once. **An application that calls `set_config(..., true)` in every transaction, as for row-level security,
+  so has its named statements prepared again in every transaction. Use `SET LOCAL app.tenant = '...'` instead**: a
+  `SET LOCAL` of a parameter that has nothing to do with names keeps the sharing. `SET LOCAL` takes no bind parameter,
+  so the application must quote the value safely itself. [A function that changes the path on its
+  own](#what-is-not-detected-or-supported) is not noticed. A client must not use statement names of the form
+  `ARCO_...` in SQL. SQL-level `PREPARE` and `EXECUTE` sent as queries are not tracked: they run on whatever server
+  connection the transaction gets.
 - **After a schema change, a statement prepared before it is prepared again where that is safe.** When, for example, a
   migration adds a column to a table a prepared statement reads, PostgreSQL refuses the old statement with `0A000`
   (`cached plan must not change result type`). The proxy prepares it again and repeats the batch once, so the client
@@ -707,11 +711,13 @@ clients of the same (database, user) pool.
 - `SET SESSION AUTHORIZATION` and `SET ROLE` across transactions
 - SQL-level `PREPARE` / `EXECUTE` across transactions, and `DEALLOCATE` outside a transaction of a name made by SQL
   `PREPARE` (the proxy answers it `26000`)
-- the unnamed prepared statement across transactions: a `Bind` without a `Parse` in the same transaction gets `26000`, or runs
-  the one that another client of the pool left there (drivers send both together). If that sets something, it holds up to the end
-  of the transaction. The proxy credits it to nobody, and since it does not know the text it resets the server connection
-  after every such transaction. So a driver that sends the `Parse` of an unnamed statement with a `Sync` of its own, and
-  then the `Bind`, pays for a reset each time outside a transaction block, if it does not get the `26000`
+- the unnamed prepared statement across transactions: a `Bind` without a `Parse` in the same transaction finds the
+  client's own statement only if nobody has used the server connection for a `Parse` of an unnamed statement or a
+  simple query since, and the proxy has not reset it or replayed settings on it. That can go well on a quiet pool, and
+  then costs nothing extra. Otherwise it gets `26000`, or runs the one that another client of the pool left there
+  (drivers send both together). If that sets something, it holds up to the end of the transaction. The proxy credits
+  it to nobody, and since it does not know what it does it resets the server connection after such a transaction,
+  which drops the statement: the next such `Bind` gets `26000`
 - replication connections (refused at login)
 - **a `SET` the proxy cannot read** (a value bound as a parameter, several statements in one query, a comment, a dollar
   quote, a backslash or non-ASCII text in it, or one that would take the client's recorded settings past 256 parameters
@@ -727,8 +733,9 @@ clients of the same (database, user) pool.
 - **`set_config()` in the text of a statement** is treated as a `SET` the proxy cannot read, whichever parameter it is
   for, unless its last argument is the literal `true`: the server connection is reset after the transaction, and the
   client loses the setting if PostgreSQL does not report it. So is an `UPDATE` of `pg_settings`, and a `DO` whose body
-  has the word `set`, `reset`, `set_config` or `discard` (an `UPDATE ... SET` in it is enough), or a backslash if the
-  body is not in dollar quotes
+  has the word `set`, `reset`, `set_config` or `discard` (an `UPDATE ... SET` in it is enough), or, if the body is not
+  in dollar quotes, a backslash or a continuation on another line. **A `DO` that puts the word together from pieces
+  (`execute 'se' || 't ...'`) is not noticed**, and what it sets is treated like that of a function, as follows
 - **what a function or procedure sets without a word of it in the statement that calls it is detected only for the
   parameters PostgreSQL reports to clients** (`TimeZone`, `DateStyle`, `client_encoding`, `application_name` and a few
   more; `search_path` from PostgreSQL 18). The server connection is then reset after that transaction, also when the
@@ -737,8 +744,9 @@ clients of the same (database, user) pool.
   loses it after the transaction otherwise. In doubt the connection is reset too: a `SET` of such a parameter in one
   batch with other statements costs that round trip, and one more to set what the next client has set. **A value of
   any other parameter set that way (`statement_timeout`, `role`, `app.tenant`, ...) stays on the server connection and
-  can be seen by the next clients of the same pool** (never of another pool). The same goes for a `set_config()` in a
-  statement that SQL-level `PREPARE` made and an `EXECUTE` runs in a later transaction
+  can be seen by the next clients of the same pool** (never of another pool). So does what a procedure sets and
+  commits before it fails, for the parameters that are not reported. The same goes for a `set_config()` in a statement
+  that SQL-level `PREPARE` made and an `EXECUTE` runs in a later transaction
 - **a function or procedure that changes `search_path` on its own is not detected on PostgreSQL 14 to 17**, which do
   not report that parameter: one called in a `SELECT`, by a `CALL` or by a trigger, whose body has a `SET
   search_path`, a `SET LOCAL search_path` or a `set_config()`. A statement prepared after it in the same transaction

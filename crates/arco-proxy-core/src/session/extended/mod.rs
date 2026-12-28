@@ -62,7 +62,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::{Message, error_response, ready_for_query};
-    use crate::session::params::{ParamState, SessionParams};
+    use crate::session::params::{ParamState, ServerSession, SessionParams};
     use crate::session::statements::{
         ClientStatements, ParseBody, PathInForce, ServerStatements, StatementKey,
     };
@@ -186,6 +186,7 @@ mod tests {
         pub(super) params: SessionParams,
         pub(super) client: ClientStatements,
         pub(super) server: ServerStatements,
+        pub(super) session: ServerSession,
         pub(super) replies: Replies,
         pub(super) out: BytesMut,
         /// Watch the batches sent.
@@ -199,6 +200,7 @@ mod tests {
                 params: SessionParams::new(ParamState::default()),
                 client: ClientStatements::new(),
                 server: ServerStatements::new(capacity),
+                session: ServerSession::default(),
                 replies: Replies::default(),
                 out: BytesMut::new(),
                 arm: false,
@@ -208,7 +210,9 @@ mod tests {
         /// Plans `msgs`, returns what goes to the server.
         pub(super) fn send(&mut self, msgs: Vec<Message>) -> Vec<(char, String)> {
             let reqs: Vec<Request> = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
-            let tags = self.params.tag_batch(&reqs, &self.client);
+            let tags = self
+                .params
+                .tag_batch(&reqs, &self.client, &mut self.session);
             let key = key();
             let start = Start {
                 failed_tx: self.failed_tx,

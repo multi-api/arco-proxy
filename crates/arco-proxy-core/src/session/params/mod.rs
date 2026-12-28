@@ -52,8 +52,9 @@
 //! transaction, and the client is told what differs; it gets no error, since its own transaction was answered.
 //!
 //! Nothing is asked for a client that has gone, for a `SET` alone that is `Unreadable`, whose name is not known, nor of a
-//! transaction that bound an unnamed statement of an earlier one: that may be another client's by now, and so may be the
-//! value it set.
+//! transaction that bound an unnamed statement of an earlier one that may be another client's by now, and so may be the
+//! value it set. It is the client's own as long as the connection says so ([`ServerSession`] notes who sent the last `Parse`
+//! of it, and what it does): up to the next one, whoever sends it, or the next simple Query, also one of the proxy's.
 //!
 //! What a function changed (`set_config()`, a `SET` in its body) has no `SET` tag. If PostgreSQL reports the parameter
 //! it is noticed all the same. The record of a connection goes with the values it reported when it was last known to
@@ -78,7 +79,8 @@
 //! another reason. A `set_config` in the text of a statement is noticed, and treated as a `SET` that is `Unreadable` unless it
 //! says that it is for the transaction. So is an `UPDATE` of `pg_settings`, and a `DO` with a word in it that changes settings.
 //! What they do to the statements prepared after them is told in `statements`. A statement whose text is not known (it was
-//! unnamed, of an earlier transaction, or behind too many portals) marks the connection as well. And no reset undoes `seed`: the
+//! unnamed, of an earlier transaction and maybe another client's, or behind too many portals) marks the connection as well,
+//! also if it fails. And no reset undoes `seed`: the
 //! generator of `random()` stays as a `SET seed` or `setseed()` left it.
 //!
 //! A procedure or `DO` block outside a transaction block can commit, or roll back, the statements before it in its batch

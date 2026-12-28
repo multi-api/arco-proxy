@@ -226,7 +226,7 @@ impl Transaction {
             path: self.batch_path(&key),
             closes: true,
         };
-        let tags = self.params.tag_batch(&reqs, &self.client);
+        let tags = self.params.tag_batch(&reqs, &self.client, &mut self.server);
         let (client, prepared) = (&mut self.client, &mut self.prepared);
         let mut plan = extended::plan(&reqs, client, prepared, start, &tags, false);
         plan.tag_executes(tags.sets);

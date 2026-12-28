@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 #[cfg(doc)]
 use super::RESET_SESSION;
-use super::{MAX_PARAM_BYTES, MAX_PARAMS, SetStmt};
+use super::{Act, MAX_PARAM_BYTES, MAX_PARAMS, SetStmt};
 use crate::server::IN_HOT_STANDBY;
 
 /// Session parameters: lower-cased name -> SQL text of the value. `Debug` shows only the count.
@@ -286,6 +287,17 @@ pub struct ServerSession {
     unreadable: bool,
     /// It may have a temporary table that shadows another one, for everybody it serves.
     pub(super) temp: bool,
+    /// Its unnamed prepared statement, if that is certainly the one described.
+    pub(super) unnamed: Option<Unnamed>,
+}
+
+/// What the unnamed statement of a connection does, and the client ([`SessionParams::id`](super::SessionParams)) whose it
+/// is. Its `SET` is at most [`MAX_PARAM_BYTES`].
+#[derive(Debug)]
+pub(super) struct Unnamed {
+    pub(super) of: u64,
+    pub(super) set: Option<Arc<SetStmt>>,
+    pub(super) act: Act,
 }
 
 impl ServerSession {
@@ -312,6 +324,11 @@ impl ServerSession {
     /// Whether a text may be about a temporary table here: what is prepared on it is nobody else's.
     pub(crate) fn has_temp(&self) -> bool {
         self.temp
+    }
+
+    /// A simple Query is sent: PostgreSQL drops the unnamed statement for it.
+    pub(crate) fn forget_unnamed(&mut self) {
+        self.unnamed = None;
     }
 
     /// The server reported the parameter `name`; before, it had reported `before`.

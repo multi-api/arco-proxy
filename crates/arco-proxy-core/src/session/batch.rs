@@ -243,7 +243,10 @@ where
             path,
             closes,
         };
-        let tags = self.params.tag_batch(&reqs, &self.statements);
+        let tags = {
+            let server = conn.session_mut();
+            self.params.tag_batch(&reqs, &self.statements, server)
+        };
         let may_repeat = fresh && extended::repeatable(&reqs);
         let mut plan = extended::plan(
             &reqs,

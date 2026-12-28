@@ -42,6 +42,7 @@ where
         drop(msg);
         self.pool.counters().queries.inc();
         let conn = self.checkout.as_mut().expect("checked out above");
+        conn.session_mut().forget_unnamed();
         if conn.send_out(&out).await.is_err() {
             return self.server_lost().await;
         }

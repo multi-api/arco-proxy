@@ -1861,6 +1861,18 @@ async fn a_session_value_of_a_block_that_failed_is_nobody_elses() {
             watch.query("discard all").await;
         }
     }
+    // Nor if the statement is of an earlier transaction, whoever prepared it.
+    for own in [true, false] {
+        let (mut a, mut b) = (env.raw().await, env.raw().await);
+        a.exchange(&[parse("", sql, &[]), sync()]).await;
+        let runs = if own { &mut a } else { &mut b };
+        let r = runs.exchange(&run_unnamed()).await;
+        assert_eq!(tags(&r), "2EZ", "own {own}");
+        if let Some(seen) = left_to_the_next(&env, &backend).await {
+            wrong.push(format!("of an earlier transaction, own {own}: {seen}"));
+            watch.query("discard all").await;
+        }
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -1901,6 +1913,142 @@ async fn a_session_value_of_an_unknown_statement_is_nobody_elses() {
         wrong.push(format!("behind many portals: {seen}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Runs the unnamed statement that is there.
+fn run_unnamed() -> [Frame; 3] {
+    [bind("", "", &[]), execute("", 0), sync()]
+}
+
+/// A driver may prepare the unnamed statement once and bind it again and again. While nobody else needs the connection it
+/// is still there, and costs nothing if it does nothing.
+#[tokio::test]
+async fn an_unnamed_statement_prepared_once_is_free_on_a_quiet_pool() {
+    let Some(env) = setup("unnamedonce").await else {
+        return;
+    };
+    let mut round = vec![vec![parse("", "select 1", &[]), sync()]];
+    round.extend((0..3).map(|_| run_unnamed().to_vec()));
+    let mut a = env.raw().await;
+    for (i, frames) in round.iter().enumerate() {
+        let want = if i == 0 { "1Z" } else { "2DCZ" };
+        assert_eq!(tags(&a.exchange(frames).await), want, "exchange {i}");
+    }
+    let Some(admin) = counting(&env).await else {
+        return;
+    };
+    let mut runs = Vec::new();
+    let clean = loop {
+        let (direct, proxied) = three_tries(&env, &admin, &round).await;
+        runs.push(format!("direct {direct:?}, proxy {proxied:?}"));
+        let clean = proxied.iter().all(|n| Some(n) == direct.iter().min());
+        if clean || runs.len() == 3 {
+            break clean;
+        }
+    };
+    assert!(clean, "{runs:#?}");
+}
+
+/// What the client set with its own statement of an earlier transaction is its own.
+#[tokio::test]
+async fn an_unnamed_set_prepared_once_is_its_clients() {
+    let Some(env) = setup("unnamedset").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    let set = parse("", "set statement_timeout = '1234'", &[]);
+    assert_eq!(tags(&a.exchange(&[set, sync()]).await), "1Z");
+    for _ in 0..2 {
+        assert_eq!(tags(&a.exchange(&run_unnamed()).await), "2CZ");
+    }
+    assert_eq!(show(&mut b, "statement_timeout").await, "0");
+    assert_eq!(show(&mut a, "statement_timeout").await, "1234ms");
+}
+
+/// The proxy goes by the text of the unnamed statement only while that is certainly the one on the connection.
+#[tokio::test]
+async fn an_unnamed_statement_is_not_taken_for_another() {
+    let Some(env) = setup("unnamedother").await else {
+        return;
+    };
+    let mut watch = env.raw().await;
+    let backend = pid(&mut watch).await;
+    let plain = || parse("", "select 1", &[]);
+    let sets = || parse("", "select set_config('app.tenant', 'A', false)", &[]);
+    let mut wrong = Vec::new();
+
+    // Another client's since.
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    assert_eq!(tags(&a.exchange(&[plain(), sync()]).await), "1Z");
+    assert_eq!(tags(&b.exchange(&[sets(), sync()]).await), "1Z");
+    assert_eq!(values(&a.exchange(&run_unnamed()).await), ["A"]);
+    if let Some(seen) = left_to_the_next(&env, &backend).await {
+        wrong.push(format!("another client's: {seen}"));
+        watch.query("discard all").await;
+    }
+    // The reset took it along.
+    assert_eq!(tags(&a.exchange(&run_unnamed()).await), "EZ");
+
+    // The `Parse` was skipped, so the one before is still there.
+    let skipped = || [execute("none", 0), plain(), sync()];
+    let mut a = env.raw().await;
+    assert_eq!(tags(&a.exchange(&[sets(), sync()]).await), "1Z");
+    assert_eq!(tags(&a.exchange(&skipped()).await), "EZ");
+    assert_eq!(values(&a.exchange(&run_unnamed()).await), ["A"]);
+    if let Some(seen) = left_to_the_next(&env, &backend).await {
+        wrong.push(format!("skipped: {seen}"));
+        watch.query("discard all").await;
+    }
+
+    // The same within a transaction.
+    let mut a = env.raw().await;
+    a.query("begin").await;
+    a.query("savepoint s").await;
+    assert_eq!(tags(&a.exchange(&[sets(), sync()]).await), "1Z");
+    assert_eq!(tags(&a.exchange(&skipped()).await), "EZ");
+    a.exchange(&[
+        parse("back", "rollback to s", &[]),
+        bind("", "back", &[]),
+        execute("", 0),
+        sync(),
+    ])
+    .await;
+    assert_eq!(values(&a.exchange(&run_unnamed()).await), ["A"]);
+    a.query("commit").await;
+    if let Some(seen) = left_to_the_next(&env, &backend).await {
+        wrong.push(format!("skipped in a block: {seen}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The proxy sees that such a statement may set something, and asks the server what became of the client's own setting. It
+/// is not lost if PostgreSQL reports it.
+#[tokio::test]
+async fn a_reported_value_of_set_config_is_kept_by_who_had_set_it() {
+    let Some(env) = setup("configkept").await else {
+        return;
+    };
+    for sql in [
+        TO_ROME,
+        "do $$ begin set timezone = 'Europe/Rome'; end $$",
+        "do $$ begin perform set_config('TimeZone', 'Europe/Rome', false); end $$",
+    ] {
+        for batched in [false, true] {
+            let (mut a, mut b) = (env.raw().await, env.raw().await);
+            let default = show(&mut b, "timezone").await;
+            a.query(TO_TOKYO).await;
+            let r = match batched {
+                true => a.exchange(&one_batch(&[sql])).await,
+                false => a.query(sql).await,
+            };
+            assert!(!tags(&r).contains('E'), "{sql}: {}", tags(&r));
+            for _ in 0..2 {
+                assert_eq!(first_value(&mut b, "timezone").await, default, "{sql}");
+                let kept = first_value(&mut a, "timezone").await;
+                assert_eq!(kept, "Europe/Rome", "{sql}, batched {batched}");
+            }
+        }
+    }
 }
 
 /// Two clients that have set the same text share a connection without a replay, and what a function of one then leaves is

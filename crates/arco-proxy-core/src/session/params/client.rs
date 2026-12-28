@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::{Bytes, BytesMut};
 
@@ -11,7 +12,7 @@ use super::acts::Acts;
 use super::ask::{Known, answer};
 use super::classify::tracks;
 use super::startup::e_literal;
-use super::state::Touched;
+use super::state::{Touched, Unnamed};
 use super::{
     Act, Effect, MAX_HELD, MAX_PARAM_BYTES, MAX_PARAMS, MAX_PORTAL_NAME, MAX_PORTALS, NOT_RESET,
     ParamState, ServerSession, SetStmt, classify_bytes,
@@ -28,6 +29,8 @@ pub(crate) struct Tags {
 
 /// One client session's parameters, and the changes its current transaction made.
 pub(crate) struct SessionParams {
+    /// No other client of the process has it.
+    id: u64,
     /// From the startup packet: what `RESET` returns to.
     startup: ParamState,
     client: ParamState,
@@ -50,11 +53,15 @@ pub(crate) struct SessionParams {
     unread_rollback: bool,
     /// The simple Query being relayed.
     query: Option<Arc<SetStmt>>,
-    /// The unnamed prepared statement of this transaction, classified. The next one may find another client's: a `SET` run
-    /// from it then is one the proxy does not know.
+    /// The unnamed prepared statement, classified. A later transaction may find another client's: a `SET` run from it then
+    /// is one the proxy does not know.
     unnamed: Option<Arc<SetStmt>>,
-    /// The unnamed statement was prepared in this transaction.
+    /// The unnamed statement was prepared in this transaction, or is still this client's of an earlier one
+    /// ([`ServerSession::unnamed`]).
     unnamed_ours: bool,
+    /// A `Parse` of it was sent since the last ReadyForQuery. If something failed since, it may have been skipped, and the
+    /// one before is still there.
+    unnamed_sent: bool,
     /// One that was not was bound in this transaction: what it set may be another client's value.
     foreign: bool,
     /// The portals of a `SET` or `RESET`, and the bytes of their names and statements. However many share a statement, each
@@ -119,7 +126,9 @@ enum Gives {
 
 impl SessionParams {
     pub(crate) fn new(startup: ParamState) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             client: startup.clone(),
             startup,
             held: Vec::new(),
@@ -133,6 +142,7 @@ impl SessionParams {
             query: None,
             unnamed: None,
             unnamed_ours: false,
+            unnamed_sent: false,
             foreign: false,
             portals: HashMap::new(),
             portal_bytes: 0,
@@ -370,7 +380,7 @@ impl SessionParams {
     }
 
     /// Whether what the server says is the client's. It may not be if the transaction ran an unnamed statement of an
-    /// earlier one, which can be another client's by now.
+    /// earlier one that can be another client's by now.
     pub(crate) fn may_ask(&self) -> bool {
         !self.foreign
     }
@@ -521,7 +531,14 @@ impl SessionParams {
     /// statement that is forgotten meanwhile, for which nothing is reserved. So the `Execute`s of a batch get no more of them
     /// than a transaction holds, [`MAX_HELD`] and [`MAX_PARAM_BYTES`]; beyond either they are `TooMany`. Those that share one
     /// record ([`SetStmt::record`]) take no room.
-    pub(crate) fn tag_batch(&mut self, reqs: &[Request], statements: &ClientStatements) -> Tags {
+    ///
+    /// `server` is the connection it is about to be sent to, and takes note of the unnamed statement it leaves there.
+    pub(crate) fn tag_batch(
+        &mut self,
+        reqs: &[Request],
+        statements: &ClientStatements,
+        server: &mut ServerSession,
+    ) -> Tags {
         let mut parsed: HashMap<&[u8], &Effect> = HashMap::new();
         let mut executes = Vec::new();
         let mut acts = Vec::new();
@@ -541,12 +558,27 @@ impl SessionParams {
                     let Effect { set, mixes, act } = Effect::of(body.query());
                     self.mixed |= mixes;
                     begins = !mixes && set.is_none();
+                    // One that clears the statements is left unknown: what a batch takes that runs it is counted before
+                    // anybody looks here.
+                    server.unnamed = (!act.clears()).then(|| Unnamed {
+                        of: self.id,
+                        set: set.clone(),
+                        act,
+                    });
                     self.unnamed = set;
                     self.unnamed_ours = true;
+                    self.unnamed_sent = true;
                     self.acts.unnamed = act;
                 }
                 Request::Bind { stmt, msg } => {
                     let (s, act) = if stmt.is_empty() {
+                        if !self.unnamed_ours
+                            && let Some(own) = server.unnamed.as_ref().filter(|u| u.of == self.id)
+                        {
+                            self.unnamed = own.set.clone();
+                            self.acts.unnamed = own.act;
+                            self.unnamed_ours = true;
+                        }
                         self.mixed |= !tracks(self.unnamed.as_deref()) && !begins;
                         self.foreign |= !self.unnamed_ours;
                         let act = match self.unnamed_ours {
@@ -599,6 +631,7 @@ impl SessionParams {
                 }
                 // It ends the batch. What it sets is not followed, but it can be asked about.
                 Request::Query(msg) => {
+                    server.forget_unnamed();
                     if let Some(stmt) = classify_bytes(query_text(msg)) {
                         self.touched.add(&stmt);
                     }
@@ -682,6 +715,7 @@ impl SessionParams {
         self.savepoint = false;
         self.unnamed = None;
         self.unnamed_ours = false;
+        self.unnamed_sent = false;
         self.forget_portals();
         self.mixed = false;
         self.restored = false;
@@ -854,6 +888,7 @@ impl SessionParams {
                         self.forget_local_path();
                         self.leaves_temp = false;
                         server.temp = false;
+                        server.forget_unnamed();
                         server.state = ParamState::default();
                         server.dirty = false;
                         // For the values it leaves.
@@ -885,14 +920,21 @@ impl SessionParams {
             }
             b'E' => {
                 self.failed = true;
-                // A `DO` can have committed what it set before it failed.
-                if matches!(act, Act::Shifts(shift) if shift.session) {
-                    server.mark_dirty();
+                // A `DO` can have committed what it set before it failed, and so can what nobody knows.
+                match act {
+                    Act::Shifts(shift) if shift.session => server.mark_dirty(),
+                    Act::Unforeseen => server.mark_dirty(),
+                    _ => {}
                 }
             }
             b'Z' => {
                 self.path_accounted = false;
                 self.settle();
+                if std::mem::take(&mut self.unnamed_sent) && self.failed {
+                    server.forget_unnamed();
+                    self.unnamed = None;
+                    self.unnamed_ours = false;
+                }
                 if msg.payload.first() == Some(&b'I') {
                     // The transaction ended: an implicit one commits unless it failed.
                     if self.failed || self.unread_rollback {

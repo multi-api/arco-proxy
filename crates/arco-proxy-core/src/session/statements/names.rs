@@ -1,4 +1,4 @@
-use super::lexer::{Lexer, Tok, Token, Unterminated};
+use super::lexer::{Lexer, Tok, Token, Unterminated, is_one_piece};
 #[cfg(doc)]
 use super::maps::StatementId;
 
@@ -447,15 +447,19 @@ fn passes_with_transaction(toks: &mut Lexer<'_>) -> bool {
 }
 
 /// Whether a token of a `DO` is a body that may change a setting: it has one of the words for that, wherever they stand,
-/// or could spell one in another way.
+/// or could spell one in another way, as a literal that is continued, where the pieces can cut a word in two.
 fn may_set(token: Token<'_>) -> bool {
     let words: [&[u8]; 4] = [b"set", b"reset", b"set_config", b"discard"];
     let mut of = token
         .text
         .split(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
     let escapes = !token.text.starts_with(b"$") && token.text.contains(&b'\\');
+    let quote = token.text.iter().position(|b| *b == b'\'');
+    let pieces = token.kind == Tok::Other
+        && !token.text.starts_with(b"$")
+        && quote.is_some_and(|at| !is_one_piece(&token.text[at..]));
     token.kind != Tok::Comment
-        && (escapes || of.any(|w| words.iter().any(|x| w.eq_ignore_ascii_case(x))))
+        && (escapes || pieces || of.any(|w| words.iter().any(|x| w.eq_ignore_ascii_case(x))))
 }
 
 /// Whether it is the name `pg_settings`; also when the proxy cannot tell.
@@ -602,6 +606,11 @@ mod tests {
                 "select 1; insert into t values (1) on conflict do update set a = 1",
                 None,
             ),
+            // One body in pieces, which can cut a word in two.
+            ("do 'begin se'\n't app.a = ''A''; end'", stays),
+            ("do E'begin se' -- c\n 't app.a = 1; end'", stays),
+            ("do 'begin null; end'", None),
+            ("do E'begin null; end' language plpgsql", None),
             ("call p('set')", None),
             // The view sets what is written to it.
             (

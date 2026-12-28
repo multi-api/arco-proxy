@@ -126,7 +126,7 @@ pub(crate) enum Act {
     /// The names behind it may stand for something else.
     Shifts(Shift),
     /// Nobody knows: it is run through a portal that is not remembered, or is the unnamed statement of an earlier
-    /// transaction.
+    /// transaction and may be another client's.
     Unforeseen,
 }
 

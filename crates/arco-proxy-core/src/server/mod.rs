@@ -674,6 +674,7 @@ impl ServerConn {
         payload.push(0);
         let mut out = BytesMut::new();
         write_message(&mut out, b'Q', &payload);
+        self.session.forget_unnamed();
         self.send(&out).await?;
         let mut failure = None;
         loop {

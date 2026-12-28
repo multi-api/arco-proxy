@@ -622,7 +622,8 @@ fn executes_are_tagged_from_the_parse_behind_their_portal() {
         value: "1".into(),
     };
     assert_eq!(
-        p.tag_batch(&reqs, &statements).sets,
+        p.tag_batch(&reqs, &statements, &mut ServerSession::default())
+            .sets,
         [Some(timeout("1")), None, Some(lock), None].map(|s| s.map(Arc::new))
     );
     // The unnamed statement carries over to the next batch.
@@ -631,7 +632,8 @@ fn executes_are_tagged_from_the_parse_behind_their_portal() {
         .map(|m| decode(m, &key, PathInForce::Default).unwrap())
         .collect();
     assert_eq!(
-        p.tag_batch(&next, &statements).sets,
+        p.tag_batch(&next, &statements, &mut ServerSession::default())
+            .sets,
         [Some(Arc::new(timeout("1")))]
     );
 }
@@ -691,7 +693,9 @@ fn a_batch_keeps_no_more_of_its_sets_than_a_transaction() {
                 .map(|m| decode(m, &key, PathInForce::Default).unwrap())
                 .collect();
             let mut p = SessionParams::new(ParamState::default());
-            let sets = p.tag_batch(&reqs, &stored).sets;
+            let sets = p
+                .tag_batch(&reqs, &stored, &mut ServerSession::default())
+                .sets;
             assert_eq!(sets.len(), many);
             let unknown = Some(Arc::new(SetStmt::TooMany));
             let first = sets.iter().take_while(|s| **s != unknown).count();
@@ -744,7 +748,7 @@ fn run_batch(
         path: p.batch_path(&key, None),
         closes: false,
     };
-    let tags = p.tag_batch(&reqs, &client);
+    let tags = p.tag_batch(&reqs, &client, server);
     let mut plan = plan(&reqs, &mut client, &mut prepared, start, &tags, false);
     plan.tag_executes(tags.sets);
     let mut replies = Replies::default();
@@ -863,7 +867,12 @@ fn a_portal_with_a_long_name_is_not_known() {
             .into_iter()
             .map(|m| decode(m, &key, PathInForce::Default).unwrap())
             .collect();
-        p.tag_batch(&reqs, &ClientStatements::new()).sets
+        p.tag_batch(
+            &reqs,
+            &ClientStatements::new(),
+            &mut ServerSession::default(),
+        )
+        .sets
     };
     let set = Some(Arc::new(timeout("1")));
     let batch = vec![
@@ -1032,7 +1041,11 @@ fn tag(p: &mut SessionParams, messages: Vec<Message>) {
         .into_iter()
         .map(|m| decode(m, &key, PathInForce::Default).unwrap())
         .collect();
-    p.tag_batch(&reqs, &ClientStatements::new());
+    p.tag_batch(
+        &reqs,
+        &ClientStatements::new(),
+        &mut ServerSession::default(),
+    );
 }
 
 fn asked(p: &SessionParams) -> Vec<String> {
@@ -1663,7 +1676,7 @@ fn names_of_a_query_in_a_batch_and_of_a_stored_statement() {
     );
     stored.insert(b"s", body.unwrap().1);
     let bind = decode(bind_of("", "s"), &key, PathInForce::Default).unwrap();
-    p.tag_batch(&[bind], &stored);
+    p.tag_batch(&[bind], &stored, &mut ServerSession::default());
     assert_eq!(asked(&p), ["x.a", "x.b"]);
 }
 
@@ -1885,7 +1898,9 @@ fn too_many_local_paths_in_a_batch_are_only_not_known() {
         .into_iter()
         .map(|m| decode(m, &key, PathInForce::Default).unwrap())
         .collect();
-    let sets = p.tag_batch(&reqs, &stmts).sets;
+    let sets = p
+        .tag_batch(&reqs, &stmts, &mut ServerSession::default())
+        .sets;
     let last = sets.iter().flatten().next_back().unwrap();
     assert_eq!(**last, SetStmt::LocalUnknown);
     assert!(sets.iter().flatten().all(|s| **s != SetStmt::TooMany));
