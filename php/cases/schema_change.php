@@ -1,7 +1,7 @@
 <?php
-// A migration adds a column while a statement prepared before it is still held: executing that statement fails
-// with 0A000 (cached plan must not change result type), and a statement prepared after the change sees the new
-// column.
+// A migration adds a column while a statement prepared before it is still held: PostgreSQL refuses that
+// statement with 0A000 (cached plan must not change result type), while the proxy, outside a transaction, prepares it
+// again and the application sees no error. A statement prepared after the change sees the new column either way.
 require __DIR__ . '/lib.php';
 
 $setup = connect('A');
@@ -18,10 +18,14 @@ $old->closeCursor();
 
 $setup->exec('alter table schema_change_t add column b int default 7');
 
-out('stale statement: ' . sqlstate(function () use ($old) {
+// The proxy hides the change; PostgreSQL itself refuses the stale statement.
+$want = env('ARCO_HOST') === 'arco-test-pg' ? '0A000' : 'no error';
+$got = sqlstate(function () use ($old) {
     $old->execute([1]);
-    $old->fetchAll();
-}));
+    check(count($old->fetchAll()) === 1, 'the stale statement returns its row');
+});
+check($got === $want, "stale statement: $got instead of $want");
+out('stale statement: as expected');
 $new = $app->prepare($sql);
 $new->execute([1]);
 $row = $new->fetch(PDO::FETCH_NUM);

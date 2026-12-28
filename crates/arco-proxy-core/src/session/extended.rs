@@ -25,6 +25,15 @@
 //! The server sends buffered replies only at `Sync`, `Flush` or the end of a simple `Query`, so replies are waited
 //! for only while one of those is outstanding ([`Replies::awaiting`]). After a COPY FROM STDIN fed by the client the
 //! batch's `Sync` was consumed by the copy, and the rest of the replies come with the client's next `Sync`.
+//!
+//! # Sending a batch again
+//!
+//! A shared statement goes stale when a schema change alters its result type: PostgreSQL then answers `0A000` to a
+//! `Bind` or `Describe` of it. If nothing of the batch has run by then, the session prepares the statement again and
+//! sends the batch once more. [`repeatable`] says which batches qualify, [`Replies::arm`] starts watching one, and
+//! [`Replies::stale`] recognises the error. While armed, [`Replies`] keeps the undo records of the client's statement
+//! map for replies already passed, so [`Replies::rewind`] can take the whole batch back. It disarms itself at the
+//! first reply to an `Execute` (sent in order, so none has run before it) and at every other error.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -205,6 +214,8 @@ pub(crate) struct Slot {
     /// one): an error saying it is missing, already there, or stale (`0A000`, its result type changed under it) means
     /// the connection's copy cannot be trusted.
     shared: bool,
+    /// For a `Bind` or `Describe` of a shared statement: which.
+    uses: Option<StatementId>,
     /// For an `Execute`: what its statement does to session parameters, set by [`Plan::tag_executes`].
     set: Option<SetStmt>,
 }
@@ -262,15 +273,45 @@ pub(crate) struct Plan {
 
 impl Plan {
     /// Records, for each `Execute` of the batch in order, what its statement does to session parameters.
-    pub(crate) fn tag_executes(&mut self, sets: Vec<Option<SetStmt>>) {
+    pub(crate) fn tag_executes(&mut self, sets: &[Option<SetStmt>]) {
         let executes = self
             .slots
             .iter_mut()
             .filter(|s| matches!(s.kind, Kind::Server(Expect::Execute)));
         for (slot, set) in executes.zip(sets) {
-            slot.set = set;
+            slot.set = set.clone();
         }
     }
+
+    /// Whether some `Bind` or `Describe` of the batch can find a shared statement stale.
+    pub(crate) fn uses_shared(&self) -> bool {
+        self.slots.iter().any(|s| s.uses.is_some())
+    }
+}
+
+/// Whether sending `reqs` again after one of its `Bind`s or `Describe`s failed, with no `Execute` run, has the effect
+/// of sending it once. The failure rolls back the batch's implicit transaction (the caller makes sure there was no
+/// other), so what counts is what outlives it on the connection: the unnamed statement and the portals of held
+/// cursors. The batch must end with `Sync`, and before its first `Execute` it may not use an unnamed statement it did
+/// not parse itself (a later `Parse` may have replaced it) nor close a portal.
+pub(crate) fn repeatable(reqs: &[Request]) -> bool {
+    let mut unnamed = false;
+    reqs.last().is_some_and(Request::is_sync)
+        && reqs
+            .iter()
+            .take_while(|r| !matches!(r, Request::Execute(_)))
+            .all(|r| match r {
+                Request::Parse { name, .. } => {
+                    unnamed |= name.is_empty();
+                    true
+                }
+                Request::Bind { stmt, .. } => unnamed || !stmt.is_empty(),
+                Request::Describe {
+                    kind: b'S', name, ..
+                } => unnamed || !name.is_empty(),
+                Request::Close { kind, .. } => *kind == b'S',
+                _ => true,
+            })
 }
 
 /// Plans `reqs` against the client's statements and those of the server connection that will run them. Changes both
@@ -278,7 +319,7 @@ impl Plan {
 /// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`. A statement to be stored is
 /// reserved in `memory` first.
 pub(crate) fn plan(
-    reqs: Vec<Request>,
+    reqs: &[Request],
     client: &mut ClientStatements,
     server: &mut ServerStatements,
     failed_tx: bool,
@@ -325,6 +366,7 @@ pub(crate) fn refuse_batch(sqlstate: &str, message: &str) -> Plan {
         kind: Kind::Flush,
         undo: Vec::new(),
         shared: false,
+        uses: None,
         set: None,
     });
     Plan {
@@ -342,6 +384,7 @@ fn probe(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &st
         kind: Kind::Replace(error_response("ERROR", sqlstate, message)),
         undo: Vec::new(),
         shared: false,
+        uses: None,
         set: None,
     });
 }
@@ -354,6 +397,7 @@ fn refusal(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &
         kind: Kind::Server(Expect::Sync),
         undo: Vec::new(),
         shared: false,
+        uses: None,
         set: None,
     });
 }
@@ -370,25 +414,25 @@ struct Planner<'a> {
 }
 
 impl Planner<'_> {
-    fn add(&mut self, r: Request) {
+    fn add(&mut self, r: &Request) {
         match r {
             Request::Parse { body, .. } if touches_server_names(body.query()) => {
                 self.fail("42939", RESERVED_NAME);
             }
-            Request::Parse { name, msg, .. } if name.is_empty() => self.raw(&msg, Expect::Parse),
+            Request::Parse { name, msg, .. } if name.is_empty() => self.raw(msg, Expect::Parse),
             Request::Parse { name, body, .. } => self.parse(name, body),
             Request::Bind { stmt, msg } if stmt.is_empty() => {
-                self.shared_portals.remove(portal_name(&msg));
-                self.raw(&msg, Expect::Bind);
+                self.shared_portals.remove(portal_name(msg));
+                self.raw(msg, Expect::Bind);
             }
             Request::Bind { stmt, msg } => {
-                self.shared_portals.remove(portal_name(&msg));
-                if let Some(id) = self.statement(&stmt) {
-                    self.shared_portals.insert(portal_name(&msg).to_vec());
-                    for part in rewrite_bind_parts(&msg, &id.server_name()) {
+                self.shared_portals.remove(portal_name(msg));
+                if let Some(id) = self.statement(stmt) {
+                    self.shared_portals.insert(portal_name(msg).to_vec());
+                    for part in rewrite_bind_parts(msg, &id.server_name()) {
                         self.out.bytes(part);
                     }
-                    self.shared_slot(Kind::Server(Expect::Bind), Vec::new());
+                    self.shared_slot(Kind::Server(Expect::Bind), Vec::new(), Some(id));
                 }
             }
             Request::Describe {
@@ -396,22 +440,26 @@ impl Planner<'_> {
                 name,
                 msg,
             } if !name.is_empty() => {
-                if let Some(id) = self.statement(&name) {
-                    self.out.bytes(rewrite_describe(&msg, &id.server_name()));
-                    self.shared_slot(Kind::Server(Expect::DescribeStatement), Vec::new());
+                if let Some(id) = self.statement(name) {
+                    self.out.bytes(rewrite_describe(msg, &id.server_name()));
+                    self.shared_slot(
+                        Kind::Server(Expect::DescribeStatement),
+                        Vec::new(),
+                        Some(id),
+                    );
                 }
             }
             Request::Describe {
                 kind: b'S', msg, ..
-            } => self.raw(&msg, Expect::DescribeStatement),
-            Request::Describe { msg, .. } => self.raw(&msg, Expect::DescribePortal),
+            } => self.raw(msg, Expect::DescribeStatement),
+            Request::Describe { msg, .. } => self.raw(msg, Expect::DescribePortal),
             Request::Close {
                 kind: b'S', name, ..
             } if !name.is_empty() => {
                 let generation = self.client.generation();
-                let undo = match self.client.take(&name) {
+                let undo = match self.client.take(name) {
                     Some(entry) => vec![Undo::ClientRemoved {
-                        name,
+                        name: name.clone(),
                         entry,
                         generation,
                     }],
@@ -419,32 +467,32 @@ impl Planner<'_> {
                 };
                 self.slot(Kind::Synth(close_complete()), undo);
             }
-            Request::Close { msg, .. } => self.raw(&msg, Expect::Close),
-            Request::Execute(msg) if self.shared_portals.contains(portal_name(&msg)) => {
+            Request::Close { msg, .. } => self.raw(msg, Expect::Close),
+            Request::Execute(msg) if self.shared_portals.contains(portal_name(msg)) => {
                 self.out.message(msg.tag, &msg.payload);
-                self.shared_slot(Kind::Server(Expect::Execute), Vec::new());
+                self.shared_slot(Kind::Server(Expect::Execute), Vec::new(), None);
             }
-            Request::Execute(msg) => self.raw(&msg, Expect::Execute),
-            Request::Sync(msg) => self.raw(&msg, Expect::Sync),
-            Request::Query(msg) if touches_server_names(query_text(&msg)) => {
+            Request::Execute(msg) => self.raw(msg, Expect::Execute),
+            Request::Sync(msg) => self.raw(msg, Expect::Sync),
+            Request::Query(msg) if touches_server_names(query_text(msg)) => {
                 refusal(&mut self.out, &mut self.slots, "42939", RESERVED_NAME);
             }
-            Request::Query(msg) => self.raw(&msg, Expect::Query),
+            Request::Query(msg) => self.raw(msg, Expect::Query),
             Request::Flush(msg) => {
                 self.out.message(msg.tag, &msg.payload);
                 self.slot(Kind::Flush, Vec::new());
             }
             Request::Copy { msg, end } => {
                 self.out.message(msg.tag, &msg.payload);
-                self.slot(Kind::Copy { end }, Vec::new());
+                self.slot(Kind::Copy { end: *end }, Vec::new());
             }
         }
     }
 
     /// A named `Parse`: recorded for the client, and prepared on the server unless the connection has it.
-    fn parse(&mut self, name: Vec<u8>, body: ParseBody) {
+    fn parse(&mut self, name: &[u8], body: &ParseBody) {
         let id = body.id();
-        let duplicate = self.client.contains(&name);
+        let duplicate = self.client.contains(name);
         // In a failed transaction PostgreSQL refuses a Parse before looking at the name, unless the statement ends
         // the transaction. A statement the server lacks is sent and the server decides; one it has is classified
         // here, and anything that cannot be classified is refused.
@@ -458,18 +506,21 @@ impl Planner<'_> {
                 "42P05",
                 &format!(
                     "prepared statement \"{}\" already exists",
-                    String::from_utf8_lossy(&name)
+                    String::from_utf8_lossy(name)
                 ),
             );
         } else if self.client.len() >= MAX_CLIENT_STATEMENTS {
             self.fail("53400", TOO_MANY_STATEMENTS);
-        } else if !self.client.fits(&name, &body) {
+        } else if !self.client.fits(name, body) {
             self.fail("53400", STATEMENTS_TOO_LARGE);
-        } else if let Some(memory) = self.memory.reserve(stored_cost(&name, &body)) {
+        } else if let Some(memory) = self.memory.reserve(stored_cost(name, body)) {
             let generation = self.client.generation();
-            self.client.insert_reserved(&name, body, Some(memory));
-            let (_, body) = self.client.get(&name).expect("just inserted");
-            let undo = vec![Undo::ClientAdded { name, generation }];
+            self.client
+                .insert_reserved(name, body.clone(), Some(memory));
+            let undo = vec![Undo::ClientAdded {
+                name: name.to_vec(),
+                generation,
+            }];
             if self.server.contains(id) {
                 self.slot(Kind::Synth(parse_complete()), undo);
             } else {
@@ -486,15 +537,17 @@ impl Planner<'_> {
             kind,
             undo,
             shared: false,
+            uses: None,
             set: None,
         });
     }
 
-    fn shared_slot(&mut self, kind: Kind, undo: Vec<Undo>) {
+    fn shared_slot(&mut self, kind: Kind, undo: Vec<Undo>, uses: Option<StatementId>) {
         self.slots.push(Slot {
             kind,
             undo,
             shared: true,
+            uses,
             set: None,
         });
     }
@@ -549,7 +602,7 @@ impl Planner<'_> {
         for part in parse {
             self.out.bytes(part);
         }
-        self.shared_slot(kind, undo);
+        self.shared_slot(kind, undo, None);
     }
 }
 
@@ -622,11 +675,74 @@ pub(crate) struct Replies {
     slots: VecDeque<Slot>,
     discarding: bool,
     poisoned: bool,
+    /// The batch may be sent again: the changes to the client's statements made by the slots already passed.
+    armed: Option<Vec<Undo>>,
 }
 
 impl Replies {
     pub(crate) fn push(&mut self, slots: Vec<Slot>) {
         self.slots.extend(slots);
+    }
+
+    /// Watches the batch about to be pushed, which may be sent again as long as this stays armed.
+    pub(crate) fn arm(&mut self) {
+        self.armed = Some(Vec::new());
+    }
+
+    /// From here on the batch must not be sent again.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = None;
+    }
+
+    pub(crate) fn armed(&self) -> bool {
+        self.armed.is_some()
+    }
+
+    /// Takes `msg` if it says that the shared statement of the `Bind` or `Describe` it answers is stale and the batch
+    /// may be sent again; returns the statement. The server now skips to the batch's `Sync`.
+    pub(crate) fn stale(
+        &mut self,
+        msg: &Message,
+        client: &mut ClientStatements,
+        server: &mut ServerStatements,
+    ) -> Option<StatementId> {
+        if !self.armed() || msg.tag != b'E' || sqlstate(&msg.payload) != Some(b"0A000") {
+            return None;
+        }
+        let id = self.slots.front()?.uses?;
+        self.fail_head(client, server);
+        Some(id)
+    }
+
+    /// After [`Replies::stale`] and the ReadyForQuery that followed: takes back what the batch changed in the
+    /// client's statements, so that it can be planned again. What it prepared or closed on the server stays so.
+    pub(crate) fn rewind(
+        &mut self,
+        client: &mut ClientStatements,
+        server: &mut ServerStatements,
+    ) -> Result<(), Violation> {
+        let records = self.armed.take().ok_or(Violation)?;
+        let sync = self.slots.pop_front().ok_or(Violation)?;
+        if !matches!(sync.kind, Kind::Server(Expect::Sync)) || !self.slots.is_empty() {
+            return Err(Violation);
+        }
+        undo(records, client, server);
+        self.discarding = false;
+        Ok(())
+    }
+
+    /// The head slot was answered.
+    fn pass_head(&mut self) {
+        let Some(slot) = self.slots.pop_front() else {
+            return;
+        };
+        if let Some(records) = &mut self.armed {
+            records.extend(
+                slot.undo
+                    .into_iter()
+                    .filter(|u| matches!(u, Undo::ClientAdded { .. } | Undo::ClientRemoved { .. })),
+            );
+        }
     }
 
     /// No reply is outstanding.
@@ -686,7 +802,7 @@ impl Replies {
             match self.slots.front().map(|s| &s.kind) {
                 Some(Kind::Synth(reply)) => {
                     out.extend_from_slice(reply);
-                    self.slots.pop_front();
+                    self.pass_head();
                 }
                 // Outside COPY the server ignores copy messages; a Flush at the head has done its work.
                 Some(Kind::Copy { .. } | Kind::Flush) => {
@@ -768,6 +884,20 @@ impl Replies {
             ),
             None => return Err(Violation),
         };
+        // Only these replies leave a batch that has had no effect. Everything else ends the watch.
+        let harmless = matches!(
+            head,
+            Head::Server(
+                Expect::Parse
+                    | Expect::Bind
+                    | Expect::Close
+                    | Expect::DescribeStatement
+                    | Expect::DescribePortal
+            ) | Head::Swallow(_)
+        ) && msg.tag != b'E';
+        if !harmless {
+            self.disarm();
+        }
         let event = match head {
             Head::Server(expect) => match classify(expect, msg.tag) {
                 Step::Pass => {
@@ -781,7 +911,7 @@ impl Replies {
                 Step::CopyBoth => Event::CopyBoth,
                 Step::End => {
                     write_message(out, msg.tag, &msg.payload);
-                    self.slots.pop_front();
+                    self.pass_head();
                     if msg.tag == b'Z' {
                         self.discarding = false;
                         Event::Ready(*msg.payload.first().ok_or(Violation)?)
@@ -799,7 +929,7 @@ impl Replies {
             },
             Head::Swallow(expect) => match classify(expect, msg.tag) {
                 Step::End => {
-                    self.slots.pop_front();
+                    self.pass_head();
                     Event::Relayed
                 }
                 Step::Error => {
@@ -983,9 +1113,9 @@ mod tests {
 
         /// Plans `msgs`, returns what goes to the server.
         fn send(&mut self, msgs: Vec<Message>) -> Vec<(char, String)> {
-            let reqs = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
+            let reqs: Vec<Request> = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
             let plan = plan(
-                reqs,
+                &reqs,
                 &mut self.client,
                 &mut self.server,
                 self.failed_tx,
@@ -1623,5 +1753,116 @@ mod tests {
         assert!(decode_test(m(b'C', b"S")).is_err());
         assert!(decode_test(m(b'D', b"Sname\0")).is_ok());
         assert!(decode_test(m(b'S', b"")).is_ok());
+    }
+
+    /// Before the first `Execute` a batch sent again must not depend on what its first send left on the connection.
+    #[test]
+    fn repeatable_batches() {
+        let s = || ok(b'S');
+        let cases = [
+            (true, vec![bind("s1"), execute(), s()]),
+            (true, vec![parse("s1", "x"), target(b'D', b'S', "s1"), s()]),
+            (
+                true,
+                vec![parse("", "x"), bind(""), bind("s1"), execute(), s()],
+            ),
+            (true, vec![target(b'C', b'S', ""), bind("s1"), s()]),
+            (
+                true,
+                vec![bind("s1"), execute(), target(b'C', b'P', ""), bind(""), s()],
+            ),
+            // Without its Sync.
+            (false, vec![bind("s1"), execute(), ok(b'H')]),
+            (false, vec![bind("s1"), execute(), m(b'Q', b"x\0")]),
+            // The second send would bind "x" where the first bound an older unnamed statement.
+            (false, vec![bind(""), parse("", "x"), bind("s1"), s()]),
+            (
+                false,
+                vec![target(b'D', b'S', ""), parse("", "x"), bind("s1"), s()],
+            ),
+            // The portal of a held cursor would be gone.
+            (false, vec![target(b'C', b'P', "c"), bind("s1"), s()]),
+        ];
+        for (i, (want, msgs)) in cases.into_iter().enumerate() {
+            let reqs: Vec<Request> = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
+            assert_eq!(repeatable(&reqs), want, "case {i}");
+        }
+    }
+
+    fn stale_error() -> Message {
+        let e = error_response("ERROR", "0A000", "stale");
+        m(b'E', &e[5..])
+    }
+
+    impl World {
+        fn stale(&mut self) -> Option<StatementId> {
+            self.replies
+                .stale(&stale_error(), &mut self.client, &mut self.server)
+        }
+    }
+
+    /// Taking a batch back restores the client's statements, whether their messages were answered or skipped, and
+    /// keeps what the server did prepare.
+    #[test]
+    fn rewind_restores_the_client_statements() {
+        let mut w = World::new(10);
+        let stale = body("select stale").id();
+        w.server.insert(stale);
+        w.client.insert(b"gone", body("select 1"));
+        w.client.insert(b"late", body("select 2"));
+        w.replies.arm();
+        w.send(vec![
+            target(b'C', b'S', "gone"),
+            parse("gone", "select 3"),
+            parse("s1", "select stale"),
+            bind("s1"),
+            target(b'C', b'S', "late"),
+            parse("late", "select 4"),
+            execute(),
+            ok(b'S'),
+        ]);
+        w.reply(vec![ok(b'1')]);
+        assert_eq!(w.stale(), Some(stale));
+        assert!(w.replies.awaiting());
+        assert!(w.replies.rewind(&mut w.client, &mut w.server).is_ok());
+        assert!(w.replies.is_empty() && !w.replies.discarding() && !w.replies.take_poisoned());
+        assert_eq!(w.client.len(), 2);
+        assert_eq!(w.client.get(b"gone").unwrap().0, body("select 1").id());
+        assert_eq!(w.client.get(b"late").unwrap().0, body("select 2").id());
+        assert!(w.server.contains(body("select 3").id()));
+        assert!(!w.server.contains(body("select 4").id()));
+    }
+
+    #[test]
+    fn stale_is_only_reported_before_anything_ran() {
+        let mut w = World::new(10);
+        w.client.insert(b"a", body("select 1"));
+        w.server.insert(body("select 1").id());
+        let batch = || vec![bind("a"), execute(), bind("a"), execute(), ok(b'S')];
+        // Not watched.
+        w.send(batch());
+        assert_eq!(w.stale(), None);
+        w.reply(vec![stale_error(), rfq()]);
+        assert!(w.replies.take_poisoned());
+
+        // The first Execute was answered.
+        w.replies.arm();
+        w.send(batch());
+        w.reply(vec![ok(b'2')]);
+        assert!(w.replies.armed());
+        w.reply(vec![m(b'D', b"\0\0")]);
+        assert!(!w.replies.armed());
+        w.reply(vec![m(b'C', b"SELECT 1\0")]);
+        assert_eq!(w.stale(), None);
+        w.reply(vec![stale_error(), rfq()]);
+        assert!(w.replies.take_poisoned());
+
+        // The error answers an Execute.
+        w.replies.arm();
+        w.send(batch());
+        w.reply(vec![ok(b'2')]);
+        assert_eq!(w.stale(), None);
+        w.reply(vec![stale_error(), rfq()]);
+        assert!(!w.replies.armed());
     }
 }

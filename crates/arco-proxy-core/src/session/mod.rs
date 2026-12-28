@@ -16,6 +16,14 @@
 //! `memory_limit` ([`crate::memory`]). A batch that does not fit is dropped and answered `ERROR 53200`, and the rest
 //! up to `Sync` is skipped, as after any error.
 //!
+//! # Statements that went stale
+//!
+//! A batch that a shared statement fails with `0A000` after a schema change is sent once more, with the statement
+//! prepared again, if nothing of it can have run: it started outside a transaction, ends with `Sync`, and no `Execute`
+//! was answered before the error (see [`Retry`]). No reply is held back for this: replies are written to the client in
+//! chunks or at ReadyForQuery anyway, and the first write ends the chance of a second send. In every other case the
+//! client gets the error and the connection is closed when its transaction ends.
+//!
 //! # Bounds on the client
 //!
 //! While a connection is held, a client that does not accept a whole chunk of output (64 KiB, or what is left) within
@@ -72,9 +80,9 @@ use crate::protocol::{
 };
 use crate::server::{Outgoing, ServerConn, ServerError, WritePos};
 use extended::{Event, IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Replies, Request};
-use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams};
+use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams, SetStmt};
 use statements::{
-    ClientStatements, Deallocate, StatementKey, parse_deallocate, touches_server_names,
+    ClientStatements, Deallocate, StatementId, StatementKey, parse_deallocate, touches_server_names,
 };
 use stream::{ClientStream, FrontendReader};
 
@@ -424,6 +432,7 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         batch_bytes: 0,
         batch_memory: None,
         replies: Replies::default(),
+        retry: None,
         unsynced: false,
         poisoned: false,
         params: SessionParams::new(startup_params.clone().unwrap_or_default()),
@@ -478,6 +487,8 @@ struct Session<S, C: Connector> {
     batch_memory: Option<Reservation>,
     /// Replies still owed for what was sent, and whether the server skips to the next `Sync`.
     replies: Replies,
+    /// The batch being answered, while it may still have to be sent again.
+    retry: Option<Retry>,
     /// Extended-protocol messages reached the server after its last ReadyForQuery.
     unsynced: bool,
     /// The held connection's prepared statements are not what the proxy recorded: discard it instead of releasing
@@ -487,6 +498,28 @@ struct Session<S, C: Connector> {
     params: SessionParams,
     /// The client's cancel pid, linked to the held connection (0 before it is issued: never registered).
     cancel_pid: i32,
+}
+
+/// A batch that was sent and may be sent once more: nothing of it has run yet as far as the replies tell, and none of
+/// its replies was written to the client. Dropped, with its memory, as soon as that is no longer so.
+struct Retry {
+    reqs: Vec<Request>,
+    /// What each `Execute` does to session parameters.
+    sets: Vec<Option<SetStmt>>,
+    memory: Option<Reservation>,
+    /// Where the batch's replies start in `Session::out`.
+    start: usize,
+    stale: Option<Stale>,
+}
+
+/// The error that found a shared statement stale, withheld from the client.
+struct Stale {
+    statement: StatementId,
+    error: Message,
+    /// Where the error belongs in `Session::out`: the batch's earlier replies end here.
+    at: usize,
+    /// The ReadyForQuery that ended the failed batch, once it came.
+    ready: Option<Message>,
 }
 
 enum Next {
@@ -617,6 +650,8 @@ where
         limit: Option<Duration>,
         setting: &'static str,
     ) -> Result<(), SessionError> {
+        // What the client was sent cannot be taken back.
+        self.end_retry();
         for chunk in self.out.chunks(FLUSH_AT) {
             within(limit, setting, self.stream.write_all(chunk)).await?;
         }
@@ -932,7 +967,9 @@ where
             return self.flush().await;
         }
         self.batch_bytes = 0;
-        // Kept until the batch is written to the server, or dropped on the way.
+        // Only a connection checked out for this batch is known to have no transaction, explicit or implicit.
+        let fresh = self.checkout.is_none();
+        // Kept until the batch is written to the server and will not be sent again, or dropped on the way.
         let memory = self.batch_memory.take();
         let mut reqs = Vec::with_capacity(self.batch.len());
         let search_path = self.params.search_path().map(str::to_owned);
@@ -972,14 +1009,133 @@ where
         let failed_tx = conn.tx_status() == b'E';
         let sets = self.params.tag_batch(&reqs, &self.statements);
         let mut plan = extended::plan(
-            reqs,
+            &reqs,
             &mut self.statements,
             conn.statements_mut(),
             failed_tx,
             &self.shared.memory,
         );
-        plan.tag_executes(sets);
+        plan.tag_executes(&sets);
+        if !(fresh && plan.uses_shared() && extended::repeatable(&reqs)) {
+            drop(reqs);
+            return self.send_plan(plan, memory).await;
+        }
+        self.replies.arm();
+        self.retry = Some(Retry {
+            reqs,
+            sets,
+            memory,
+            start: self.out.len(),
+            stale: None,
+        });
+        self.send_plan(plan, None).await?;
+        match self.retry.take() {
+            Some(retry) => self.send_again(retry).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The batch being answered will not be sent again.
+    fn end_retry(&mut self) {
+        self.replies.disarm();
+        self.retry = None;
+    }
+
+    /// The first send of the batch failed on a stale statement and was answered to ReadyForQuery: closes the statement
+    /// on the server and sends the batch once more on the same connection, this time without a way back. If that
+    /// cannot be done the client gets the error.
+    async fn send_again(&mut self, retry: Retry) -> Result<(), SessionError> {
+        let Retry {
+            reqs,
+            sets,
+            memory,
+            start,
+            stale,
+        } = retry;
+        let Some(Stale {
+            statement,
+            error,
+            at,
+            ready: Some(ready),
+        }) = stale
+        else {
+            return self.desync().await;
+        };
+        let idle = ready.payload.first() == Some(&b'I');
+        if !idle || !self.close_statement(statement).await? {
+            drop((reqs, memory));
+            return self.give_up(error, at, ready).await;
+        }
+        let conn = self.checkout.as_mut().expect("a retry needs a connection");
+        let server = conn.statements_mut();
+        server.remove(statement);
+        if self.replies.rewind(&mut self.statements, server).is_err() {
+            return self.desync().await;
+        }
+        // The first send's replies go; notices and parameter values that came after them stay.
+        let later = self.out.split_off(at);
+        self.out.truncate(start);
+        self.out.unsplit(later);
+        let mut plan = extended::plan(
+            &reqs,
+            &mut self.statements,
+            conn.statements_mut(),
+            false,
+            &self.shared.memory,
+        );
+        plan.tag_executes(&sets);
+        drop(reqs);
         self.send_plan(plan, memory).await
+    }
+
+    /// Closes a server-side statement between two batches. Returns false if the server answered with an error.
+    async fn close_statement(&mut self, statement: StatementId) -> Result<bool, SessionError> {
+        let mut target = vec![b'S'];
+        target.extend_from_slice(statement.server_name().as_bytes());
+        target.push(0);
+        let mut close = BytesMut::new();
+        write_message(&mut close, b'C', &target);
+        write_message(&mut close, b'S', &[]);
+        let conn = self.checkout.as_mut().expect("a retry needs a connection");
+        if conn.send(&close).await.is_err() {
+            return self.server_lost().await.map(|()| false);
+        }
+        let mut closed = false;
+        loop {
+            let Ok(msg) = conn.recv().await else {
+                return self.server_lost().await.map(|()| false);
+            };
+            match msg.tag {
+                b'3' => closed = true,
+                b'E' if is_fatal(&msg.payload) => {
+                    return self.server_lost().await.map(|()| false);
+                }
+                b'E' => closed = false,
+                b'S' => self.params.relay_status(&msg, &mut self.out),
+                b'N' | b'A' => write_message(&mut self.out, msg.tag, &msg.payload),
+                b'Z' if conn.tx_status() == b'I' => return Ok(closed),
+                _ => return self.desync().await.map(|()| false),
+            }
+        }
+    }
+
+    /// The batch cannot be sent again: the client gets the withheld `error` in its place, as if no second send had
+    /// been considered, and the connection is closed when its transaction ends.
+    async fn give_up(
+        &mut self,
+        error: Message,
+        at: usize,
+        ready: Message,
+    ) -> Result<(), SessionError> {
+        self.replies.disarm();
+        self.poisoned = true;
+        let later = self.out.split_off(at);
+        write_message(&mut self.out, error.tag, &error.payload);
+        self.out.unsplit(later);
+        let conn = self.checkout.as_mut().expect("a retry needs a connection");
+        self.params
+            .on_batch_reply(&error, conn.session_mut(), &self.replies);
+        self.on_server(ready).await.map(drop)
     }
 
     /// Sends a planned batch on the held connection and relays the replies. `memory`: the budget held by the client
@@ -997,7 +1153,8 @@ where
         self.exchange(plan.out, memory).await
     }
 
-    /// Writes `batch` to the server while relaying its replies, then relays the rest of them.
+    /// Writes `batch` to the server while relaying its replies, then relays the rest of them. If the batch failed on a
+    /// stale statement and may be sent again, returns at its ReadyForQuery with `retry` still set.
     async fn exchange(
         &mut self,
         batch: Outgoing,
@@ -1021,6 +1178,13 @@ where
                 client_copy = false;
                 self.copy_in().await?;
             }
+            if let Some(Retry {
+                stale: Some(Stale { ready: Some(_), .. }),
+                ..
+            }) = &self.retry
+            {
+                return Ok(());
+            }
             // The server sends nothing more before the client's next Sync or Flush (after a COPY fed by the client).
             if !self.replies.awaiting() {
                 return self.flush_or_drop().await;
@@ -1036,17 +1200,43 @@ where
         }
     }
 
-    /// Passes one server message through the reply slots. Returns whether COPY data must now come from the client.
+    /// Passes one server message through the reply slots, unless it belongs to a batch that is to be sent again. Returns
+    /// whether COPY data must now come from the client.
     async fn on_server(&mut self, msg: Message) -> Result<bool, SessionError> {
         if msg.tag == b'E' && is_fatal(&msg.payload) {
             return self.server_lost().await.map(|()| false);
         }
         if msg.tag == b'S' {
-            // As for a simple Query; the reply slots let ParameterStatus through anywhere.
+            // As for a simple Query; the reply slots let ParameterStatus through anywhere. It is not part of the
+            // batch's replies, so the client must get it even if they are taken back.
+            if self.retry.as_ref().is_some_and(|r| r.stale.is_none()) {
+                self.end_retry();
+            }
             self.params.relay_status(&msg, &mut self.out);
             return Ok(false);
         }
+        if let Some(stale) = self.retry.as_mut().and_then(|r| r.stale.as_mut()) {
+            // The failed batch runs out: nothing but its ReadyForQuery is left.
+            match msg.tag {
+                b'N' | b'A' => write_message(&mut self.out, msg.tag, &msg.payload),
+                b'Z' if stale.ready.is_none() => stale.ready = Some(msg),
+                _ => return self.desync().await.map(|()| false),
+            }
+            return Ok(false);
+        }
         let conn = self.checkout.as_mut().expect("a reply needs a connection");
+        if let Some(retry) = &mut self.retry {
+            let server = conn.statements_mut();
+            if let Some(statement) = self.replies.stale(&msg, &mut self.statements, server) {
+                retry.stale = Some(Stale {
+                    statement,
+                    error: msg,
+                    at: self.out.len(),
+                    ready: None,
+                });
+                return Ok(false);
+            }
+        }
         if clears_statements(&msg) {
             self.statements.clear();
             conn.statements_mut().clear();
@@ -1061,6 +1251,9 @@ where
         );
         if self.replies.take_poisoned() {
             self.poisoned = true;
+        }
+        if !self.replies.armed() {
+            self.retry = None;
         }
         match event {
             Err(_) => self.desync().await.map(|()| false),
@@ -1882,6 +2075,197 @@ mod tests {
         expect_refusal(&mut c).await;
         assert_eq!(until_ready(&mut c).await, "ZI");
         assert!((100..200).contains(&shared.memory_used()));
+    }
+
+    /// What [`stale_server`] does around the error for a stale statement.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Quirk {
+        None,
+        /// A ParameterStatus comes just before the error.
+        StatusBefore,
+        /// A ParameterStatus and a notice come between the error and ReadyForQuery.
+        StatusAfter,
+        /// The ReadyForQuery after the error reports a failed transaction.
+        NotIdle,
+        /// The `Close` of the stale statement fails.
+        CloseFails,
+    }
+
+    struct StaleServer {
+        quirk: Quirk,
+        /// The tags of all messages received after login.
+        log: Mutex<String>,
+        /// Each `Bind` takes a permit before it is answered.
+        binds: tokio::sync::Semaphore,
+    }
+
+    /// A scripted PostgreSQL on which the first `Bind` finds its statement stale, and every one after it until the
+    /// statement is closed.
+    async fn stale_server(listener: TcpListener, server: Arc<StaleServer>) {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let server = server.clone();
+            tokio::spawn(async move {
+                read_startup(&mut s).await.unwrap();
+                let mut out = BytesMut::new();
+                write_message(&mut out, b'R', &0i32.to_be_bytes());
+                out.extend_from_slice(&parameter_status("server_version", "16.0"));
+                out.extend_from_slice(&backend_key_data(1, &[0; 4]));
+                out.extend_from_slice(&ready_for_query(b'I'));
+                s.write_all(&out).await.unwrap();
+                let mut buf = BytesMut::new();
+                let (mut stale, mut skipping, mut status) = (true, false, b'I');
+                while let Ok(m) = read_message(&mut s, &mut buf).await {
+                    server.log.lock().unwrap().push(m.tag as char);
+                    let mut r = BytesMut::new();
+                    match m.tag {
+                        b'S' => {
+                            skipping = false;
+                            r.extend_from_slice(&ready_for_query(status));
+                        }
+                        _ if skipping => {}
+                        b'P' => write_message(&mut r, b'1', &[]),
+                        b'B' => {
+                            server.binds.acquire().await.unwrap().forget();
+                            if !stale {
+                                write_message(&mut r, b'2', &[]);
+                            } else {
+                                if server.quirk == Quirk::StatusBefore {
+                                    r.extend_from_slice(&parameter_status("a", "1"));
+                                }
+                                r.extend_from_slice(&error_response("ERROR", "0A000", "stale"));
+                                if server.quirk == Quirk::StatusAfter {
+                                    r.extend_from_slice(&parameter_status("a", "1"));
+                                    write_message(&mut r, b'N', b"SNOTICE\0\0");
+                                }
+                                if server.quirk == Quirk::NotIdle {
+                                    status = b'E';
+                                }
+                                skipping = true;
+                            }
+                        }
+                        b'C' if server.quirk == Quirk::CloseFails => {
+                            r.extend_from_slice(&error_response("ERROR", "57014", "canceled"));
+                            skipping = true;
+                        }
+                        b'C' => {
+                            stale = false;
+                            write_message(&mut r, b'3', &[]);
+                        }
+                        b'E' => r.extend_from_slice(&command_complete("SELECT 0")),
+                        _ => {}
+                    }
+                    if s.write_all(&r).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// A client that prepared `s` on the pool's only connection, where the statement has gone stale.
+    async fn stale_setup(
+        quirk: Quirk,
+        binds: usize,
+    ) -> (
+        Arc<Shared<UpstreamConnector>>,
+        Arc<StaleServer>,
+        DuplexStream,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Arc::new(StaleServer {
+            quirk,
+            log: Mutex::default(),
+            binds: tokio::sync::Semaphore::new(binds),
+        });
+        tokio::spawn(stale_server(listener, server.clone()));
+        let cfg = Arc::new(config(port));
+        let shared = Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
+            .await
+            .unwrap();
+        let shared = Arc::new(shared);
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut c, b'P', &parse_payload("s", 1000)).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "1ZI");
+        server.log.lock().unwrap().clear();
+        (shared, server, c)
+    }
+
+    /// `Bind` of `s` with a parameter of 1000 bytes, `Execute`, `Sync`.
+    async fn run_statement(c: &mut DuplexStream) {
+        let mut bind = b"\0s\0\0\0\0\x01".to_vec();
+        bind.extend_from_slice(&1000i32.to_be_bytes());
+        bind.extend_from_slice(&[b'x'; 1000]);
+        bind.extend_from_slice(&[0, 0]);
+        send(c, b'B', &bind).await;
+        send(c, b'E', &[0; 5]).await;
+        send(c, b'S', b"").await;
+    }
+
+    fn connections(shared: &Shared<UpstreamConnector>) -> usize {
+        let key = PoolKey {
+            database: "d".into(),
+            user: "u".into(),
+        };
+        let stats = shared.registry.pool(&key).unwrap().stats();
+        stats.active + stats.idle
+    }
+
+    /// The batch stays reserved while it may be needed again, and is given back once.
+    #[tokio::test]
+    async fn a_batch_sent_again_is_reserved_until_its_outcome_is_known() {
+        let (shared, server, mut c) = stale_setup(Quirk::None, 0).await;
+        let stored = shared.memory_used();
+        run_statement(&mut c).await;
+        // The server has the whole first send and has not answered it.
+        while *server.log.lock().unwrap() != "B" {
+            tokio::task::yield_now().await;
+        }
+        assert!(shared.memory_used() > stored + 1000);
+        server.binds.add_permits(2);
+        assert_eq!(until_ready(&mut c).await, "2CZI");
+        assert_eq!(shared.memory_used(), stored);
+        assert_eq!(*server.log.lock().unwrap(), "BESCSPBES");
+        assert_eq!(connections(&shared), 1);
+    }
+
+    /// What the server says on its own account after the error reaches the client once.
+    #[tokio::test]
+    async fn notices_after_the_stale_error_are_kept() {
+        let (_shared, server, mut c) = stale_setup(Quirk::StatusAfter, 2).await;
+        run_statement(&mut c).await;
+        assert_eq!(until_ready(&mut c).await, "SN2CZI");
+        assert_eq!(*server.log.lock().unwrap(), "BESCSPBES");
+    }
+
+    /// Where the second send is ruled out the client gets the error, and the connection goes.
+    #[tokio::test]
+    async fn a_batch_that_cannot_be_sent_again_reports_the_error() {
+        for (quirk, sent, seen) in [
+            (Quirk::StatusBefore, "BES", "SEZI"),
+            (Quirk::CloseFails, "BESCS", "EZI"),
+            (Quirk::NotIdle, "BES", "EZE"),
+        ] {
+            let (shared, server, mut c) = stale_setup(quirk, 2).await;
+            let stored = shared.memory_used();
+            run_statement(&mut c).await;
+            assert_eq!(until_ready(&mut c).await, seen);
+            assert_eq!(*server.log.lock().unwrap(), sent);
+            assert_eq!(shared.memory_used(), stored);
+            if quirk == Quirk::NotIdle {
+                assert_eq!(connections(&shared), 1, "held by the failed transaction");
+                drop(c);
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while connections(&shared) > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the connection is discarded");
+        }
     }
 
     /// Size of the large replies of [`stall_server`]: far beyond the client buffer of [`stalled_client`], far below

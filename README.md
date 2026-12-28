@@ -75,10 +75,13 @@ and 18.
   of the same (database, user) pool that prepare the same text with the same `search_path`. A client must not use
   statement names of the form `ARCO_...` in SQL. SQL-level `PREPARE` and `EXECUTE` sent as queries are not tracked:
   they run on whatever server connection the transaction gets.
-- **After a schema change, a statement prepared before it can fail once per server connection** with `0A000`
-  (`cached plan must not change result type`), for example after a migration adds a column to a table it reads. The
-  proxy then closes that server connection, so it cannot fail there again; a retry can still land on another
-  connection that holds the old statement. Applications should retry the request.
+- **After a schema change, a statement prepared before it is prepared again.** When, for example, a migration adds a
+  column to a table a prepared statement reads, PostgreSQL refuses the old statement with `0A000` (`cached plan must
+  not change result type`). Outside a transaction the proxy prepares it again and repeats the batch, once and only if
+  nothing of it has run, so the client sees no error. Inside a transaction, or after an earlier statement of the same
+  pipeline has run, the client gets the error and the proxy closes that server connection when the transaction ends;
+  a retry can still land on another connection that holds the old statement. Applications should retry the
+  transaction.
 - **`DEALLOCATE name` and `DEALLOCATE ALL`** sent as a query are answered by the proxy and only remove the client's
   own statements; so is a protocol `Close`. `DISCARD ALL` is forwarded and clears the client's statements too.
 - **Session settings.** The proxy tracks, per client, its startup parameters and each session-level `SET` it can read
