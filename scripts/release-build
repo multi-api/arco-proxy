@@ -2,8 +2,9 @@
 # Build what is published, for this machine's architecture or the one given (another one is emulated: slow).
 # Usage: scripts/release-build [--check] [amd64|arm64]
 # Writes dist/arco-proxy-<version>-linux-<arch>, a static binary, its .sha256 and dist/THIRD-PARTY-LICENSES, the licences
-# of what the binary contains, and loads the image arco-proxy:<version>, which holds the same. Pushes nothing. Needs only
-# Docker.
+# of what the binary contains, copies LICENSE and NOTICE beside them, and loads the image arco-proxy:<version>, which holds
+# the same. Pushes nothing. Needs only Docker. Two runs at once are not supported: they share dist/, the name of the image
+# and arco-test-pg.
 # --check then tests the two. It uses the arco-test-pg of scripts/test-pg.sh: if that is not running, it is started, and
 # removed at the end.
 set -euo pipefail
@@ -26,7 +27,7 @@ id="arco-release-$$" started_pg=0 made_network=0
 cleanup() {
   trap '' HUP INT TERM
   docker rm -f -v "$id-tools" "$id-files" "$id-bare" "$id-proxy" "$id-psql" >/dev/null 2>&1 || true
-  [ "$started_pg" = 0 ] || scripts/test-pg.sh down
+  [ "$started_pg" = 0 ] || scripts/test-pg.sh down || true
   [ "$made_network" = 0 ] || docker network rm arco-test >/dev/null 2>&1 || true
   rm -rf "$work"
 }
@@ -45,6 +46,7 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum 
 mv "$work/binary/arco-proxy" "dist/$file"
 chmod 755 "dist/$file"
 mv "$work/binary/THIRD-PARTY-LICENSES" dist/
+cp LICENSE NOTICE dist/
 (cd dist && sha256 "$file" >"$file.sha256")
 echo "dist/$file: $(wc -c <"dist/$file" | tr -d ' ') bytes"
 echo "$image ($platform)"

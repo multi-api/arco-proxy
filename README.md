@@ -274,7 +274,7 @@ use `memory_limit`, a few KB for each idle client, and that part.
   without a connection and 4.2 MiB with 20 idle clients and 20 free server connections; with TLS on both sides 4.6 and 6.7 MiB.
   A release build with glibc takes about 1.5 MiB more
 - what stays with the process after large replies. With the same binary, 20 clients that were idle again after a row of 64 MiB
-  each left it 1.3 MiB larger than before, and 1.6 MiB with TLS on both sides; with glibc up to 6.1 MiB. It can grow with the
+  each left it 1.3 MiB larger than before, and 1.6 MiB with TLS on both sides; with glibc up to 6.7 MiB. It can grow with the
   number of threads, one for each processor
 - connections that have not logged in, up to `max_unauthenticated` (2,000 by default) besides `max_clients`. The proxy takes no
   startup packet longer than 10,000 bytes and no message of the login longer than 8 KiB, but the TLS library takes a handshake

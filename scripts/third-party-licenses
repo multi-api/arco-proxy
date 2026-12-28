@@ -1,7 +1,8 @@
 #!/bin/sh
 # Prints the licences of what is in the release binary besides the code of this repository: every crate it is built
 # from, with its version, its licence and the files in which its authors state it, each text once; then the same for the
-# Rust standard library and the C library. Fails if there is no such file for one of them.
+# Rust standard library and the C library. Fails if there is no such file for one of them, or if nobody has accepted the
+# licence of a crate.
 # The Dockerfile runs it after the build, with the same toolchain: it is for the architecture and C library it runs on.
 # `cargo tree` and not `cargo metadata`: there is nothing in that image to read JSON with, and the latter also lists
 # what only the tests turn on.
@@ -10,6 +11,8 @@ cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fail() { echo "third-party-licenses: $*" >&2; exit 1; }
+# The licences that may go into the binary: those its crates have today, all permissive. Read a new one before adding it.
+accepted="Apache-2.0 BSD-2-Clause BSD-3-Clause ISC MIT MIT-0 Unicode-3.0 Zlib"
 line=--------------------------------------------------------------------------------
 count=0
 
@@ -24,6 +27,30 @@ text() {
   printf ' [%s]' "$(cat "$work/$sum")" >>"$work/list"
 }
 
+# may_use <expression>: whether the licences in $accepted are enough for an SPDX expression: one side of an OR, both of an
+# AND, which binds tighter. "/" is an old way to write OR. An exception (WITH) is a part of the name, so none is accepted.
+may_use() {
+  awk -v accepted="$accepted" -v expression="$1" '
+    function either(  yes) { yes = both(); while (token[at] == "OR") { at++; if (both()) yes = 1 } return yes }
+    function both(  yes) { yes = one(); while (token[at] == "AND") { at++; if (!one()) yes = 0 } return yes }
+    function one(  yes, name) {
+      if (token[at] == "(") { at++; yes = either(); return token[at++] == ")" && yes }
+      name = token[at++]
+      if (token[at] == "WITH") { name = name " WITH " token[at + 1]; at += 2 }
+      return name in known
+    }
+    BEGIN {
+      count = split(accepted, names, " ")
+      for (i = 1; i <= count; i++) known[names[i]] = 1
+      gsub(/[()]/, " & ", expression)
+      gsub("/", " OR ", expression)
+      count = split(expression, token, " ")
+      at = 1
+      yes = either()
+      exit !(yes && at == count + 1)
+    }'
+}
+
 host="$(rustc -vV | sed -n 's/^host: //p')"
 cargo tree --locked -p arco-proxy -e normal --target "$host" --prefix none --no-dedupe --format '{p}|{l}' >"$work/tree"
 # Those with a path are the crates of this repository.
@@ -31,12 +58,14 @@ grep -v ' (/' "$work/tree" | sed 's/ (proc-macro)//; s/|/ /; s/ v/ /' | sort -u 
 [ -s "$work/crates" ] || fail "cargo tree lists no crate"
 while read -r name version licence; do
   [ -n "$licence" ] || fail "$name $version does not say its licence"
+  may_use "$licence" || fail "nobody has accepted the licence of $name $version: $licence"
   dir="$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -mindepth 2 -maxdepth 2 -name "$name-$version")"
   [ -d "$dir" ] || fail "no source of $name $version"
   # Also those of the C code that some of them bring.
   find "$dir" -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' \) \
     ! -name '*.rs' | sort >"$work/files"
-  [ -s "$work/files" ] || fail "no licence file in $name $version"
+  # A notice or a list of authors alone does not say what is allowed.
+  grep -Eiq '/(licen[cs]e|copying)[^/]*$' "$work/files" || fail "no licence file in $name $version"
   printf '%s %s, %s:' "$name" "$version" "$licence" >>"$work/list"
   while read -r file; do text "$name $version, ${file#"$dir"/}" "$file"; done <"$work/files"
   echo >>"$work/list"
@@ -54,7 +83,9 @@ case "$host" in *-musl)
   # of musl in those of `libm`, a translation of a part of it.
   awk '/<h3>.* libm-[0-9]/ {found = 1} found && /<pre>/ {on = 1; next} on && /<\/pre>/ {exit} on' "$rust/COPYRIGHT.html" |
     sed 's/&#34;/"/g; s/&#39;/'"'"'/g; s/&#60;/</g; s/&#62;/>/g; s/&#38;/\&/g' >"$work/musl"
-  grep -q 'Rich Felker' "$work/musl" && grep -q 'Permission is hereby granted' "$work/musl" || fail "no licence of musl"
+  for words in 'Rich Felker' 'Permission is hereby granted'; do
+    grep -q "$words" "$work/musl" || fail "no licence of musl"
+  done
   printf 'musl, the C library, MIT:' >>"$work/list"
   text "musl, from the notices of libm" "$work/musl"
   echo >>"$work/list" ;;
