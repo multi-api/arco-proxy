@@ -738,6 +738,217 @@ async fn copy_in_through_extended_protocol() {
     assert_eq!(values(&r), vec!["3"]);
 }
 
+/// Adds to `got` all that comes until nothing has for a while, or the end of the stream. `expected` messages are waited
+/// for longer.
+async fn until_quiet(
+    c: &mut RawClient,
+    got: &mut Vec<arco_proxy_core::protocol::Message>,
+    expected: usize,
+) {
+    loop {
+        let quiet = if got.len() < expected { 1000 } else { 100 };
+        let next = tokio::time::timeout(Duration::from_millis(quiet), c.try_recv());
+        let Ok(Some(m)) = next.await else { return };
+        got.push(m);
+    }
+}
+
+/// A COPY that fails: the client gets, step by step, the messages that a direct connection gives it. How many
+/// ReadyForQuery that are depends on whether the server read the `Sync` sent with `Execute` as input of the COPY before
+/// it failed. The connection is then of use to others.
+#[tokio::test]
+async fn a_failed_copy_is_answered_as_by_the_server() {
+    let Some(env) = setup_sized("failedcopy", "", 1).await else {
+        return;
+    };
+    let mut direct = env.direct().await;
+    for sql in [
+        format!("create schema authorization \"{}\"", env.name),
+        "create table refused (a int)".to_string(),
+        "create table slowly (a int)".to_string(),
+        "create table checked (a int check (a > 0))".to_string(),
+        "create table judged (a int)".to_string(),
+        "create function no() returns trigger language plpgsql as $$ begin \
+         if tg_table_name = 'slowly' then perform pg_sleep(0.3); end if; \
+         if tg_level = 'ROW' and new.a > 0 then return new; end if; \
+         raise exception 'no'; end $$"
+            .to_string(),
+        "create trigger t before insert on refused for each statement execute function no()".into(),
+        "create trigger t before insert on slowly for each statement execute function no()".into(),
+        "create trigger t before insert on judged for each row execute function no()".into(),
+    ] {
+        assert_eq!(tags(&direct.query(&sql).await), "CZ", "{sql}");
+    }
+    let start = |table: &str, end: Frame| {
+        let copy = format!("copy {table} from stdin");
+        [run("", &copy), vec![end]].concat()
+    };
+    let simple = |table: &str| vec![query(&format!("copy {table} from stdin"))];
+    let data = |rows: &str| (b'd', rows.as_bytes().to_vec());
+    let done = || (b'c', Vec::new());
+    let fail = || (b'f', b"enough\0".to_vec());
+    let another = [run("", "select 2"), vec![sync()]].concat();
+    // What is sent at once, and what a direct connection answers to it.
+    type Steps = Vec<(Vec<Frame>, &'static str)>;
+    let cases: Vec<(&str, Steps)> = vec![
+        (
+            "extended, before it reads",
+            vec![
+                (start("refused", sync()), "12GEZ"),
+                (vec![done(), sync()], "Z"),
+            ],
+        ),
+        (
+            "extended, before it reads, data on its way",
+            vec![
+                (start("refused", sync()), "12GEZ"),
+                (vec![data("1\n"), data("2\n"), done(), sync()], "Z"),
+            ],
+        ),
+        (
+            "extended, before it reads, after CopyDone was sent",
+            vec![(
+                [
+                    start("slowly", sync()),
+                    vec![(0, vec![]), data("1\n"), done(), sync()],
+                ]
+                .concat(),
+                "12GEZZ",
+            )],
+        ),
+        (
+            "extended with Flush, before it reads",
+            vec![
+                (start("refused", flush()), "12GE"),
+                (vec![done(), sync()], "Z"),
+            ],
+        ),
+        (
+            "extended, a constraint",
+            vec![
+                (start("checked", sync()), "12G"),
+                (vec![data("1\n"), data("0\n")], "E"),
+                (vec![data("2\n"), done(), sync()], "Z"),
+            ],
+        ),
+        (
+            "extended, a row trigger",
+            vec![
+                (start("judged", sync()), "12G"),
+                (vec![data("1\n"), data("0\n")], "E"),
+                (vec![done(), sync()], "Z"),
+            ],
+        ),
+        (
+            "extended, a constraint, CopyDone sent with the data",
+            vec![
+                (start("checked", sync()), "12G"),
+                (vec![data("1\n"), data("0\n"), done(), sync()], "EZ"),
+            ],
+        ),
+        (
+            "extended, a constraint, another batch behind it",
+            vec![
+                (start("checked", sync()), "12G"),
+                ([vec![data("0\n"), done()], another.clone()].concat(), "EZ"),
+            ],
+        ),
+        (
+            "extended, given up by the client",
+            vec![
+                (start("checked", sync()), "12G"),
+                (vec![data("1\n"), fail(), sync()], "EZ"),
+            ],
+        ),
+        (
+            "simple, before it reads",
+            vec![(simple("refused"), "GEZ"), (vec![done()], "")],
+        ),
+        (
+            "simple, a constraint",
+            vec![
+                (simple("checked"), "G"),
+                (vec![data("1\n"), data("0\n")], "EZ"),
+                (vec![data("2\n"), done()], ""),
+            ],
+        ),
+        (
+            "simple, a row trigger",
+            vec![(simple("judged"), "G"), (vec![data("0\n"), done()], "EZ")],
+        ),
+    ];
+    // All steps are made on both before they are compared, so that a trace is whole.
+    let mut wrong = Vec::new();
+    for in_transaction in [false, true] {
+        for (case, steps) in &cases {
+            let mut steps = steps.clone();
+            if in_transaction {
+                steps.insert(0, (vec![query("begin")], "CZ"));
+                steps.push((vec![query("select 3")], "EZ"));
+                steps.push((vec![query("rollback")], "CZ"));
+            }
+            steps.push((vec![query("select 1")], "TDCZ"));
+            let mut proxied = env.raw().await;
+            let mut traces = Vec::new();
+            for c in [&mut direct, &mut proxied] {
+                let mut trace = Vec::new();
+                for (frames, expected) in &steps {
+                    let mut got = Vec::new();
+                    // A tag of 0: what follows waits for CopyInResponse.
+                    for (i, part) in frames.split(|(tag, _)| *tag == 0).enumerate() {
+                        while i > 0 && !tags(&got).ends_with('G') {
+                            got.push(c.recv().await);
+                        }
+                        if c.try_send_all(part).await.is_err() {
+                            break;
+                        }
+                    }
+                    until_quiet(c, &mut got, expected.len()).await;
+                    trace.push(got);
+                }
+                traces.push(trace);
+            }
+            let shown = |t: &[Vec<_>]| {
+                let step = |m: &Vec<_>| {
+                    let mut s = tags(m);
+                    for z in m.iter().filter(|m| m.tag == b'Z') {
+                        s.push(if s.contains(' ') { ',' } else { ' ' });
+                        s.push(z.payload[0] as char);
+                    }
+                    s
+                };
+                t.iter().map(step).collect::<Vec<_>>().join(" | ")
+            };
+            let place = if in_transaction {
+                "in a block"
+            } else {
+                "alone"
+            };
+            println!("{case}, {place}\n  direct {}", shown(&traces[0]));
+            println!("  proxy  {}", shown(&traces[1]));
+            let expected: Vec<&str> = steps.iter().map(|(_, e)| *e).collect();
+            let got: Vec<String> = traces[0].iter().map(|m| tags(m)).collect();
+            assert_eq!(got, expected, "{case}, {place}: the server itself");
+            let all = |t: &[Vec<_>]| t.iter().map(|m| seen(m)).collect::<Vec<_>>();
+            if all(&traces[0]) != all(&traces[1]) {
+                wrong.push(format!("{case}, {place}"));
+            }
+            // On the same connection: the pool has one.
+            let mut other = env.raw().await;
+            let limit = Duration::from_secs(5);
+            let r = tokio::time::timeout(limit, other.query("select 'other'")).await;
+            let r = r.expect("the pool has a connection");
+            if (tags(&r).as_str(), values(&r)) != ("TDCZ", vec!["other".to_string()]) {
+                wrong.push(format!(
+                    "{case}, {place}: another client got {:?}",
+                    seen(&r)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[tokio::test]
 async fn disconnect_after_flush_rolls_back() {
     let Some(env) = setup("flushdrop", "").await else {

@@ -798,6 +798,10 @@ clients of the same (database, user) pool.
   from a function has the login value afterwards, not the default. So it may be, when the server had to be asked, if a
   `ROLLBACK TO` an outer savepoint or a procedure undid the `RESET`; and if it undid a `SET` after the `RESET`, the client
   may have the default instead of the login value. A `SET` after the `RESET` that stands is kept
+- **more statements sent right behind the end of a `COPY ... FROM STDIN` by the extended protocol, without waiting for its
+  result**: if the `COPY` fails before the server reads any data, as with a `BEFORE ... FOR EACH STATEMENT` trigger that
+  raises, PostgreSQL runs them. The proxy closes both connections instead, and the client gets the error of the `COPY` and
+  then `08006`. A `Sync` sent in the middle of the data is not passed on, so after such a failure it gets no ReadyForQuery
 
 Other limits that are easy to miss, each described where the link goes:
 

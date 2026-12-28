@@ -117,7 +117,8 @@ use shared::{Phase, reached};
 use statements::ClientStatements;
 use stream::{Admission, Counted, Incoming};
 
-/// Bound on the ROLLBACK sent for a client that left inside a transaction; past it the connection is closed.
+/// Bound on the ROLLBACK sent for a client that left inside a transaction, and on each reply to what the proxy asks after a
+/// COPY that failed; past it the connection is closed.
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on writing a final error to a client that is going away, unless a server connection is held and
 /// `client_write_timeout` is shorter.

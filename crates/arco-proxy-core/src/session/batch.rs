@@ -461,9 +461,12 @@ where
         drop(batch);
         drop(memory);
         loop {
-            if client_copy {
-                client_copy = false;
+            // Not if it has failed meanwhile: then the client is not waited for.
+            if std::mem::take(&mut client_copy) && !self.replies.discarding() {
                 self.copy_in(CopyOf::Batch).await?;
+            }
+            if self.replies.unsettled() {
+                self.settle_copy().await?;
             }
             if let Some(Retry {
                 stale: Some(Stale { ready: Some(_), .. }),
@@ -535,7 +538,7 @@ where
 
     /// Passes one server message through the reply slots, unless it belongs to a batch that is to be sent again. Returns
     /// whether COPY data must now come from the client.
-    async fn on_server(&mut self, msg: Message) -> Result<bool, SessionError> {
+    pub(super) async fn on_server(&mut self, msg: Message) -> Result<bool, SessionError> {
         debug_assert!(!self.mid_message);
         if msg.tag == b'E' && is_fatal(&msg.payload) {
             return self.server_lost().await.map(|()| false);
@@ -562,6 +565,12 @@ where
                 _ => return self.desync().await.map(|()| false),
             }
             return Ok(false);
+        }
+        if msg.tag == b'Z' && self.replies.unsettled() {
+            return match self.replies.keep_ready(msg) {
+                Ok(()) => Ok(false),
+                Err(_) => self.desync().await.map(|()| false),
+            };
         }
         let conn = self.checkout.as_mut().expect("a reply needs a connection");
         if let Some(retry) = &mut self.retry {
@@ -637,6 +646,7 @@ where
                 if !self.replies.is_empty() {
                     return self.desync().await.map(|()| false);
                 }
+                debug_assert!(!self.replies.may_owe_ready());
                 let idle = conn.tx_status() == b'I';
                 self.answered();
                 if idle {

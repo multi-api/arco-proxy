@@ -67,6 +67,21 @@ pub(crate) struct Slot {
     pub(super) act: Act,
 }
 
+impl Slot {
+    /// For a `Sync`.
+    pub(super) fn sync() -> Self {
+        Self {
+            kind: Kind::Server(Expect::Sync),
+            undo: Vec::new(),
+            shared: false,
+            uses: None,
+            set: None,
+            clears: false,
+            act: Act::Other,
+        }
+    }
+}
+
 /// How to take back a change to the statement maps made while planning. Records taken before a `clear` that was not
 /// planned (whose generation no longer matches) are ignored.
 pub(super) enum Undo {
@@ -298,15 +313,7 @@ fn refusal(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &
     probe(out, slots, sqlstate, message);
     // A failed simple Query ends with ReadyForQuery and leaves nothing to skip: the Sync does both.
     out.message(b'S', &Bytes::new());
-    slots.push(Slot {
-        kind: Kind::Server(Expect::Sync),
-        undo: Vec::new(),
-        shared: false,
-        uses: None,
-        set: None,
-        clears: false,
-        act: Act::Other,
-    });
+    slots.push(Slot::sync());
 }
 
 /// A shared statement and the client's name for it.

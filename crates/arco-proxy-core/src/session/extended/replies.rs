@@ -123,7 +123,24 @@ pub(crate) struct Replies {
     stale_reported: bool,
     /// The batch may be sent again.
     armed: Option<Armed>,
+    /// The `Sync` sent with the `Execute` at the head was taken for input of its COPY ([`Self::copy_in_started`]).
+    sync_dropped: bool,
+    /// That COPY failed, and it is not known whether the server answers that `Sync`.
+    unsettled: Option<Unsettled>,
 }
+
+/// What is known of a COPY that failed until [`Replies::settle`].
+#[derive(Default)]
+struct Unsettled {
+    /// Each ReadyForQuery that has come since.
+    ready: Vec<Message>,
+    /// The client has sent a `Close` behind the COPY.
+    closes: bool,
+}
+
+/// At most this many come before the CloseComplete of the session's question: for the `Sync` that was sent with the COPY, for
+/// the one that the client sent after it, and for the first of the question itself.
+const MOST_READY: usize = 3;
 
 struct Armed {
     /// [`Plan::described`]: a second send is only for one of these.
@@ -145,6 +162,8 @@ impl Replies {
     /// Gives back the slots and their room: all are answered, or none will be.
     pub(crate) fn free(&mut self) {
         self.slots = VecDeque::new();
+        self.sync_dropped = false;
+        self.unsettled = None;
     }
 
     /// Watches the batch about to be pushed, which may be sent again as long as this stays armed. `described`: from its
@@ -354,6 +373,18 @@ impl Replies {
     /// the reverse of the order they were made: first the skipped slots (latest first), then the failed one.
     fn fail_head(&mut self, client: &mut ClientStatements, server: &mut ServerStatements) {
         let head = self.slots.pop_front();
+        if std::mem::take(&mut self.sync_dropped) {
+            let close = |s: &Slot| {
+                matches!(
+                    s.kind,
+                    Kind::Server(Expect::Close) | Kind::Swallow(Expect::Close)
+                )
+            };
+            self.unsettled = Some(Unsettled {
+                ready: Vec::new(),
+                closes: self.slots.iter().any(close),
+            });
+        }
         self.skip_until_sync(client, server);
         if let Some(slot) = head {
             undo(slot.undo, client, server);
@@ -469,6 +500,9 @@ impl Replies {
                     relay(out);
                     self.pass_head();
                     self.executed |= expect == Expect::Execute && msg.tag == b'C';
+                    if expect == Expect::Execute {
+                        self.sync_dropped = false;
+                    }
                     if msg.tag == b'Z' {
                         self.discarding = false;
                         self.executed = false;
@@ -513,10 +547,16 @@ impl Replies {
     /// and `Flush`, takes CopyData, and stops at CopyDone or CopyFail. Removes the slots of what it consumed. Returns
     /// whether the copy data must still come from the client; an error if the batch carried other messages there,
     /// which the proxy cannot relay faithfully.
+    ///
+    /// If the COPY fails the server may not have read that far: see [`Self::unsettled`].
     pub(crate) fn copy_in_started(&mut self) -> Result<bool, Violation> {
         while self.slots.len() > 1 {
             match self.slots[1].kind {
-                Kind::Server(Expect::Sync) | Kind::Flush | Kind::Copy { end: false } => {
+                Kind::Server(Expect::Sync) => {
+                    self.slots.remove(1);
+                    self.sync_dropped = true;
+                }
+                Kind::Flush | Kind::Copy { end: false } => {
                     self.slots.remove(1);
                 }
                 Kind::Copy { end: true } => {
@@ -527,6 +567,63 @@ impl Replies {
             }
         }
         Ok(true)
+    }
+
+    /// A COPY failed whose `Sync` was taken for its input, which it is only if the server came to read it. If it did not, it
+    /// answers that `Sync`. The session has to find out, and calls [`Self::settle`], before anything else is sent.
+    pub(crate) fn unsettled(&self) -> bool {
+        self.unsettled.is_some()
+    }
+
+    /// As it is between the error of such a COPY and the answer to the session's question.
+    #[cfg(test)]
+    pub(crate) fn of_failed_copy() -> Self {
+        Self {
+            discarding: true,
+            unsettled: Some(Unsettled::default()),
+            ..Self::default()
+        }
+    }
+
+    /// The COPY has failed or can still fail in that way: a ReadyForQuery may come that no slot stands for.
+    pub(crate) fn may_owe_ready(&self) -> bool {
+        self.sync_dropped || self.unsettled()
+    }
+
+    /// Keeps a ReadyForQuery that came while [`Self::unsettled`]. An error if none can be due any more.
+    pub(crate) fn keep_ready(&mut self, msg: Message) -> Result<(), Violation> {
+        let unsettled = self.unsettled.as_mut().ok_or(Violation)?;
+        if unsettled.ready.len() == MOST_READY {
+            return Err(Violation);
+        }
+        unsettled.ready.push(msg);
+        Ok(())
+    }
+
+    /// The session has sent a `Sync`, a `Close` and another `Sync`, and has read the reply to the `Close`: every
+    /// ReadyForQuery before it is here, the one for that first `Sync` the last. `end`: the one after it.
+    ///
+    /// Returns those that are the client's, for the `Sync` sent with the COPY, if the server answered it, and for the one the
+    /// client sent since, if it did. The last of them is to go through [`Self::on_server`]. If there is none, the server
+    /// waits for the client's next `Sync` as after any error. An error if they are not what the server can have sent.
+    pub(crate) fn settle(&mut self, end: &Message) -> Result<Vec<Message>, Violation> {
+        let Unsettled { mut ready, closes } = self.unsettled.take().ok_or(Violation)?;
+        // Nothing was answered in between that could change it.
+        if ready.iter().any(|z| z.payload != end.payload) {
+            return Err(Violation);
+        }
+        ready.pop().ok_or(Violation)?;
+        // Skipping up to it has left nothing before it, and it ended its batch.
+        let sent_since = !self.slots.is_empty();
+        match ready.len().checked_sub(usize::from(sent_since)) {
+            // The reply to a `Close` of the client's would have been taken for that to the session's.
+            Some(0) if closes && !sent_since => return Err(Violation),
+            Some(0) => {}
+            Some(1) if !sent_since => self.slots.push_front(Slot::sync()),
+            Some(1) => {}
+            _ => return Err(Violation),
+        }
+        Ok(ready)
     }
 }
 
@@ -1020,6 +1117,60 @@ mod tests {
         assert!(!w.replies.copy_in_started().unwrap());
         w.reply(vec![m(b'C', b"COPY 1\0"), rfq()]);
         assert_eq!(tags(&w.seen()), "2GCZ");
+    }
+
+    /// Which ReadyForQuery are the client's once a COPY has failed, by how many came and what the client had sent.
+    #[test]
+    fn a_failed_copy_is_settled_by_what_came() {
+        let copy = |behind: Vec<Message>| {
+            let mut w = World::new(10);
+            let batch = [parse("", "copy t from stdin"), bind(""), execute()];
+            w.send(batch.into_iter().chain([ok(b'S')]).collect());
+            w.reply(vec![ok(b'1'), ok(b'2'), m(b'G', b"\0\0\0")]);
+            assert!(!w.replies.may_owe_ready());
+            assert!(w.replies.copy_in_started().unwrap());
+            assert!(w.replies.may_owe_ready() && !w.replies.unsettled());
+            w.send(behind);
+            w.reply(vec![m(b'E', &error_response("ERROR", "P0001", "no")[5..])]);
+            assert!(w.replies.unsettled());
+            w
+        };
+        let done = || m(b'c', b"");
+        let since = || vec![done(), ok(b'S')];
+        let closing = || vec![done(), m(b'C', b"Pnone\0"), ok(b'H')];
+        for (behind, came, given) in [
+            (vec![], 0, None),
+            (vec![], 1, Some(0)),
+            (vec![], 2, Some(1)),
+            (vec![], 3, None),
+            (since(), 1, None),
+            (since(), 2, Some(1)),
+            (since(), 3, Some(2)),
+            (closing(), 1, None),
+        ] {
+            let mut w = copy(behind);
+            for _ in 0..came {
+                w.replies.keep_ready(rfq()).unwrap();
+            }
+            let owed = w.replies.settle(&rfq());
+            assert_eq!(owed.ok().map(|z| z.len()), given, "{came}");
+            if let Some(given) = given {
+                assert_eq!(
+                    w.replies.awaiting(),
+                    given > 0,
+                    "one goes through the slots"
+                );
+            }
+            assert!(!w.replies.may_owe_ready());
+        }
+        let mut w = copy(vec![]);
+        w.replies.keep_ready(rfq()).unwrap();
+        assert!(w.replies.settle(&m(b'Z', b"E")).is_err());
+        let mut w = copy(vec![]);
+        assert!((0..MOST_READY).all(|_| w.replies.keep_ready(rfq()).is_ok()));
+        assert!(w.replies.keep_ready(rfq()).is_err());
+        w.replies.free();
+        assert!(!w.replies.may_owe_ready());
     }
 
     #[test]

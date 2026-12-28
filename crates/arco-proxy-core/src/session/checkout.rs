@@ -357,8 +357,10 @@ where
 
     /// The client is gone (Terminate, EOF or an error). Its cancels in flight are waited for as in [`Self::release`].
     /// A connection still in a transaction is rolled back and returned only if that brings it back to idle; otherwise
-    /// it is closed.
+    /// it is closed. So is one that may still get a ReadyForQuery for the `Sync` of a COPY ([`Session::settle_copy`]): it
+    /// would be taken for the reply to what is sent here, and the next client would get the one to that.
     pub(super) async fn end(&mut self) {
+        let may_owe_ready = self.replies.may_owe_ready();
         let Some(mut conn) = self.end_transaction() else {
             return;
         };
@@ -371,7 +373,7 @@ where
             conn.discard();
             return;
         }
-        if !unlinked.settled().await {
+        if may_owe_ready || !unlinked.settled().await {
             conn.discard();
             return;
         }

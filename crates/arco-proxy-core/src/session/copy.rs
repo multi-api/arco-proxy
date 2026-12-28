@@ -5,13 +5,19 @@ use crate::pool::Connector;
 use crate::protocol::{MAX_MESSAGE_LEN, error_response, ready_for_query, write_message};
 use crate::server::{Outgoing, Received, ServerConn, WritePos};
 
+use super::batch::is_fatal;
 use super::client_io::why_late;
 use super::error::SessionError;
 use super::stream::{Admission, Incoming};
 use super::{
     COPY_BOTH_UNSUPPORTED, COPY_END_TOO_LONG, FLUSH_AT, IDLE_IN_TRANSACTION,
-    IDLE_IN_TRANSACTION_TIMEOUT, Session,
+    IDLE_IN_TRANSACTION_TIMEOUT, ROLLBACK_TIMEOUT, Session,
 };
+
+/// The payload of a `Close` that closes nothing. The name has the shape of the proxy's own
+/// ([`StatementId::server_name`](super::statements::StatementId::server_name)), so no client can have a statement under it: SQL
+/// that names one is refused, and the names of the protocol are never those of the client.
+const NO_STATEMENT: &[u8] = b"SARCO_0000000000000000\0";
 
 /// What a COPY is part of: who takes what the server sends meanwhile.
 #[derive(Clone, Copy)]
@@ -195,6 +201,68 @@ where
                 next.map(drop)
             }
             CopyOf::Batch => self.on_received(received).await.map(drop),
+        }
+    }
+
+    /// Finds out how a COPY that failed left the server, and gives the client what it is owed.
+    ///
+    /// Clients send a `Sync` right behind the `Execute` of a COPY. A server that reads data for the COPY reads that `Sync` as
+    /// well, and ignores it. If the COPY fails before that, as with a trigger for the whole statement, the server answers
+    /// it. Its error is the same in both cases, and it says nothing more in the first. So it is asked something that it
+    /// answers in every state, a failed transaction included: `Sync`, a `Close` of a statement that does not exist, and
+    /// another `Sync`, as the server may skip up to the first. What comes before the CloseComplete tells
+    /// ([`Replies::settle`](super::extended::Replies::settle)).
+    ///
+    /// No COPY that did well comes here, nor does one sent as a simple Query or with a `Flush`. The client gets nothing of
+    /// the replies to the question, but whatever else the server says meanwhile. If any of them is missing, or there is
+    /// another, the connection is closed.
+    pub(super) async fn settle_copy(&mut self) -> Result<(), SessionError> {
+        // The client need not wait for this to have the error.
+        self.flush_or_drop().await?;
+        let mut question = Outgoing::new();
+        let mut bytes = BytesMut::new();
+        write_message(&mut bytes, b'S', b"");
+        write_message(&mut bytes, b'C', NO_STATEMENT);
+        write_message(&mut bytes, b'S', b"");
+        question.bytes(bytes.freeze());
+        let question = question.finish();
+        let mut pos = WritePos::default();
+        let mut closed = false;
+        let end = loop {
+            let conn = self.checkout.as_mut().expect("a COPY has a connection");
+            let next = async {
+                match conn.send_or_recv(&question, &mut pos).await? {
+                    Some(received) => Ok(received),
+                    None => conn.receive().await,
+                }
+            };
+            let received = match tokio::time::timeout(ROLLBACK_TIMEOUT, next).await {
+                Ok(Ok(received)) => received,
+                Ok(Err(e)) => return self.server_failed(&e).await,
+                Err(_) => return self.server_lost().await,
+            };
+            match received {
+                Received::Whole(msg) if msg.tag == b'3' && !closed => closed = true,
+                Received::Whole(msg) if msg.tag == b'Z' && closed => break msg,
+                Received::Whole(msg) if msg.tag == b'E' && is_fatal(&msg.payload) => {
+                    return self.server_lost().await;
+                }
+                received if matches!(received.tag(), b'N' | b'A' | b'S' | b'Z') => {
+                    self.on_received(received).await?;
+                }
+                _ => return self.desync().await,
+            }
+        };
+        let Ok(mut ready) = self.replies.settle(&end) else {
+            return self.desync().await;
+        };
+        let last = ready.pop();
+        for msg in ready {
+            write_message(&mut self.out, msg.tag, &msg.payload);
+        }
+        match last {
+            Some(msg) => self.on_server(msg).await.map(drop),
+            None => Ok(()),
         }
     }
 

@@ -27,7 +27,9 @@
 //!
 //! The server sends buffered replies only at `Sync`, `Flush` or the end of a simple `Query`, so replies are waited
 //! for only while one of those is outstanding ([`Replies::awaiting`]). After a COPY FROM STDIN fed by the client the
-//! batch's `Sync` was consumed by the copy, and the rest of the replies come with the client's next `Sync`.
+//! batch's `Sync` was consumed by the copy, and the rest of the replies come with the client's next `Sync`. That is so if the
+//! server got to read it: a COPY can fail before it reads anything (a trigger for the whole statement), and then the server
+//! answers that `Sync`. So the end of a COPY that failed stays open until the session has asked ([`Replies::unsettled`]).
 //!
 //! # Sending a batch again
 //!
