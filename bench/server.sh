@@ -62,6 +62,12 @@ esac
 
 image_id="$(docker image inspect --format '{{.Id}}' "$proxy_image" 2>/dev/null)" ||
   { echo "no image $proxy_image on this machine: scripts/release-build makes it" >&2; exit 1; }
+revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$proxy_image")"
+case "$revision" in
+  '' | unknown | '<no value>')
+    echo "image $proxy_image does not name the commit it was built from: build it with scripts/release-build" >&2
+    exit 1 ;;
+esac
 commit="$(git -C "$root" describe --always --dirty 2>/dev/null || echo unknown)"
 cpus=()
 [ -z "${BENCH_CPUSET:-}" ] || cpus=(--cpuset-cpus "$BENCH_CPUSET")
@@ -174,6 +180,7 @@ for c in arco-bench-proxy:'"event":"listening"' arco-bench-pgbouncer:'process up
   [ "$ready" = 1 ] || { docker logs "$name" >&2; echo "$name did not start" >&2; exit 1; }
 done
 echo "arco-proxy on port 6432, PgBouncer on port 6433, in front of $BENCH_PG_HOST:$BENCH_PG_PORT"
-echo "commit $commit (the checkout here; the image has to be built from it)"
-echo "proxy image $proxy_image $image_id"
+echo "commit of the image $revision"
+echo "commit of the harness checkout $commit"
+echo "image ID (local, not a registry digest) $image_id: $proxy_image"
 up=1

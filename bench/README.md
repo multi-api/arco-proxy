@@ -16,9 +16,9 @@ same box:
 | Target | Run that judges it |
 |---|---|
 | 5,000 idle TLS clients within 200 MB resident on a `t4g.nano` (about 30 KB per client) | on a `t4g.nano`, with TLS |
-| no more than 10 KB for an idle client without TLS | `BENCH_SSLMODE=disable` |
-| `pgbench`, simple and prepared: throughput and added latency within 10 % of PgBouncer on one vCPU | `BENCH_CPUSET=0`, with TLS |
-| the same: above PgBouncer on two vCPUs | both vCPUs, with TLS |
+| no more than 10 KB for an idle client without TLS | on a `t4g.nano` or `t4g.small`, `BENCH_SSLMODE=disable` |
+| `pgbench`, simple and prepared: throughput and added latency within 10 % of PgBouncer on one vCPU | on either, `BENCH_CPUSET=0`, with TLS |
+| the same: above PgBouncer on two vCPUs | on either, both vCPUs, with TLS |
 | 1,000 clients connecting at once with TLS and SCRAM all authenticate without errors within 5 s on a `t4g.nano` | on a `t4g.nano`, with TLS |
 
 A missed burst on a `t4g.nano` makes `t4g.micro` the default size.
@@ -51,8 +51,10 @@ it over (or build on a larger instance type and change the type afterwards):
 docker save arco-proxy:<version> | ssh ec2-user@<proxy-host> docker load
 ```
 
-`server.sh` prints the commit of its own checkout and the ID of the image it runs. It cannot tell from which commit an
-image was built, so build it from the commit that is checked out.
+The image's label `org.opencontainers.image.revision` names the commit it was built from, with `-dirty` after it if
+something was not committed. The tables print it as the commit of the image, beside the commits of the two checkouts of
+the harness, and `server.sh` refuses an image that has none. The tag `arco-proxy:<version>` stays the same from one
+commit to the next: read that row. The image ID is that of the local Docker, not a registry digest.
 
 In the database, as its master user, the role and database the benchmark uses (`\password` asks for the password and
 sends only its verifier):
@@ -73,7 +75,8 @@ bench/server.sh up
 ```
 
 On the load generator, with SSH keys that reach the poolers' machine without a question (`BENCH_SSH` is used to read the
-memory and CPU time of the two poolers and the proxy's counters, with `docker` there):
+memory and CPU time of the two poolers and the proxy's counters, with `docker` there, which the SSH user must be able to
+run without `sudo`):
 
 ```sh
 read -rs BENCH_PG_PASSWORD && export BENCH_PG_PASSWORD
@@ -130,7 +133,7 @@ asks what that costs in CPU. This makes an image of the same commit, with the sa
 at the root of the repository, on the machine that builds the released image:
 
 ```sh
-docker build -t arco-proxy:glibc -f - . <<'DOCKERFILE'
+docker build -t arco-proxy:glibc --build-arg REVISION="$(git rev-parse HEAD)" -f - . <<'DOCKERFILE'
 FROM rust:1.100.1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -140,26 +143,45 @@ RUN cargo build --locked --release -p arco-proxy
 
 FROM debian:bookworm-slim
 COPY --from=build /src/target/release/arco-proxy /arco-proxy
+ARG REVISION=unknown
+LABEL org.opencontainers.image.revision="$REVISION"
 USER 65532:65532
 ENTRYPOINT ["/arco-proxy"]
 CMD ["--config", "/etc/arco-proxy/arco-proxy.toml"]
 DOCKERFILE
 ```
 
-The compiler's version is that of the [`Dockerfile`](../Dockerfile)'s build image; change both together. Then
-`BENCH_PROXY_IMAGE=arco-proxy:glibc bench/server.sh up` serves it.
+Run it with nothing changed in the checkout. The compiler's version is that of the [`Dockerfile`](../Dockerfile)'s build
+image; change both together. Load this image on the poolers' machine as the released one:
+
+```sh
+docker save arco-proxy:glibc | ssh ec2-user@<proxy-host> docker load
+```
+
+Then `BENCH_PROXY_IMAGE=arco-proxy:glibc bench/server.sh up` serves it there.
 
 ## How to read the tables
 
 `run.sh` prints what was run, the targets, and every measurement, one row each, with a column for arco-proxy, PgBouncer
 and, where it was run, PostgreSQL directly.
 
-A target is `met` or `missed` only if this run was set up as the target says (the instance type as
-`BENCH_PROXY_INSTANCE` gives it, the number of vCPUs, TLS or not, the number of clients). Otherwise it is `not judged`,
-with the reason. 200 MB and 10 KB are read as 200,000,000 and 10,000 bytes. The `pgbench` targets are judged at every
-number of clients: throughput, and added latency, taken as the median minus that of the direct run, where there is one.
-On one vCPU, at least 90 % of PgBouncer's throughput and at most 110 % of its added latency; on two, more throughput and
-less added latency. The 95th and 99th percentiles are in the full table and are not judged.
+A target is `met` or `missed` only if this run was set up as the target says: the instance type as
+`BENCH_PROXY_INSTANCE` gives it (`t4g.nano` where the target names it, else `t4g.nano` or `t4g.small`), the number of
+vCPUs, TLS or not, the number of clients. Otherwise it is `not judged`, with the reason. 200 MB and 10 KB are read as
+200,000,000 and 10,000 bytes, and compared with the memory as read, not as rounded in the full table.
+
+The `pgbench` targets are judged at every number of clients: throughput, and added latency, taken as the median minus
+that of the direct run, where there is one. With `a` what arco-proxy adds and `b` what PgBouncer adds:
+
+| | missed if, at any number of clients |
+|---|---|
+| one vCPU | arco-proxy's throughput is below 90 % of PgBouncer's, or `a > b + 0.1 * max(b, 0)` |
+| two vCPUs | arco-proxy's throughput is not above PgBouncer's, or `a >= b` |
+
+A pooler's median can be below the direct one. When `b` is zero or less, on one vCPU any added latency above PgBouncer's
+is a miss: the 10 % never works in the proxy's favour. A run of arco-proxy that fails is a miss. A miss at one number of
+clients stays a miss when another cannot be compared. The 95th and 99th percentiles are in the full table and are not
+judged.
 
 - `idle: ...`: the resident memory (`VmRSS`) of the pooler's process before and with `BENCH_IDLE` logged-in clients
   that send nothing, and the difference per client. `clients held` below the number asked for means logins failed: the

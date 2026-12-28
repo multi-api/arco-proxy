@@ -13,8 +13,9 @@ for the `t4g.small` goes beside that of the `t4g.nano` where the target does not
 | | |
 |---|---|
 | date | not measured yet |
-| commit | not measured yet |
-| proxy image | not measured yet |
+| commit of the image | not measured yet |
+| commit of the harness checkout | not measured yet |
+| image ID (local, not a registry digest) | not measured yet |
 | poolers' machine | not measured yet |
 | load generator | not measured yet |
 | database | not measured yet |
@@ -94,7 +95,9 @@ What to compare: the same `pgbench` runs with the released image and with a
 
 1. On one instance type, `t4g.nano` first, with one database and one load generator, run `bench/server.sh up` and
    `bench/run.sh` with the released image.
-2. `bench/server.sh down`, then the same with `BENCH_PROXY_IMAGE=arco-proxy:glibc` for `server.sh`, and
+2. Build the glibc image and load it on the `t4g.nano` too (`docker save | ssh ... docker load`,
+   [how](README.md#a-glibc-build-to-compare)). `bench/server.sh down`, then the same with
+   `BENCH_PROXY_IMAGE=arco-proxy:glibc` for `server.sh`, and
    `BENCH_SKIP_INIT=1` for `run.sh`. Keep every other variable.
 3. Do both with one vCPU (`BENCH_CPUSET=0`) and with two, and repeat in turns, so that a change of the machines or the
    network does not fall on one build only.

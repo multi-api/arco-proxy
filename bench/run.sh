@@ -16,8 +16,8 @@
 #   BENCH_PG_TLS (require)             require or disable: of the SCRAM test's direct login
 #   BENCH_NET (host)                   Docker network of the client containers
 #   BENCH_PROXY_INSTANCE, BENCH_LOAD_INSTANCE, BENCH_DB_INSTANCE
-#                                      instance types, for the tables; the targets that name t4g.nano are judged only
-#                                      with BENCH_PROXY_INSTANCE=t4g.nano
+#                                      instance types, for the tables. A target is judged only with
+#                                      BENCH_PROXY_INSTANCE=t4g.nano, or t4g.small where it does not name a t4g.nano
 #
 # With BENCH_SSLMODE=disable the clients of the poolers use no TLS: the run that the target without TLS needs.
 #
@@ -141,7 +141,14 @@ load() {
 
 image_id="$(about '{{.Image}}')" ||
   { echo "no arco-bench-proxy where the poolers are: bench/server.sh up" >&2; exit 1; }
-commit="$(about '{{.Config.Labels.arco_bench_commit}}')"
+revision="$(about '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
+case "$revision" in
+  '' | unknown | '<no value>')
+    echo "the proxy's image does not name the commit it was built from: scripts/release-build, then server.sh up" >&2
+    exit 1 ;;
+esac
+server_checkout="$(about '{{.Config.Labels.arco_bench_commit}}')"
+checkout="$(git -C "$(dirname "$0")" describe --always --dirty 2>/dev/null || echo unknown)"
 cpuset="$(about '{{.HostConfig.CpusetCpus}}')"
 machine="$(on_proxy uname -srm)"
 # The CPUs the poolers may use: those of the set they are held to, or all of their machine's.
@@ -181,6 +188,7 @@ for target in arco-proxy pgbouncer; do
   wait "$holder"
   grep '^error=' "$work/out" >&2 || true
   open="$(sed -n 's/^ready open=\([0-9]*\).*/\1/p' "$work/out")"
+  [ "$target" != arco-proxy ] || { proxy_before="$before" proxy_after="$after" proxy_held="$open"; }
   row "idle: clients held (of $idle)" "$target" "$open"
   row "idle: RSS before, MiB" "$target" "$(awk -v k="$before" 'BEGIN {printf "%.1f", k / 1024}')"
   row "idle: RSS with the clients, MiB" "$target" "$(awk -v k="$after" 'BEGIN {printf "%.1f", k / 1024}')"
@@ -284,8 +292,9 @@ cat <<MARKDOWN
 | | |
 |---|---|
 | date | $(date -u +%Y-%m-%dT%H:%MZ) |
-| commit | $commit |
-| proxy image | \`$image_id\` |
+| commit of the image | $revision |
+| commit of the harness checkout | $server_checkout on the poolers' machine, $checkout on the load generator |
+| image ID (local, not a registry digest) | \`$image_id\` |
 | poolers' machine | instance type $proxy_instance; $machine; $vcpus vCPU for the poolers |
 | load generator | instance type ${BENCH_LOAD_INSTANCE:-not given}; $(uname -srm) |
 | database | instance type ${BENCH_DB_INSTANCE:-not given} |
@@ -299,10 +308,11 @@ cat <<MARKDOWN
 |---|---|---|
 MARKDOWN
 
-# The targets of section 7 of the design. One that this run was not set up for says why, never "met".
-awk -F'|' -v nano="$([ "$proxy_instance" = t4g.nano ] && echo 1)" -v instance="$proxy_instance" \
-  -v plain="$([ "$sslmode" = disable ] && echo 1)" -v vcpus="$vcpus" -v idle="$idle" -v burst="$burst" \
-  -v clients="$clients" '
+# The targets of section 7 of the design. One that this run was not set up for says why, never "met". Memory is judged on
+# the KiB that were read, not on the rounded figures of the full table.
+awk -F'|' -v instance="$proxy_instance" -v plain="$([ "$sslmode" = disable ] && echo 1)" -v vcpus="$vcpus" \
+  -v idle="$idle" -v burst="$burst" -v clients="$clients" -v before="$proxy_before" -v after="$proxy_after" \
+  -v held="$proxy_held" '
   {cell[$1, $2] = $3}
   function line(target, why, ok, number,   result) {
     if (why != "") result = "not judged: " why
@@ -310,59 +320,66 @@ awk -F'|' -v nano="$([ "$proxy_instance" = t4g.nano ] && echo 1)" -v instance="$
     printf "| %s | %s | %s |\n", target, result, number
   }
   function get(m, t) { return (m, t) in cell ? cell[m, t] : "-" }
-  function other_machine() { return nano ? "" : "instance type " instance ", not t4g.nano" }
+  # Why this machine does not judge a target that names a t4g.nano, or one of the two instance types of section 7.
+  function not_nano() { return instance == "t4g.nano" ? "" : "instance type " instance ", not t4g.nano" }
+  function not_either() {
+    return instance == "t4g.nano" || instance == "t4g.small" ? "" : "instance type " instance ", not t4g.nano or t4g.small"
+  }
   END {
-    held = get("idle: clients held (of " idle ")", "arco-proxy")
-    mib = get("idle: RSS with the clients, MiB", "arco-proxy")
-    each = get("idle: KiB per client", "arco-proxy")
-
-    why = plain ? "run without TLS" : other_machine()
+    why = not_nano()
+    if (why == "" && plain) why = "run without TLS"
     if (why == "" && idle != 5000) why = idle " clients asked for, not 5000"
     line("5,000 idle TLS clients within 200 MB resident on a t4g.nano", why,
-      held == idle && mib * 1048576 <= 200e6,
-      sprintf("%.1f MB with %d clients held", mib * 1.048576, held))
+      held == idle && after * 1024 <= 200e6,
+      sprintf("%.1f MB with %d clients held", after * 1024 / 1e6, held))
 
-    why = plain ? "" : "run with TLS"
+    why = not_either()
+    if (why == "" && !plain) why = "run with TLS"
     if (why == "" && idle != 5000) why = idle " clients asked for, not 5000"
     if (why == "" && held != idle) why = held " of " idle " clients held"
-    line("no more than 10 KB for an idle client without TLS", why, each * 1024 <= 10000,
-      plain && each != "-" ? sprintf("%.1f KB a client, %d held", each * 1.024, held) : "-")
+    line("no more than 10 KB for an idle client without TLS", why, (after - before) * 1024 <= 10000 * held,
+      plain && held > 0 ? sprintf("%.1f KB a client, %d held", (after - before) * 1.024 / held, held) : "-")
 
     pgbench(1, "simple"); pgbench(1, "prepared"); pgbench(2, "simple"); pgbench(2, "prepared")
 
     errors = get("burst " burst ": errors", "arco-proxy")
-    after = get("burst " burst ": all logged in after, s", "arco-proxy")
-    why = plain ? "run without TLS" : other_machine()
+    last = get("burst " burst ": all logged in after, s", "arco-proxy")
+    why = not_nano()
+    if (why == "" && plain) why = "run without TLS"
     if (why == "" && burst != 1000) why = burst " clients, not 1000"
     line("1,000 clients at once, TLS and SCRAM, all logged in within 5 s on a t4g.nano without error", why,
-      errors == 0 && get("burst " burst ": logged in", "arco-proxy") == burst && after <= 5,
-      sprintf("%s s, %s errors", after, errors))
+      errors == 0 && get("burst " burst ": logged in", "arco-proxy") == burst && last <= 5,
+      sprintf("%s s, %s errors", last, errors))
   }
   # One vCPU: within 10 % of PgBouncer. Two: above it. In throughput at every number of clients, and in added latency
-  # (median minus that of the direct run) at those that have a direct run.
-  function pgbench(cpus, mode,   n, c, i, m, ours, theirs, a, b, direct, ok, why, number, latencies, target) {
+  # (median minus that of the direct run) at those that have a direct run. A miss at one number of clients stays a miss
+  # whatever cannot be compared at another.
+  function pgbench(cpus, mode,   n, c, i, m, ours, theirs, a, b, direct, ok, why, unknown, number, latencies, target) {
     target = "pgbench " mode (cpus == 1 ? " within 10 % of PgBouncer on one vCPU" : " above PgBouncer on two vCPUs")
-    if (vcpus != cpus) why = "the poolers had " vcpus " vCPU"
-    else if (plain) why = "run without TLS"
+    why = not_either()
+    if (why == "" && vcpus != cpus) why = "the poolers had " vcpus " vCPU"
+    if (why == "" && plain) why = "run without TLS"
     ok = 1
     n = split(clients, c, " ")
     for (i = 1; why == "" && i <= n; i++) {
       m = "pgbench " mode " " c[i] "c: "
       ours = get(m "tps", "arco-proxy"); theirs = get(m "tps", "pgbouncer")
-      if (theirs + 0 <= 0 || theirs ~ /FAILED/) { why = "PgBouncer has no rate at " c[i] " clients"; break }
       if (ours + 0 <= 0 || ours ~ /FAILED/) { ok = 0; number = number c[i] "c: arco-proxy failed; "; continue }
+      if (theirs + 0 <= 0 || theirs ~ /FAILED/) { unknown = "PgBouncer has no rate at " c[i] " clients"; continue }
       if (cpus == 1 ? ours < 0.9 * theirs : ours + 0 <= theirs + 0) ok = 0
       number = number sprintf("%sc: %.2f x tps", c[i], ours / theirs)
       direct = get(m "p50 ms", "direct")
       if (direct != "-") {
         a = get(m "p50 ms", "arco-proxy") - direct; b = get(m "p50 ms", "pgbouncer") - direct
-        if (cpus == 1 ? a > 1.1 * b + 1e-9 : a >= b) ok = 0
+        # The 10 % is of what PgBouncer adds, and nothing when it adds nothing or less than nothing.
+        if (cpus == 1 ? a > b + 0.1 * (b > 0 ? b : 0) + 1e-9 : a >= b) ok = 0
         number = number sprintf(", added p50 %.2f against %.2f ms", a, b)
         latencies++
       }
       number = number "; "
     }
-    if (why == "" && !latencies) why = "no direct run to take the added latency from"
+    if (why == "" && ok && unknown != "") why = unknown
+    if (why == "" && ok && !latencies) why = "no direct run to take the added latency from"
     sub(/; $/, "", number)
     line(target, why, ok, number == "" ? "-" : number)
   }
