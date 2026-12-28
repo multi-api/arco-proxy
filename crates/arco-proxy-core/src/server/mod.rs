@@ -61,8 +61,8 @@ pub enum ServerError {
     Protocol(&'static str),
     /// A message of a reply announced more than `max_server_message`. Its body was not read.
     ReplyTooLarge,
-    /// The rows of a query of the proxy's own ([`ServerConn::rows`]) held more bytes than it allows. The reply was
-    /// read to its end: the connection stays usable.
+    /// The rows of a query of the proxy's own ([`ServerConn::rows`]) would take more memory than it allows. The
+    /// reply was read to its end: the connection stays usable.
     QueryReplyTooLarge {
         bytes: usize,
         max_bytes: usize,
@@ -570,9 +570,12 @@ impl ServerConn {
     }
 
     /// Runs `sql`, a query of the proxy's own, as [`Self::simple`] does, and returns the rows of all its statements in
-    /// order: each value as the server wrote it, `None` for NULL. The values of all rows together may have
-    /// `max_bytes`. With more, as with an error of the server, what remains of the reply is read and discarded and the
-    /// error returned after ReadyForQuery.
+    /// order: each value as the server wrote it, `None` for NULL.
+    ///
+    /// `max_bytes` bounds what is kept: the bytes of all values, plus the size of a row for each row and of a value for
+    /// each column, NULL or not. With more, as with an error of the server, what remains of the reply is read and
+    /// discarded and the error returned after ReadyForQuery. A single message over `max_server_message` is different:
+    /// it yields [`ServerError::ReplyTooLarge`] at once and leaves the connection unusable.
     pub async fn rows(
         &mut self,
         sql: &str,
@@ -583,10 +586,15 @@ impl ServerConn {
         let mut malformed = false;
         self.query(sql, |payload| match data_row(payload) {
             Some(row) => {
-                let size: usize = row.iter().flatten().map(Bytes::len).sum();
+                let values: usize = row.iter().flatten().map(Bytes::len).sum();
+                let size = size_of::<Vec<Option<Bytes>>>()
+                    .saturating_add(row.len().saturating_mul(size_of::<Option<Bytes>>()))
+                    .saturating_add(values);
                 bytes = bytes.saturating_add(size);
                 if bytes <= max_bytes {
-                    rows.push(row);
+                    // Copies: a slice of the read buffer would keep all of its allocation.
+                    let copy = |v: Bytes| Bytes::copy_from_slice(&v);
+                    rows.push(row.into_iter().map(|v| v.map(copy)).collect());
                 } else {
                     rows = Vec::new();
                 }
@@ -635,10 +643,11 @@ impl ServerConn {
     }
 }
 
-/// The values of a DataRow, `None` if it is not one.
+/// The values of a DataRow, as slices of `payload`; `None` if it is not one.
 fn data_row(mut payload: Bytes) -> Option<Vec<Option<Bytes>>> {
     let count = payload.try_get_u16().ok()?;
-    let mut row = Vec::new();
+    // No more than the payload has room for, whatever it announces.
+    let mut row = Vec::with_capacity(usize::from(count).min(payload.len() / 4));
     for _ in 0..count {
         row.push(match payload.try_get_i32().ok()? {
             -1 => None,

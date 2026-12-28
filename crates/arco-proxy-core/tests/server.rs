@@ -269,6 +269,10 @@ fn row(values: &[Option<&'static str>]) -> Vec<Option<Bytes>> {
     values.iter().map(|v| v.map(Bytes::from)).collect()
 }
 
+/// What [`ServerConn::rows`] charges, besides the bytes of the values, for each row and for each of its columns.
+const ROW: usize = size_of::<Vec<Option<Bytes>>>();
+const COLUMN: usize = size_of::<Option<Bytes>>();
+
 #[tokio::test]
 async fn rows_come_back() {
     let Some(pg) = test_pg() else {
@@ -332,9 +336,9 @@ async fn too_many_bytes_is_an_error_after_the_end() {
         matches!(
             err,
             ServerError::QueryReplyTooLarge {
-                bytes: 200_000,
+                bytes,
                 max_bytes: 1000
-            }
+            } if bytes == 200_000 + ROW + COLUMN
         ),
         "got {err:?}"
     );
@@ -342,19 +346,83 @@ async fn too_many_bytes_is_an_error_after_the_end() {
     assert_eq!(got, [row(&[Some("1")])]);
     assert_eq!(conn.tx_status(), b'I');
 
-    // The values of all rows count together, and only the values: exactly the limit is allowed, one more is not.
+    // All rows count together, and in them only the values and the fixed costs: exactly the limit is allowed, one
+    // more is not.
     let sql = "values ('abc', null), ('de', '')";
-    assert_eq!(conn.rows(sql, 5).await.expect("just fits").len(), 2);
-    let err = conn.rows(sql, 4).await.expect_err("one too many");
+    let exact = 5 + 2 * ROW + 4 * COLUMN;
+    assert_eq!(conn.rows(sql, exact).await.expect("just fits").len(), 2);
+    let err = conn.rows(sql, exact - 1).await.expect_err("one too many");
     assert!(
         matches!(
             err,
-            ServerError::QueryReplyTooLarge {
-                bytes: 5,
-                max_bytes: 4
-            }
+            ServerError::QueryReplyTooLarge { bytes, max_bytes }
+                if bytes == exact && max_bytes == exact - 1
         ),
         "got {err:?}"
+    );
+}
+
+/// NULLs take room too.
+#[tokio::test]
+async fn many_empty_rows_are_bounded() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t9_empty").await;
+    let err = conn
+        .rows("select null from generate_series(1, 200000)", 1000)
+        .await
+        .expect_err("over the limit");
+    assert!(
+        matches!(
+            err,
+            ServerError::QueryReplyTooLarge { bytes, max_bytes: 1000 }
+                if bytes == 200_000 * (ROW + COLUMN)
+        ),
+        "got {err:?}"
+    );
+    let got = conn.rows("select 1", 1000).await.expect("still usable");
+    assert_eq!(got, [row(&[Some("1")])]);
+}
+
+#[tokio::test]
+async fn rows_without_columns_are_bounded() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t9_nocolumns").await;
+    let err = conn
+        .rows("select from generate_series(1, 200000)", 1000)
+        .await
+        .expect_err("over the limit");
+    assert!(
+        matches!(
+            err,
+            ServerError::QueryReplyTooLarge { bytes, max_bytes: 1000 }
+                if bytes == 200_000 * ROW
+        ),
+        "got {err:?}"
+    );
+    let got = conn.rows("select 1", 1000).await.expect("still usable");
+    assert_eq!(got, [row(&[Some("1")])]);
+}
+
+#[tokio::test]
+async fn a_notice_between_rows_changes_nothing() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = tenant_conn(&pg, "t9_notice").await;
+    let sql = "create function pg_temp.loud(i int) returns int language plpgsql \
+               as $$ begin raise notice 'row %', i; return i; end $$; \
+               select pg_temp.loud(i) from generate_series(1, 3) i";
+    let got = conn.rows(sql, 1000).await.expect("rows");
+    assert_eq!(
+        got,
+        [row(&[Some("1")]), row(&[Some("2")]), row(&[Some("3")])]
     );
 }
 
