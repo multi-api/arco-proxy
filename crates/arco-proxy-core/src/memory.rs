@@ -1,5 +1,5 @@
-//! One byte budget for the client data the node buffers: unsynced extended-protocol batches and stored prepared
-//! statements.
+//! One byte budget for the client data the node holds: messages longer than 64 KiB from their header on, unsynced
+//! extended-protocol batches and stored prepared statements. The session's module documentation says what is counted when.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,10 +46,22 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Takes over the bytes of `other`, a reservation of the same budget.
     pub(crate) fn absorb(&mut self, mut other: Reservation) {
         debug_assert!(Arc::ptr_eq(&self.used, &other.used));
         self.bytes += std::mem::take(&mut other.bytes);
+    }
+
+    /// Adds `more` to `held`.
+    pub(crate) fn add(held: &mut Option<Reservation>, more: Reservation) {
+        match held {
+            Some(held) => held.absorb(more),
+            None => *held = Some(more),
+        }
     }
 
     /// Hands `bytes` of this reservation over to a new one; all of them if it has fewer.

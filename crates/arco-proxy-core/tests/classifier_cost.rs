@@ -1,7 +1,7 @@
 //! What it costs to look into the text of a statement: no memory in proportion to it, and time in proportion to it. One
 //! process holds the pools of many tenants, so what a client of one can make it spend concerns all.
 //!
-//! Each classifier reads [`LONG`] bytes of each text that is all tokens, all name or all literal, in a process of its own
+//! Each classifier reads [`long`] bytes (2 MiB, or `ARCO_COST_MIB`) of each text that is all tokens, all name or all literal, in a process of its own
 //! (this test binary run again), which reports the growth of its peak address space (`VmPeak`, Linux only). The process
 //! runs with glibc's allocator told to map every allocation of a page or more on its own and to keep no spare memory, so
 //! the figure is exact to a page or two; [`the_meter_sees_a_few_pages`] checks that.
@@ -12,19 +12,25 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use arco_proxy_core::fuzzing;
+use arco_proxy_core::fuzzing::{self, Transaction};
+use arco_proxy_core::protocol::Message;
 
-const LONG: usize = 16 * 1024 * 1024;
+/// Each classifier reads all texts nine times twice over, which takes a build without optimization a minute for 16 MiB. The
+/// bound on memory does not depend on the length, so a shorter text serves as well.
+fn long() -> usize {
+    let mib = std::env::var("ARCO_COST_MIB").map_or(2, |v| v.parse().expect("ARCO_COST_MIB"));
+    mib * 1024 * 1024
+}
 /// The most a classifier may allocate, whatever the text.
 const MOST_MEMORY: usize = 16 * 1024;
-/// For one text of [`LONG`] bytes, in a build without optimization on a busy machine.
+/// For one text of 16 MiB, in a build without optimization on a busy machine.
 const MOST_TIME: Duration = Duration::from_secs(20);
 
 const TEXT: &str = "ARCO_COST_TEXT";
 const CLASSIFIER: &str = "ARCO_COST_CLASSIFIER";
 const NAME: &str = "\"ARCO_0123456789abcdef\"";
 
-/// A text of [`LONG`] bytes: `open`, `fill` as often as it fits, `close`.
+/// A text of [`long`] bytes: `open`, `fill` as often as it fits, `close`.
 struct Text {
     name: &'static str,
     open: &'static str,
@@ -96,7 +102,7 @@ impl Text {
         into.extend_from_slice(self.open.as_bytes());
         // In place, by doubling: a second buffer would raise the peak that is measured.
         let from = into.len();
-        let end = from + (LONG - rest) / self.fill.len() * self.fill.len();
+        let end = from + (long() - rest) / self.fill.len() * self.fill.len();
         into.extend_from_slice(self.fill.as_bytes());
         while into.len() < end {
             let more = (end - into.len()).min(into.len() - from);
@@ -192,12 +198,12 @@ fn one_text() {
         .iter()
         .find(|(name, _)| *name == classifier)
         .expect("a classifier");
-    let mut sql = Vec::with_capacity(LONG);
+    let mut sql = Vec::with_capacity(long());
     let (mut slowest, mut most) = (Duration::ZERO, 0);
     for head in HEADS {
         for suspect in [false, true] {
             text.write(head, suspect, &mut sql);
-            assert!(sql.len() <= LONG && sql.len() > LONG - 64);
+            assert!(sql.len() <= long() && sql.len() > long() - 64);
             most += growth(|| {
                 let start = Instant::now();
                 run(&sql);
@@ -239,6 +245,163 @@ fn no_classifier_allocates_with_the_length_of_the_text() {
     });
     let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "too much:\n{}", wrong.join("\n"));
+}
+
+/// The longest value that is still tracked, more or less.
+const VALUE: usize = 60_000;
+/// The most a client's `SET`s may make its session keep for an open transaction, with what planning a batch of a few
+/// messages takes.
+const MOST_KEPT: usize = 1024 * 1024;
+
+fn message(tag: u8, payload: Vec<u8>) -> Message {
+    let payload = payload.into();
+    Message { tag, payload }
+}
+
+/// `Parse` of the unnamed statement `sql` and `Bind` of `portal` from it.
+fn parse_and_bind(sql: &str, portal: &str) -> [Message; 2] {
+    [
+        message(b'P', [b"\0", sql.as_bytes(), &[0; 3]].concat()),
+        message(b'B', [portal.as_bytes(), &[0; 8]].concat()),
+    ]
+}
+
+/// What a client can do in a transaction with `SET`s, and the most that may take.
+const CASES: [(&str, usize); 6] = [
+    // The planning of 10,002 messages takes nearly all of it.
+    ("many Executes of one portal", 8 * MOST_KEPT),
+    ("many portals", MOST_KEPT),
+    ("many portals of one statement", MOST_KEPT),
+    ("many portals with long names", MOST_KEPT),
+    ("many changes held", MOST_KEPT),
+    ("many SETs in one batch", MOST_KEPT),
+];
+
+#[test]
+#[ignore = "run by what_a_transaction_keeps_of_its_sets_is_bounded"]
+fn one_transaction() {
+    let case = std::env::var(TEXT).expect(TEXT);
+    let value = "v".repeat(VALUE);
+    let mut t = Transaction::new();
+    let set = |i: usize| format!("set x.p{i} = '{value}'");
+    let execute = || message(b'E', vec![0; 5]);
+    // Made before anything is measured.
+    let mut batch = Vec::with_capacity(10_002);
+    match &*case {
+        "many Executes of one portal" => {
+            batch.extend(parse_and_bind(&set(0), ""));
+            batch.extend((0..10_000).map(|_| execute()));
+        }
+        "many SETs in one batch" => {
+            for i in 0..256 {
+                batch.extend(parse_and_bind(&set(i), ""));
+                batch.push(execute());
+            }
+        }
+        _ => {}
+    }
+    let grown = growth(|| match &*case {
+        "many portals" => {
+            for i in 0..1024 {
+                t.batch(parse_and_bind(&set(i), &format!("portal{i}")).into());
+            }
+        }
+        "many portals of one statement" => {
+            for i in 0..1024 {
+                t.batch(parse_and_bind(&set(0), &format!("portal{i}")).into());
+            }
+        }
+        "many portals with long names" => {
+            for i in 0..1024 {
+                t.batch(parse_and_bind("set x.y = 1", &format!("{i}{value}")).into());
+            }
+        }
+        "many changes held" => (0..1024).for_each(|i| t.set(set(i).as_bytes())),
+        _ => {
+            let messages = batch.len();
+            assert_eq!(t.batch(batch), messages);
+        }
+    });
+    println!("\nresult: {grown} {}", usize::from(t.is_dirty()));
+}
+
+#[test]
+fn what_a_transaction_keeps_of_its_sets_is_bounded() {
+    if peak().is_none() {
+        return println!("skipped: no /proc/self/status");
+    }
+    let results = CASES.map(|(name, most)| {
+        let [bytes, reset] = alone("one_transaction", &[(TEXT, name)])[..] else {
+            panic!("two numbers");
+        };
+        println!("{name}: {bytes} bytes");
+        // Changes there is no room for are not dropped without a word.
+        (bytes <= most, name != "many changes held" || reset == 1)
+    });
+    assert_eq!(results, [(true, true); 6]);
+}
+
+/// Batches of messages that take far more than their bytes.
+const BATCHES: [&str; 5] = [
+    "Executes",
+    "statements",
+    "unnamed statements",
+    "Closes",
+    "statements the connection lacks",
+];
+
+fn many_messages(kind: &str, i: usize) -> Message {
+    let parse = |name: String| message(b'P', [name.as_bytes(), &[0; 3]].concat());
+    match kind {
+        "Executes" => message(b'E', vec![0; 5]),
+        "statements" => parse(format!("s{i}\0{i}")),
+        "unnamed statements" => parse(format!("\0{i}")),
+        "Closes" => message(b'C', format!("Ss{i}\0").into_bytes()),
+        _ => {
+            let name = format!("\0big{}", i % 300);
+            message(b'B', [name.as_bytes(), &[0; 7]].concat())
+        }
+    }
+}
+
+#[test]
+#[ignore = "run by a_batch_takes_no_more_than_is_counted"]
+fn one_batch() {
+    let kind = std::env::var(TEXT).expect(TEXT);
+    let mut t = Transaction::new();
+    for i in 0..300 {
+        let text = format!("select {i}, '{}'", "x".repeat(8000));
+        t.batch(vec![message(
+            b'P',
+            [format!("big{i}\0{text}").as_bytes(), &[0; 3]].concat(),
+        )]);
+    }
+    let messages = || (0..5000).map(|i| many_messages(&kind, i));
+    let mut batch = Vec::with_capacity(5000);
+    batch.extend(messages());
+    let grown = growth(|| {
+        t.batch(batch);
+    });
+    // Afterwards, or its own copies would hide the growth.
+    let counted = t.counted(messages().collect());
+    let held = counted / 5000;
+    println!("\nresult: {grown} {counted} {held}");
+}
+
+/// The proxy's records of a small message, and of a statement it keeps, count toward `memory_limit` by an estimate. It
+/// is no smaller than what they take.
+#[test]
+fn a_batch_takes_no_more_than_is_counted() {
+    if peak().is_none() {
+        return println!("skipped: no /proc/self/status");
+    }
+    for kind in BATCHES {
+        let [grown, counted, each] = alone("one_batch", &[(TEXT, kind)])[..] else {
+            panic!("three numbers");
+        };
+        println!("5000 {kind}: {grown} bytes, counted {counted} ({each} each)");
+        assert!(grown > 0 && grown <= counted, "{kind}: {grown}, {counted}");
+    }
 }
 
 /// Not a check: what the classifiers add to an ordinary simple query.

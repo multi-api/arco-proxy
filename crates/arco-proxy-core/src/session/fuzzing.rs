@@ -3,8 +3,8 @@
 use std::hint::black_box;
 
 use super::extended::{self, Request};
-use super::params::{self, SessionParams};
-use super::statements::{self, StatementKey};
+use super::params::{self, ServerSession, SessionParams};
+use super::statements::{self, ClientStatements, ServerStatements, StatementKey};
 use super::stream::FrontendReader;
 use crate::protocol::{CodecError, Message};
 
@@ -56,3 +56,58 @@ pub(crate) const CLASSIFIERS: [Classifier; 4] = [
         black_box(statements::is_transaction_exit(sql));
     }),
 ];
+
+/// What a session keeps of the statements of a transaction that stays open.
+pub(crate) struct Transaction {
+    params: SessionParams,
+    server: ServerSession,
+    client: ClientStatements,
+    prepared: ServerStatements,
+}
+
+impl Transaction {
+    pub(crate) fn new() -> Self {
+        Self {
+            params: SessionParams::new(params::ParamState::default()),
+            server: ServerSession::default(),
+            client: ClientStatements::new(),
+            prepared: ServerStatements::new(200),
+        }
+    }
+
+    fn decode(messages: Vec<Message>) -> Vec<Request> {
+        let key = StatementKey::from_bytes([7; 32]);
+        let decode = |m| extended::decode(m, &key, None).expect("a valid message");
+        messages.into_iter().map(decode).collect()
+    }
+
+    /// What a batch would count against `memory_limit`.
+    pub(crate) fn counted(&self, messages: Vec<Message>) -> usize {
+        let held: usize = messages.iter().map(extended::memory_cost).sum();
+        held + extended::repreparing_cost(&Self::decode(messages), &self.client)
+    }
+
+    /// Plans a batch as the session does, up to where it would be sent. Returns the number of replies awaited.
+    pub(crate) fn batch(&mut self, messages: Vec<Message>) -> usize {
+        let reqs = Self::decode(messages);
+        let sets = self.params.tag_batch(&reqs, &self.client);
+        let mut plan = extended::plan(&reqs, &mut self.client, &mut self.prepared, false, false);
+        plan.tag_executes(&sets);
+        black_box(plan).slots.len()
+    }
+
+    /// A simple Query that the server answers with the tag `SET`.
+    pub(crate) fn set(&mut self, sql: &[u8]) {
+        self.params.start_query(sql);
+        for (tag, payload) in [(b'C', &b"SET\0"[..]), (b'Z', b"T")] {
+            let payload = bytes::Bytes::from_static(payload);
+            let reply = Message { tag, payload };
+            self.params.on_query_reply(&reply, &mut self.server);
+        }
+    }
+
+    /// Whether the connection has to be reset.
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.server.is_dirty()
+    }
+}

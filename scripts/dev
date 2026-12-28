@@ -21,6 +21,6 @@ exec docker run --rm --network arco-test \
   -v arco-proxy-cargo-registry:/usr/local/cargo/registry \
   -v arco-proxy-target:/work/target \
   -e CARGO_TERM_COLOR=never -e ARCO_TEST_UPSTREAM_TLS \
-  -e ARCO_RANDOM_SEED -e ARCO_RANDOM_CASE -e ARCO_ISOLATION_SEED -e ARCO_DIFFERENTIAL -e ARCO_DIFFERENTIAL_REQUIRED \
+  -e ARCO_RANDOM_SEED -e ARCO_RANDOM_CASE -e ARCO_RANDOM_ROUNDS -e ARCO_COST_MIB -e ARCO_ISOLATION_SEED -e ARCO_DIFFERENTIAL -e ARCO_DIFFERENTIAL_REQUIRED \
   ${pg_env[@]+"${pg_env[@]}"} ${ARCO_DEV_ENV:+-e "$ARCO_DEV_ENV"} \
   "$image" "$@"

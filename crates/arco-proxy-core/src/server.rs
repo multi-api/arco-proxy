@@ -38,7 +38,9 @@ use crate::session::params::ServerSession;
 use crate::session::statements::ServerStatements;
 
 /// Payloads at least this large are sent by reference instead of being copied into the outgoing buffer.
-const BY_REFERENCE: usize = 8 * 1024;
+pub(crate) const BY_REFERENCE: usize = 8 * 1024;
+/// The most bytes copied into one buffer.
+const PART: usize = 64 * 1024;
 
 /// Frontend messages to send to a server, as a list of buffers: small messages are framed into a shared buffer,
 /// large payloads are kept by reference (a `Bytes` clone), so a batch is not copied a second time.
@@ -56,6 +58,7 @@ impl Outgoing {
     /// Frames and appends one message.
     pub fn message(&mut self, tag: u8, payload: &Bytes) {
         if payload.len() < BY_REFERENCE {
+            self.make_room(5 + payload.len());
             write_message(&mut self.cur, tag, payload);
             return;
         }
@@ -68,6 +71,7 @@ impl Outgoing {
     /// Appends already framed bytes.
     pub fn bytes(&mut self, b: Bytes) {
         if b.len() < BY_REFERENCE {
+            self.make_room(b.len());
             self.cur.extend_from_slice(&b);
             return;
         }
@@ -75,6 +79,14 @@ impl Outgoing {
             self.parts.push(self.cur.split().freeze());
         }
         self.parts.push(b);
+    }
+
+    /// Starts another buffer rather than let one grow, by doubling, beyond [`PART`] bytes.
+    fn make_room(&mut self, bytes: usize) {
+        if self.cur.len() + bytes > PART {
+            let full = std::mem::replace(&mut self.cur, BytesMut::with_capacity(PART));
+            self.parts.push(full.freeze());
+        }
     }
 
     /// Closes the buffer: everything appended is in [`Outgoing::parts`].
@@ -404,6 +416,20 @@ impl ServerConn {
     /// Outside a transaction: marks the session parameters unless what the server last reported goes with their record.
     pub(crate) fn compare_session(&mut self) {
         self.session.compare(&self.params);
+    }
+
+    /// Writes `out` to the server and flushes.
+    pub(crate) async fn send_out(&mut self, out: &Outgoing) -> Result<(), ServerError> {
+        self.writing = true;
+        for part in out.parts() {
+            self.stream
+                .write_all(part)
+                .await
+                .map_err(ServerError::Connect)?;
+        }
+        self.stream.flush().await.map_err(ServerError::Connect)?;
+        self.writing = false;
+        Ok(())
     }
 
     /// Writes `bytes` (already framed messages) to the server and flushes.

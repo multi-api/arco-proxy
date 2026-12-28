@@ -12,9 +12,24 @@
 //! prepared statements ([`extended`]), sent, and the replies are put back in the order PostgreSQL would have sent
 //! them. A batch that ends with `Flush` keeps the connection until a later `Sync` is answered.
 //!
-//! What a client makes the proxy hold (its batch until it is sent, its named statements) is reserved in the node's
-//! `memory_limit` ([`crate::memory`]). A batch that does not fit is dropped and answered `ERROR 53200`, and the rest
-//! up to `Sync` is skipped, as after any error.
+//! # Memory
+//!
+//! What a client makes the proxy hold is reserved in the node's `memory_limit` ([`crate::memory`]):
+//! - a message longer than [`stream::LARGE_MESSAGE`], with its announced length as soon as its header is read. It has a
+//!   buffer of its own, which every later use shares, and the reservation goes where the buffer goes: with a simple Query
+//!   until it is written to the server, with a message of a batch into the batch's;
+//! - the messages of a batch, until it is written and will not be sent again ([`extended::memory_cost`]); the reply slots
+//!   until they are answered;
+//! - named statements, until they are closed.
+//!
+//! What does not fit is dropped and answered `ERROR 53200`, and the rest up to `Sync` is skipped, as after any error. A large
+//! message is then read to its end and thrown away as it comes: nothing is told or done before that, so the refusal takes the
+//! place of the message in the stream, and what follows is read from the right place. CopyData is passed on in pieces and
+//! never held.
+//!
+//! Not reserved: messages up to that length outside a batch, the output buffer (at most [`FLUSH_AT`] bytes whenever no server
+//! connection is held) and the session parameters, all bounded for each client; and one message of a server for each server
+//! connection, of up to 64 MiB, with its copy in the output buffer.
 //!
 //! # Statements that went stale
 //!
@@ -87,12 +102,14 @@ use crate::protocol::{
 use crate::server::{Outgoing, ServerConn, ServerError, WritePos};
 use crate::stats::{self, Refusal};
 use events::Events;
-use extended::{Event, IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Replies, Request};
+use extended::{
+    Event, IN_FAILED_TRANSACTION, Plan, REPLY_COST, RESERVED_NAME, Replies, Request, memory_cost,
+};
 use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams, SetStmt};
 use statements::{
     ClientStatements, Deallocate, StatementId, StatementKey, parse_deallocate, touches_server_names,
 };
-use stream::Counted;
+use stream::{Admission, Counted, Incoming};
 
 /// Bound on the ROLLBACK sent for a client that left inside a transaction; past it the connection is closed.
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -127,6 +144,9 @@ const IDLE_SESSION: &str = "terminating connection due to idle-session timeout";
 const CLIENT_WRITE_TIMEOUT: &str = "client_write_timeout";
 const IDLE_IN_TRANSACTION_TIMEOUT: &str = "idle_in_transaction_timeout";
 const CLIENT_IDLE_TIMEOUT: &str = "client_idle_timeout";
+const COPY_END_TOO_LONG: &str = "the message that ends the COPY is too long";
+/// Batches of more messages than this are looked through for statements that may have to be prepared again and again.
+const LONG_BATCH: usize = 256;
 const BATCH_TOO_LARGE: &str = "extended query batch exceeds 64 MiB before Sync or Flush";
 const COPY_BOTH_UNSUPPORTED: &str = "COPY BOTH mode (replication) is not supported";
 const NO_RANDOMNESS: &str = "the operating system's random number generator failed";
@@ -296,6 +316,11 @@ impl<C: Connector> Shared<C> {
             }),
             admin: admin::State::default(),
         })
+    }
+
+    /// Reserves `bytes` for the data of a client in the node's budget, if they fit in `memory_limit`.
+    fn reserve(&self, bytes: usize) -> Option<Reservation> {
+        self.memory.reserve(bytes, self.config().node.memory_limit)
     }
 
     /// The configuration in force. A limit or timeout is read here each time it is needed: it may have changed
@@ -550,6 +575,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         batch: Vec::new(),
         batch_bytes: 0,
         batch_memory: None,
+        replies_memory: None,
         replies: Replies::default(),
         retry: None,
         unsynced: false,
@@ -625,6 +651,8 @@ struct Session<S, C: Connector> {
     batch_memory: Option<Reservation>,
     /// Replies still owed for what was sent, and whether the server skips to the next `Sync`.
     replies: Replies,
+    /// Their share of the budget.
+    replies_memory: Option<Reservation>,
     /// The batch being answered, while it may still have to be sent again.
     retry: Option<Retry>,
     /// Extended-protocol messages reached the server after its last ReadyForQuery.
@@ -647,7 +675,7 @@ struct Session<S, C: Connector> {
 struct Retry {
     reqs: Vec<Request>,
     /// What each `Execute` does to session parameters.
-    sets: Vec<Option<SetStmt>>,
+    sets: Vec<Option<Arc<SetStmt>>>,
     /// Shared with [`Session::exchange`], which holds the messages as well until they are written: the bytes are given
     /// back when both are done.
     memory: Option<Arc<BatchMemory>>,
@@ -674,7 +702,7 @@ struct Stale {
 }
 
 enum Next {
-    Message(Result<Option<Message>, CodecError>),
+    Message(Result<Option<Incoming>, CodecError>),
     Shutdown,
     PoolRemoved,
 }
@@ -736,6 +764,17 @@ where
         let shared = self.shared.clone();
         let mut retired = std::pin::pin!(self.pool.until_retired());
         loop {
+            // What is ignored anyway is not counted, nor kept.
+            let (skipping, idle) = (self.replies.discarding(), self.extended_idle());
+            let admit = |tag, size| {
+                let ignored = match tag {
+                    b'S' => false,
+                    b'd' | b'c' | b'f' => skipping || idle,
+                    _ => skipping,
+                };
+                let memory = if ignored { None } else { shared.reserve(size) };
+                memory.map_or(Admission::Drop, Admission::Keep)
+            };
             // Each read has its own clock: time in the pool's queue or waiting for the server is not client silence.
             let read = if self.checkout.is_none() {
                 let limit = shared.config().node.client_idle_timeout;
@@ -743,20 +782,22 @@ where
                     biased;
                     () = reached(&mut self.shutdown, Phase::Draining) => Ok(Next::Shutdown),
                     () = &mut retired => Ok(Next::PoolRemoved),
-                    m = self.reader.read_within(&mut self.stream, MAX_MESSAGE_LEN, limit) => m.map(Next::Message),
+                    m = self.reader.read_within(&mut self.stream, MAX_MESSAGE_LEN, limit, admit) => {
+                        m.map(Next::Message)
+                    }
                 }
             } else {
                 // Inside a transaction: let it finish even during shutdown.
                 let limit = shared.config().node.idle_in_transaction_timeout;
                 self.reader
-                    .read_within(&mut self.stream, MAX_MESSAGE_LEN, limit)
+                    .read_within(&mut self.stream, MAX_MESSAGE_LEN, limit, admit)
                     .await
                     .map(Next::Message)
             };
             let Ok(next) = read else {
                 return self.client_silent().await;
             };
-            let msg = match next {
+            let incoming = match next {
                 Next::Shutdown => return self.shutting_down().await,
                 Next::PoolRemoved => return self.pool_removed().await,
                 Next::Message(Ok(Some(m))) => m,
@@ -769,18 +810,19 @@ where
                     return Err(e.into());
                 }
             };
-            match msg.tag {
+            match incoming.msg.tag {
                 b'X' => return Ok(()),
-                b'Q' if self.extended_idle() => self.query(&msg).await?,
-                b'P' | b'B' | b'D' | b'E' | b'C' => self.buffer(msg).await?,
+                b'Q' if idle && incoming.dropped => self.refuse_for_memory(b'Q').await?,
+                b'Q' if idle => self.query(incoming).await?,
+                b'P' | b'B' | b'D' | b'E' | b'C' => self.buffer(incoming).await?,
                 b'S' | b'H' | b'Q' => {
-                    self.buffer(msg).await?;
+                    self.buffer(incoming).await?;
                     self.flush_batch().await?;
                 }
                 // Inside a batch they go along: a COPY in it may read them.
-                b'd' | b'c' | b'f' if !self.extended_idle() => self.buffer(msg).await?,
+                b'd' | b'c' | b'f' if !idle => self.buffer(incoming).await?,
                 // A ReadyForQuery now would tell the client its batch was answered: close the session instead.
-                b'F' if !self.extended_idle() => {
+                b'F' if !idle => {
                     self.farewell("0A000", FUNCTION_CALL_IN_BATCH).await;
                     return Err(SessionError::Protocol(
                         "function call inside an extended query batch",
@@ -932,6 +974,7 @@ where
     /// The held connection, whose transaction is over or will be with the connection.
     fn end_transaction(&mut self) -> Option<Checkout<C>> {
         let conn = self.checkout.take()?;
+        self.replies_memory = None;
         self.pool.counters().transactions.inc();
         Some(conn)
     }
@@ -1056,9 +1099,10 @@ where
 
     /// A simple Query: check out a connection if none is held, forward, relay the reply. A query that is exactly a
     /// `DEALLOCATE` is answered here unless it is about what SQL prepared, and SQL that would touch the proxy's shared
-    /// statement names is refused.
-    async fn query(&mut self, msg: &Message) -> Result<(), SessionError> {
-        let sql = extended::query_text(msg);
+    /// statement names is refused. The text is there once, up to where it has been written to the server.
+    async fn query(&mut self, incoming: Incoming) -> Result<(), SessionError> {
+        let Incoming { msg, memory, .. } = incoming;
+        let sql = extended::query_text(&msg);
         if touches_server_names(sql) {
             return self.refuse("42939", RESERVED_NAME).await;
         }
@@ -1073,13 +1117,16 @@ where
             return self.flush().await;
         }
         self.params.start_query(sql);
-        let mut framed = BytesMut::with_capacity(5 + msg.payload.len());
-        write_message(&mut framed, b'Q', &msg.payload);
+        let mut out = Outgoing::new();
+        out.message(b'Q', &msg.payload);
+        let out = out.finish();
+        drop(msg);
         self.pool.counters().queries.inc();
         let conn = self.checkout.as_mut().expect("checked out above");
-        if conn.send(&framed).await.is_err() {
+        if conn.send_out(&out).await.is_err() {
             return self.server_lost().await;
         }
+        drop((out, memory));
         self.relay(in_transaction).await
     }
 
@@ -1155,6 +1202,10 @@ where
             self.params.on_query_reply(&msg, conn.session_mut());
             if msg.tag == b'S' {
                 self.params.relay_status(&msg, &mut self.out);
+                // What a client is slow to read keeps the connection, and `client_write_timeout` runs.
+                if self.out.len() >= FLUSH_AT {
+                    self.flush_or_drop().await?;
+                }
                 continue;
             }
             if msg.tag == b'W' {
@@ -1185,9 +1236,17 @@ where
 
     /// Adds an extended-protocol message to the batch, unless the batch already failed here or at the server: then
     /// everything up to `Sync` is skipped, and only the `Sync` is kept.
-    async fn buffer(&mut self, msg: Message) -> Result<(), SessionError> {
+    async fn buffer(&mut self, incoming: Incoming) -> Result<(), SessionError> {
+        let Incoming {
+            msg,
+            memory,
+            dropped,
+        } = incoming;
         if self.replies.discarding() && msg.tag != b'S' {
             return Ok(());
+        }
+        if dropped {
+            return self.refuse_for_memory(msg.tag).await;
         }
         self.batch_bytes += batch_cost(&msg);
         if self.batch_bytes > MAX_BATCH_BYTES {
@@ -1198,28 +1257,30 @@ where
         }
         // A bare Sync or Flush sends the batch at once and holds nothing: never refused for memory.
         if !(matches!(msg.tag, b'S' | b'H') && msg.payload.is_empty()) {
-            let limit = self.shared.config().node.memory_limit;
-            let Some(memory) = self.shared.memory.reserve(batch_cost(&msg), limit) else {
-                return self.refuse_for_memory(msg.tag).await;
+            // What was reserved to read it counts.
+            let read = memory.as_ref().map_or(0, Reservation::bytes);
+            let Some(more) = self.shared.reserve(memory_cost(&msg) - read) else {
+                let tag = msg.tag;
+                drop((msg, memory));
+                return self.refuse_for_memory(tag).await;
             };
-            match &mut self.batch_memory {
-                Some(held) => held.absorb(memory),
-                None => self.batch_memory = Some(memory),
+            for memory in memory.into_iter().chain([more]) {
+                Reservation::add(&mut self.batch_memory, memory);
             }
         }
         self.batch.push(msg);
         Ok(())
     }
 
-    /// The message `tag` does not fit in `memory_limit`: the batch is dropped and `ERROR 53200` reported. A simple
-    /// Query ends with ReadyForQuery, as any failed one; otherwise what follows is skipped up to `Sync`. A held
-    /// connection is made to fail as well, so that its transaction is aborted.
+    /// The message `tag`, or a batch that ends with it, does not fit in `memory_limit`: the batch is dropped and
+    /// `ERROR 53200` reported. A simple Query ends with ReadyForQuery, as any failed one, and so does a batch that ended
+    /// with Sync; otherwise what follows is skipped up to `Sync`. A held connection is made to fail as well, so that its
+    /// transaction is aborted.
     async fn refuse_for_memory(&mut self, tag: u8) -> Result<(), SessionError> {
         self.shared.events.memory_limit();
         self.batch = Vec::new();
         self.batch_bytes = 0;
         self.batch_memory = None;
-        // Only a Sync with a payload, which the protocol does not allow, gets here as one.
         if matches!(tag, b'Q' | b'S') {
             if self.checkout.is_none() {
                 self.replies.synced();
@@ -1249,6 +1310,7 @@ where
         let mut memory = self.batch_memory.take();
         let mut statements = Vec::new();
         let mut reqs = Vec::with_capacity(self.batch.len());
+        let last = self.batch.last().expect("not empty").tag;
         let search_path = self.params.search_path().map(str::to_owned);
         for msg in std::mem::take(&mut self.batch) {
             match extended::decode(msg, &self.shared.statement_key, search_path.as_deref()) {
@@ -1265,6 +1327,15 @@ where
                 }
             }
         }
+        if reqs.len() > LONG_BATCH {
+            let more = extended::repreparing_cost(&reqs, &self.statements);
+            let Some(more) = self.shared.reserve(more) else {
+                drop((reqs, statements, memory));
+                return self.refuse_for_memory(last).await;
+            };
+            Reservation::add(&mut memory, more);
+        }
+        let owed = memory.as_mut().map(|m| m.split(reqs.len() * REPLY_COST));
         let memory = memory.map(|rest| {
             Arc::new(BatchMemory {
                 _statements: statements,
@@ -1292,6 +1363,9 @@ where
                 }
                 return self.flush().await;
             }
+        }
+        if let Some(owed) = owed {
+            Reservation::add(&mut self.replies_memory, owed);
         }
         let conn = self.checkout.as_mut().expect("checked out above");
         let failed_tx = conn.tx_status() == b'E';
@@ -1505,6 +1579,10 @@ where
                 self.end_retry();
             }
             self.params.relay_status(&msg, &mut self.out);
+            // Not between a batch's failure and its second send.
+            if self.out.len() >= FLUSH_AT && self.retry.is_none() {
+                self.flush_or_drop().await?;
+            }
             return Ok(false);
         }
         if let Some(stale) = self.retry.as_mut().and_then(|r| r.stale.as_mut()) {
@@ -1578,6 +1656,7 @@ where
             Ok(Event::CopyBoth) => self.refuse_copy_both(true).await.map(|()| false),
             Ok(Event::Ready(_)) => {
                 self.unsynced = false;
+                self.replies_memory = None;
                 if !self.replies.is_empty() {
                     return self.desync().await.map(|()| false);
                 }
@@ -1607,13 +1686,18 @@ where
         r
     }
 
-    /// COPY FROM STDIN: forwards CopyData until CopyDone or CopyFail. The server sends nothing in between.
+    /// COPY FROM STDIN: forwards CopyData until CopyDone or CopyFail. The server sends nothing in between. The boundaries
+    /// of CopyData mean nothing to it, so a large one is passed on in pieces as they come, and none is held whole.
     async fn copy_in(&mut self) -> Result<(), SessionError> {
+        let admit = |tag, _| match tag {
+            b'd' => Admission::Pieces,
+            _ => Admission::Drop,
+        };
         loop {
             let silence = self.shared.config().node.idle_in_transaction_timeout;
             let read = self
                 .reader
-                .read_within(&mut self.stream, MAX_MESSAGE_LEN, silence)
+                .read_within(&mut self.stream, MAX_MESSAGE_LEN, silence, admit)
                 .await;
             let Ok(read) = read else {
                 // In the middle of a COPY the connection cannot be reused: closed, which also aborts the COPY.
@@ -1636,8 +1720,18 @@ where
             let mut batch = BytesMut::new();
             let mut msg = Some(first);
             let mut done = false;
-            while let Some(m) = msg.take() {
+            while let Some(Incoming {
+                msg: m, dropped, ..
+            }) = msg.take()
+            {
                 match m.tag {
+                    // The COPY ends as the client wants, or with an error it gets, but not with this message.
+                    b'c' | b'f' if dropped => {
+                        let why = [COPY_END_TOO_LONG.as_bytes(), &[0]].concat();
+                        write_message(&mut batch, b'f', &why);
+                        done = true;
+                        break;
+                    }
                     b'd' => write_message(&mut batch, m.tag, &m.payload),
                     b'c' | b'f' => {
                         write_message(&mut batch, m.tag, &m.payload);
@@ -1654,7 +1748,7 @@ where
                     }
                 }
                 if batch.len() < FLUSH_AT {
-                    msg = match self.reader.try_next(MAX_MESSAGE_LEN) {
+                    msg = match self.reader.try_incoming(MAX_MESSAGE_LEN, admit) {
                         Ok(m) => m,
                         Err(e) => {
                             self.drop_connection();
@@ -1880,7 +1974,7 @@ async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) -> Ins
 }
 
 /// What a buffered extended-protocol message counts against [`MAX_BATCH_BYTES`]: its size on the wire plus
-/// [`MESSAGE_OVERHEAD`].
+/// [`MESSAGE_OVERHEAD`]. What it counts against `memory_limit` is [`memory_cost`].
 fn batch_cost(msg: &Message) -> usize {
     5 + msg.payload.len() + MESSAGE_OVERHEAD
 }
@@ -1930,6 +2024,7 @@ mod tests {
     use crate::connector::UpstreamConnector;
     use crate::protocol::{command_complete, read_message, read_startup};
     use crate::secret::Secret;
+    use crate::session::statements::STATEMENT_OVERHEAD;
     use crate::stats::{ClientState, PoolSnapshot, ServerState, Snapshot};
 
     /// A scripted PostgreSQL: trust login; `BEGIN` opens a transaction; any other query answers CopyBothResponse
@@ -2206,7 +2301,7 @@ mod tests {
     }
 
     /// The budget of the memory tests: far below the validated minimum, so that a few KiB fill it.
-    const LIMIT: usize = 8 * 1024;
+    const LIMIT: usize = 16 * 1024;
 
     async fn memory_setup() -> Arc<Shared<UpstreamConnector>> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2406,12 +2501,12 @@ mod tests {
     async fn a_statement_is_counted_once() {
         let shared = memory_setup().await;
         let (mut c, _session) = logged_in(&shared).await;
-        const LEN: usize = LIMIT - 200;
+        const LEN: usize = LIMIT - 1200;
         send(&mut c, b'P', &parse_payload("big", LEN)).await;
         send(&mut c, b'S', b"").await;
         assert_eq!(until_ready(&mut c).await, "1ZI");
         // Name, text with its NUL, and the number of parameters.
-        assert_eq!(shared.memory_used(), 3 + LEN + 3);
+        assert_eq!(shared.memory_used(), 3 + LEN + 3 + STATEMENT_OVERHEAD);
         send(&mut c, b'P', &parse_payload("more", 200)).await;
         expect_refusal(&mut c).await;
         send(&mut c, b'S', b"").await;
@@ -2420,6 +2515,136 @@ mod tests {
         send(&mut c, b'S', b"").await;
         assert_eq!(until_ready(&mut c).await, "3ZI");
         assert_eq!(shared.memory_used(), 0);
+    }
+
+    /// Starts a message whose body is `len` bytes long.
+    async fn send_header(c: &mut DuplexStream, tag: u8, len: usize) {
+        let mut header = vec![tag];
+        header.extend_from_slice(&(len as u32 + 4).to_be_bytes());
+        c.write_all(&header).await.unwrap();
+    }
+
+    /// The bytes of a large message are reserved before they come, and once: until the query is written to the server,
+    /// or the statement is gone.
+    #[tokio::test]
+    async fn a_large_message_is_reserved_from_its_header() {
+        const LEN: usize = 100_000;
+        let shared = memory_setup().await;
+        let more = |c: &mut Config| c.node.memory_limit = LEN + 1500;
+        shared.registry.force_config(more);
+        let (mut c, _session) = logged_in(&shared).await;
+        send_header(&mut c, b'Q', LEN).await;
+        used_becomes(&shared, |n| n == LEN + 5).await;
+        // Another client gets nothing of that size meanwhile.
+        let (mut other, _other) = logged_in(&shared).await;
+        send(&mut other, b'Q', &[b'x'; LEN]).await;
+        expect_refusal(&mut other).await;
+        assert_eq!(until_ready(&mut other).await, "ZI");
+        c.write_all(&[b'x'; LEN]).await.unwrap();
+        assert_eq!(until_ready(&mut c).await, "CZI");
+        assert_eq!(shared.memory_used(), 0);
+
+        let parse = parse_payload("big", LEN - 7);
+        assert_eq!(parse.len(), LEN);
+        send_header(&mut c, b'P', LEN).await;
+        used_becomes(&shared, |n| n == LEN + 5).await;
+        c.write_all(&parse).await.unwrap();
+        used_becomes(&shared, |n| n > LEN + 5).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "1ZI");
+        // Its text and name without their NUL, and what it takes to keep it.
+        assert_eq!(shared.memory_used(), LEN - 1 + STATEMENT_OVERHEAD);
+        send(&mut c, b'C', b"Sbig\0").await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "3ZI");
+        assert_eq!(shared.memory_used(), 0);
+
+        // A client that leaves in the middle.
+        send_header(&mut c, b'P', LEN).await;
+        used_becomes(&shared, |n| n > 0).await;
+        drop(c);
+        used_becomes(&shared, |n| n == 0).await;
+    }
+
+    /// What there is no room for is read to its end and answered like any message that fails.
+    #[tokio::test]
+    async fn a_large_message_that_does_not_fit_fails_like_any_other() {
+        const LEN: usize = 200_000;
+        let shared = memory_setup().await;
+        let refusals = || shared.stats.memory_refusals.get();
+        let (mut c, _session) = logged_in(&shared).await;
+        let big = [b'x'; LEN];
+        send(&mut c, b'Q', &big).await;
+        expect_refusal(&mut c).await;
+        assert_eq!(until_ready(&mut c).await, "ZI");
+
+        // In a batch: what follows up to Sync is skipped, and no matter how large, not counted.
+        send(&mut c, b'P', &parse_payload("", 100)).await;
+        send(&mut c, b'P', &parse_payload("", LEN)).await;
+        expect_refusal(&mut c).await;
+        assert_eq!(refusals(), 2);
+        assert_eq!(shared.memory_used(), 0);
+        for tag in *b"PBQd" {
+            send(&mut c, tag, &big).await;
+        }
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "ZI");
+        assert_eq!(refusals(), 2);
+        // Outside a COPY its data is ignored, as ever.
+        send(&mut c, b'd', &big).await;
+        send(&mut c, b'Q', b"select 1\0").await;
+        assert_eq!(until_ready(&mut c).await, "CZI");
+        assert_eq!(refusals(), 2);
+
+        for (tag, sync) in [(b'Q', false), (b'P', true), (b'S', false)] {
+            send(&mut c, b'Q', b"BEGIN\0").await;
+            assert_eq!(until_ready(&mut c).await, "CZT");
+            send(&mut c, tag, &big).await;
+            expect_refusal(&mut c).await;
+            if sync {
+                send(&mut c, b'S', b"").await;
+            }
+            assert_eq!(until_ready(&mut c).await, "ZE", "{}", tag as char);
+            send(&mut c, b'Q', b"ROLLBACK\0").await;
+            assert_eq!(until_ready(&mut c).await, "CZI");
+        }
+        assert_eq!(shared.memory_used(), 0);
+    }
+
+    /// A long batch can make the proxy send the text of a statement again at each message. That has to fit as well.
+    #[tokio::test]
+    async fn a_batch_that_may_prepare_statements_over_and_over_is_counted() {
+        const BINDS: usize = LONG_BATCH + 1;
+        let shared = memory_setup().await;
+        let some = |c: &mut Config| c.node.memory_limit = 1000 * BINDS;
+        shared.registry.force_config(some);
+        let (mut c, _session) = logged_in(&shared).await;
+        send(&mut c, b'P', &parse_payload("s", 4000)).await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "1ZI");
+        let stored = shared.memory_used();
+        let statuses = [(false, b'S'), (false, b'H'), (true, b'S'), (true, b'H')];
+        for (in_transaction, last) in statuses {
+            if in_transaction {
+                send(&mut c, b'Q', b"BEGIN\0").await;
+                assert_eq!(until_ready(&mut c).await, "CZT");
+            }
+            for _ in 0..BINDS {
+                send(&mut c, b'B', b"\0s\0\0\0\0\0\0\0").await;
+            }
+            send(&mut c, last, b"").await;
+            expect_refusal(&mut c).await;
+            if last == b'H' {
+                send(&mut c, b'S', b"").await;
+            }
+            let end = if in_transaction { "ZE" } else { "ZI" };
+            assert_eq!(until_ready(&mut c).await, end);
+            if in_transaction {
+                send(&mut c, b'Q', b"ROLLBACK\0").await;
+                assert_eq!(until_ready(&mut c).await, "CZI");
+            }
+            assert_eq!(shared.memory_used(), stored);
+        }
     }
 
     /// What [`stale_server`] does around the error for a stale statement.

@@ -26,6 +26,8 @@ jobs:
         run: scripts/dev cargo build --locked --workspace --all-targets
       - name: Unit tests (integration suites skip without PostgreSQL)
         run: scripts/dev cargo test --locked --workspace
+      - name: Memory and time per statement text, 16 MiB instead of 2
+        run: ARCO_COST_MIB=16 scripts/dev cargo test --locked --release -p arco-proxy-core --test classifier_cost
 
   integration:
     name: integration suites, PostgreSQL ${{ matrix.pg }}
@@ -103,6 +105,8 @@ jobs:
         run: PG_VERSION=${{ matrix.pg }} scripts/test-pg.sh up
       - name: Isolation gate (prints its seed; rerun with ARCO_ISOLATION_SEED)
         run: scripts/dev cargo test --locked -p arco-proxy --test isolation -- --ignored --nocapture
+      - name: Random transactions, 3000 rounds instead of 400
+        run: ARCO_RANDOM_ROUNDS=3000 scripts/dev cargo test --locked -p arco-proxy --test params -- random_transactions
 
   pdo:
     name: PDO suite, PHP ${{ matrix.php }}, PostgreSQL ${{ matrix.pg }}

@@ -114,7 +114,7 @@ value stays until the process is restarted; **new connections**, only server con
 | `node.startup_timeout` | `10s` | from accept to the end of authentication, at least 1 s | yes |
 | `node.max_unauthenticated` | `2000` | connections that have not finished authentication, at least 1 | yes |
 | `node.shutdown_grace` | `30s` | time running transactions get at shutdown; may be 0 | yes |
-| `node.memory_limit` | `256MiB` | client data the proxy holds, at least `64MiB` | yes |
+| `node.memory_limit` | `256MiB` | client data the proxy holds, at least `64MiB`; see [Memory](#memory) | yes |
 | `node.cancel_permits_per_pool` | `4` | cancel requests on their way to servers for one pool, at least 1 | yes |
 | `node.tls.cert_file` | none | PEM certificate chain for clients; `[node.tls]` needs it and `key_file` | restart |
 | `node.tls.key_file` | none | PEM private key | restart |
@@ -169,9 +169,8 @@ sets the level of the log.
 - At most 16 cancel requests are on their way to servers at once, and at most `cancel_permits_per_pool` for one pool;
   further ones are dropped. A cancel request reaches the server connection the client holds at that moment, and nothing
   at any other time.
-- `memory_limit` is one budget for all pools: the extended-protocol batches not yet sent and the stored prepared
-  statements. A batch that does not fit gets `53200`, so the large data of one tenant can make another get it. It is not
-  a ceiling on the process's memory: a message being read, replies on their way and TLS buffers are outside it.
+- `memory_limit` is one budget for all pools. What does not fit gets `53200`, so the large data of one tenant can make
+  another get it. See [Memory](#memory).
 - Each client may keep at most 10,000 named statements and 64 MiB of statement text.
 - A message larger than 64 MiB is refused in either direction.
 - **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user); an IPv6 source
@@ -181,6 +180,36 @@ sets the level of the log.
   is cut after the server's first SCRAM message, by `startup_timeout` or a lost connection, counts as a failed one.
 - **Laravel sends `client_encoding` when it connects**, so each of its logins briefly takes a server connection from the
   pool. When the pool stays saturated for `query_wait_timeout`, the login fails with `53300`.
+
+### Memory
+
+`memory_limit` bounds what clients can make the proxy hold, however many they are. It counts, for all pools together:
+
+- **every message longer than 64 KiB**, a simple query, a `Parse` or a `Bind` with large values, with the length its header
+  announces, before its body is read and until it has been written to the server (while it waits for a connection too).
+  The proxy holds such a message once
+- **the extended-protocol messages of a batch** until the batch has been written: their bytes, again if they are copied for
+  the server (messages under 8 KiB), and about 400 bytes of the proxy's own records for each
+- **stored prepared statements**: name, text and parameter types, and 400 bytes each
+
+A message or batch that does not fit is refused with `53200`: its body is read and thrown away, a transaction is aborted as
+by any error, and the session goes on. The data of a `COPY ... FROM STDIN` is passed on in pieces of 64 KiB as it arrives and
+needs none of the budget. `arco_proxy_memory_used` shows what is in use.
+
+The budget is reserved by announced length, so a client that announces a long message and sends it slowly, or not at all,
+keeps that much of it until `client_idle_timeout` (or `idle_in_transaction_timeout`) ends its silence.
+
+It is still not a ceiling on the memory of the process. Not counted, but bounded:
+
+| What | At most |
+|---|---|
+| each client: messages up to 64 KiB, the buffers to read from it and write to it, its session settings and what its open transaction does to them, TLS | about 1 MiB if it makes the most of all of them; an idle client takes a few KB |
+| each server connection: one message of a reply, which the proxy holds twice while it passes it on | 128 MiB, for a single row or value of 64 MiB; otherwise twice the longest row, and 64 KiB |
+| each batch of up to 256 messages that needs statements prepared again | 2 MiB |
+
+So the worst case for a node is `memory_limit` + `max_clients` x 1 MiB + the sum of `upstream_max` x 130 MiB, which takes
+clients that all do their worst at once. For sizing, use `memory_limit`, a few KB for each idle client, and for each server
+connection twice the longest row your applications read.
 
 ## Timeouts and what a client sees
 
@@ -440,14 +469,14 @@ are gauges.
 | `arco_proxy_started_at_seconds` | When the process started serving, in seconds since 1970 |
 | `arco_proxy_clients`, `arco_proxy_max_clients` | Logged-in clients, and the setting |
 | `arco_proxy_unauthenticated` | Accepted sockets that have not finished authentication |
-| `arco_proxy_memory_used`, `arco_proxy_memory_limit` | Bytes of client data held (batches not yet sent, stored prepared statements), and the setting |
+| `arco_proxy_memory_used`, `arco_proxy_memory_limit` | Bytes of client data counted (see [Memory](#memory)), and the setting |
 | `arco_proxy_config_generation` | The number of the configuration in force: 1 is the one read at the start |
 | `arco_proxy_config_error` | 1 if the last reload was refused, else 0. The reason is in `/status` and in the log |
 | `arco_proxy_servers{upstream}`, `arco_proxy_upstream_max{upstream}` | Connections open or being opened to the upstream, all its pools together, and the setting |
 | `arco_proxy_refused_total{reason}` | Connections refused: `max_clients`, `max_unauthenticated`, `tls_required`, `protocol` |
 | `arco_proxy_login_failures_unknown_total`, `arco_proxy_login_limited_unknown_total` | Failed logins, and logins refused after too many of them, for a database and user that have no pool |
 | `arco_proxy_startup_timeouts_total` | Connections that did not finish authentication within `startup_timeout` |
-| `arco_proxy_memory_refusals_total` | Batches refused with `53200` because of `memory_limit` |
+| `arco_proxy_memory_refusals_total` | Messages and batches refused with `53200` because of `memory_limit` |
 | `arco_proxy_accept_errors_total` | Failures of the operating system to accept a connection |
 | `arco_proxy_log_dropped_total` | Log lines dropped because the log was not read |
 
@@ -579,7 +608,10 @@ clients of the same (database, user) pool.
 - replication connections (refused at login)
 - **a `SET` the proxy cannot read** (a value bound as a parameter, several statements in one query, a comment, a dollar
   quote or non-ASCII text in it) runs, but the server connection is reset after that transaction, so the client loses
-  the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and changed settings
+  the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and changed settings,
+  and with a `SET` run through a cursor (portal) whose name is longer than 63 bytes
+- **more than 1,024 `SET`s, or 64 KiB of them, in one transaction**: none of what it set is kept, and the server connection
+  is reset after it. The client is told of the parameters that PostgreSQL reports
 - **`set_config()`, and settings changed inside functions, are detected only for the parameters PostgreSQL reports to
   clients** (`TimeZone`, `DateStyle`, `client_encoding`, `application_name` and a few more; `search_path` from
   PostgreSQL 18). The server connection is then reset after that transaction, also when the client went away in the
@@ -636,6 +668,11 @@ The **comparison with PgBouncer** (`differential.rs`) sends the same scripts thr
 transaction mode, and compares every message the clients get. The table `KNOWN` in it lists each difference with its
 reason; any other fails the test. `random_input.rs` puts 200,000 random and damaged inputs into each parser of untrusted
 bytes and is part of the workspace tests; `fuzz/` has the same parsers as targets for cargo-fuzz.
+
+Two tests run shorter than they can. `ARCO_RANDOM_ROUNDS=3000` makes the random transactions of `params.rs` run 3000
+rounds instead of 400 (about a minute), and `ARCO_COST_MIB=16` makes `classifier_cost.rs` read texts of 16 MiB instead of 2
+(use `--release` with it). CI runs the short ones with every PostgreSQL version, and the long ones too: the first beside the
+isolation gate on PostgreSQL 16 and 18, the second once.
 
 The **isolation gate** runs 400 clients of 4 tenants (100 each) on one PostgreSQL through pools of 3 server
 connections under an `upstream_max` of 8, 200 iterations each: prepared selects (with the same text in every tenant,

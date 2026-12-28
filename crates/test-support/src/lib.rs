@@ -323,6 +323,11 @@ impl Lines {
 }
 
 impl TestProxy {
+    /// The process id.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// The lines the proxy has printed on stdout (its log) so far.
     pub fn stdout_lines(&self) -> Vec<String> {
         self.stdout.lock().lines.clone()

@@ -38,3 +38,33 @@ pub fn classifiers() -> [(&'static str, impl Fn(&[u8]) + Copy); 4] {
 pub fn console_command(sql: &str) {
     admin::parse_any(sql);
 }
+
+/// What a session keeps of the statements of a transaction that stays open, to measure it.
+pub struct Transaction(session::Transaction);
+
+impl Transaction {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(session::Transaction::new())
+    }
+
+    /// What a batch would count against `memory_limit`.
+    pub fn counted(&self, messages: Vec<Message>) -> usize {
+        self.0.counted(messages)
+    }
+
+    /// Plans a batch up to where it would be sent. Returns the number of replies awaited.
+    pub fn batch(&mut self, messages: Vec<Message>) -> usize {
+        self.0.batch(messages)
+    }
+
+    /// A simple Query that the server answers with the tag `SET`.
+    pub fn set(&mut self, sql: &[u8]) {
+        self.0.set(sql);
+    }
+
+    /// Whether the connection has to be reset.
+    pub fn is_dirty(&self) -> bool {
+        self.0.is_dirty()
+    }
+}

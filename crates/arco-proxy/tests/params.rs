@@ -1148,11 +1148,12 @@ async fn a_set_committed_by_a_procedure_reaches_nobody_else() {
 
 /// Whatever a client runs, in whatever framing, the next one has its own settings: a few thousand random statements
 /// from one client, and after each transaction another that has set a value itself, or none. Now and then the first client
-/// goes away in the middle, and the proxy ends its transaction.
+/// goes away in the middle, and the proxy ends its transaction. `ARCO_RANDOM_ROUNDS` sets the number of rounds. The rare
+/// cases need a long run: of two defects this test was made to find, one showed after 1,458 rounds and one after 2,365.
 #[tokio::test]
 async fn random_transactions_leave_no_reported_parameter_behind() {
     const SEED: u64 = 20_261_222;
-    const ROUNDS: usize = 3000;
+    let rounds = std::env::var("ARCO_RANDOM_ROUNDS").map_or(400, |v| v.parse().expect("a number"));
     let Some(env) = setup("setrandom").await else {
         return;
     };
@@ -1184,7 +1185,7 @@ async fn random_transactions_leave_no_reported_parameter_behind() {
     let mut a = env.raw().await;
     let mut r = StdRng::seed_from_u64(SEED);
     let mut wrong = Vec::new();
-    for round in 0..ROUNDS {
+    for round in 0..rounds {
         // Few statements in each round, one or two of each kind and all about one zone, so that those that matter together
         // often meet: a function may well give the value that was there.
         let zone = ["Asia/Tokyo", "Europe/Paris"][r.random_range(0..2)];

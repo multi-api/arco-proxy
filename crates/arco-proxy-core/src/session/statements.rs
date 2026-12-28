@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 
 use crate::memory::Reservation;
 use crate::protocol::{Message, write_message};
+use crate::server::BY_REFERENCE;
+use crate::session::stream::is_large;
 
 /// Named statements one client may hold at once. A `Parse` beyond it fails with `53400`.
 pub const MAX_CLIENT_STATEMENTS: usize = 10_000;
@@ -107,18 +109,23 @@ impl fmt::Debug for StatementId {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ParseBody {
     id: StatementId,
-    /// The payload after the name: query, NUL, parameter count, OIDs. Copied, so it pins no read buffer.
+    /// The payload after the name: query, NUL, parameter count, OIDs. Shared with the message or copied, see
+    /// [`ParseBody::decode`].
     tail: Bytes,
 }
 
 impl ParseBody {
     /// Splits a `Parse` payload into the statement name (raw bytes, as on the wire) and the body; `None` if it is
     /// malformed. `search_path`: the client's value in force (as SQL text), `None` if it never set one.
+    ///
+    /// The parts of a named statement are copies, so that what is stored pins no read buffer with other messages in it,
+    /// unless the message was large and has a buffer of its own. Those of the unnamed one, which is not stored but kept
+    /// with its message, are never copied.
     pub fn decode(
-        payload: &[u8],
+        payload: &Bytes,
         key: &StatementKey,
         search_path: Option<&str>,
-    ) -> Option<(Vec<u8>, ParseBody)> {
+    ) -> Option<(Bytes, ParseBody)> {
         let (name, rest) = split_cstr(payload)?;
         let (query, after) = split_cstr(rest)?;
         let count = i16::from_be_bytes([*after.first()?, *after.get(1)?]);
@@ -134,9 +141,13 @@ impl ParseBody {
             .collect();
         let body = ParseBody {
             id: StatementId::of(key, query, &oids, search_path),
-            tail: Bytes::copy_from_slice(rest),
+            tail: if name.is_empty() {
+                payload.slice_ref(rest)
+            } else {
+                part_of(payload, rest)
+            },
         };
-        Some((name.to_vec(), body))
+        Some((part_of(payload, name), body))
     }
 
     pub fn id(&self) -> StatementId {
@@ -182,6 +193,16 @@ impl fmt::Debug for ParseBody {
     }
 }
 
+/// `part` of a client's `payload`: a copy, unless the message was large. Then its buffer holds nothing else, and no byte of
+/// it is there twice.
+pub(crate) fn part_of(payload: &Bytes, part: &[u8]) -> Bytes {
+    if is_large(payload) {
+        payload.slice_ref(part)
+    } else {
+        Bytes::copy_from_slice(part)
+    }
+}
+
 /// A stored statement body and the bytes of the node's memory budget it holds, given back when the last reference
 /// (the client's entry, the undo record of a `Close` not yet answered, or the batch that brought it) goes.
 pub struct Stored {
@@ -203,7 +224,7 @@ type Entry = (StatementId, Arc<Stored>);
 /// [`ClientStatements::fits`]: at most [`MAX_CLIENT_STATEMENTS`] names and [`MAX_CLIENT_STATEMENT_BYTES`] bytes.
 #[derive(Default)]
 pub struct ClientStatements {
-    map: HashMap<Vec<u8>, Entry>,
+    map: HashMap<Bytes, Entry>,
     /// Sum of name and body bytes of the entries.
     bytes: usize,
     /// Bumped by `clear`, so that undo records taken before it are ignored.
@@ -226,13 +247,13 @@ impl ClientStatements {
 
     /// Records `parse` under `client_name`, replacing any entry of that name.
     pub fn insert(&mut self, client_name: &[u8], parse: ParseBody) -> StatementId {
-        self.insert_reserved(client_name, parse, None)
+        self.insert_reserved(Bytes::copy_from_slice(client_name), parse, None)
     }
 
     /// [`ClientStatements::insert`] with the budget reservation of its [`stored_cost`].
     pub(crate) fn insert_reserved(
         &mut self,
-        client_name: &[u8],
+        client_name: Bytes,
         parse: ParseBody,
         memory: Option<Arc<Reservation>>,
     ) -> StatementId {
@@ -241,7 +262,7 @@ impl ClientStatements {
             body: parse,
             _memory: memory,
         };
-        self.restore(client_name.to_vec(), (id, Arc::new(stored)));
+        self.restore(client_name, (id, Arc::new(stored)));
         id
     }
 
@@ -289,7 +310,7 @@ impl ClientStatements {
         Some(entry)
     }
 
-    pub(crate) fn restore(&mut self, client_name: Vec<u8>, entry: Entry) {
+    pub(crate) fn restore(&mut self, client_name: Bytes, entry: Entry) {
         let name_len = client_name.len();
         self.bytes += name_len + entry.1.cost();
         if let Some(old) = self.map.insert(client_name, entry) {
@@ -301,6 +322,10 @@ impl ClientStatements {
         self.generation
     }
 }
+
+/// What a stored statement takes beyond its [`stored_cost`]: its place in the map, with what a table keeps free, and its
+/// two shared records. `tests/classifier_cost.rs` measures it.
+pub(crate) const STATEMENT_OVERHEAD: usize = 400;
 
 /// Bytes a named statement costs: its client name, query text and parameter types.
 pub(crate) fn stored_cost(client_name: &[u8], parse: &ParseBody) -> usize {
@@ -416,29 +441,36 @@ pub fn rewrite_parse(msg: &Message, name: &str) -> Bytes {
 /// `msg` (a `Bind`) with its statement name replaced by `name`, framed; the portal and everything after the
 /// statement name are kept. A malformed message comes back unchanged.
 pub fn rewrite_bind(msg: &Message, name: &str) -> Bytes {
-    let [head, tail] = rewrite_bind_parts(msg, name);
-    let mut out = BytesMut::with_capacity(head.len() + tail.len());
-    out.put_slice(&head);
-    out.put_slice(&tail);
-    out.freeze()
+    rewrite_bind_parts(msg, name).concat().into()
 }
 
-/// [`rewrite_bind`] in two parts: the header with the new name, and the rest of the client's message by reference
-/// (parameter values can be large).
-pub fn rewrite_bind_parts(msg: &Message, name: &str) -> [Bytes; 2] {
+/// [`rewrite_bind`] in parts: the header, the portal's name, the new name and the rest. What can be long of the client's
+/// message, the portal's name of a large one included, is there by reference.
+pub fn rewrite_bind_parts(msg: &Message, name: &str) -> [Bytes; 4] {
     let parts = split_cstr(&msg.payload)
         .and_then(|(portal, rest)| Some((portal.len(), split_cstr(rest)?.0.len())));
     let Some((portal, stmt)) = parts else {
-        return [frame(msg.tag, &msg.payload), Bytes::new()];
+        let none = Bytes::new;
+        return [frame(msg.tag, &msg.payload), none(), none(), none()];
     };
     let rest = msg.payload.slice(portal + 1 + stmt + 1..);
     let len = 4 + portal + 1 + name.len() + 1 + rest.len();
-    let mut head = BytesMut::with_capacity(5 + portal + name.len() + 2);
+    let mut head = BytesMut::with_capacity(5 + portal.min(64) + name.len() + 2);
     head.put_u8(msg.tag);
     head.put_u32(len as u32);
-    put_cstr(&mut head, &msg.payload[..portal]);
-    put_cstr(&mut head, name.as_bytes());
-    [head.freeze(), rest]
+    if portal < BY_REFERENCE {
+        put_cstr(&mut head, &msg.payload[..portal]);
+        put_cstr(&mut head, name.as_bytes());
+        return [head.freeze(), Bytes::new(), Bytes::new(), rest];
+    }
+    let mut new = BytesMut::with_capacity(name.len() + 1);
+    put_cstr(&mut new, name.as_bytes());
+    [
+        head.freeze(),
+        msg.payload.slice(..=portal),
+        new.freeze(),
+        rest,
+    ]
 }
 
 /// `msg` (a `Describe`) with its target name replaced by `name`, framed. A malformed message comes back unchanged.
@@ -922,6 +954,14 @@ fn with_name(tag: u8, head: &[u8], name: &str, rest: &[u8]) -> Bytes {
 mod tests {
     use super::*;
 
+    fn decode_bytes(
+        payload: impl AsRef<[u8]>,
+        key: &StatementKey,
+        search_path: Option<&str>,
+    ) -> Option<(Bytes, ParseBody)> {
+        ParseBody::decode(&Bytes::copy_from_slice(payload.as_ref()), key, search_path)
+    }
+
     fn msg(tag: u8, payload: &[u8]) -> Message {
         Message {
             tag,
@@ -947,7 +987,7 @@ mod tests {
     }
 
     fn body(sql: &str, types: &[u32]) -> ParseBody {
-        ParseBody::decode(&parse_payload("any", sql, types), &key(), None)
+        decode_bytes(parse_payload("any", sql, types), &key(), None)
             .expect("well-formed")
             .1
     }
@@ -1066,7 +1106,7 @@ mod tests {
     fn statement_ids_depend_on_the_process_key() {
         let payload = parse_payload("s", "select $1", &[23]);
         let id = |k: [u8; 32]| {
-            ParseBody::decode(&payload, &StatementKey::from_bytes(k), None)
+            decode_bytes(&payload, &StatementKey::from_bytes(k), None)
                 .unwrap()
                 .1
                 .id()
@@ -1082,12 +1122,8 @@ mod tests {
     #[test]
     fn search_path_is_part_of_the_identity() {
         let payload = parse_payload("s", "select * from t where id = $1", &[]);
-        let id = |search_path: Option<&str>| {
-            ParseBody::decode(&payload, &key(), search_path)
-                .unwrap()
-                .1
-                .id()
-        };
+        let id =
+            |search_path: Option<&str>| decode_bytes(&payload, &key(), search_path).unwrap().1.id();
         assert_eq!(
             id(Some("app, public")),
             id(Some("app, public")),
@@ -1103,7 +1139,7 @@ mod tests {
         );
         // The path cannot run into the text: (text, path) pairs do not collide by concatenation.
         let other = parse_payload("s", "select * from t where id = $1a", &[]);
-        let shifted = ParseBody::decode(&other, &key(), Some("")).unwrap().1.id();
+        let shifted = decode_bytes(&other, &key(), Some("")).unwrap().1.id();
         assert_ne!(id(Some("a")), shifted);
     }
 
@@ -1129,7 +1165,7 @@ mod tests {
         assert_eq!(c.bytes(), 2 + body("select 1", &[]).tail.len());
         let taken = c.take(b"n0").unwrap();
         assert_eq!(c.bytes(), 0);
-        c.restore(b"n0".to_vec(), taken);
+        c.restore("n0".into(), taken);
         assert_eq!(c.bytes(), 2 + body("select 1", &[]).tail.len());
         c.clear();
         assert_eq!(c.bytes(), 0);
@@ -1328,18 +1364,18 @@ mod tests {
     #[test]
     fn decode_rejects_malformed_parse() {
         let good = parse_payload("s", "select 1", &[23, 25]);
-        assert!(ParseBody::decode(&good, &key(), None).is_some());
+        assert!(decode_bytes(&good, &key(), None).is_some());
         for bad in [
             &good[..good.len() - 1],         // truncated type list
             &good[..3],                      // no query terminator
             &[b's', 0, b'q', 0, 0xff, 0xff], // negative count
             &[b's', 0, b'q', 0, 0],          // short count
         ] {
-            assert!(ParseBody::decode(bad, &key(), None).is_none(), "{bad:?}");
+            assert!(decode_bytes(bad, &key(), None).is_none(), "{bad:?}");
         }
         let mut trailing = good.clone();
         trailing.push(0);
-        assert!(ParseBody::decode(&trailing, &key(), None).is_none());
+        assert!(decode_bytes(&trailing, &key(), None).is_none());
     }
 
     #[test]

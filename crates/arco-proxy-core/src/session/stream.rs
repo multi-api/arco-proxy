@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::time::error::Elapsed;
 use tokio_rustls::server::TlsStream;
 
+use crate::memory::Reservation;
 use crate::protocol::{CodecError, Message};
 use crate::stats::{self, Counter};
 
@@ -126,6 +127,52 @@ const HEADER_READ: usize = 512;
 /// Largest single read while a message body arrives; memory grows with the bytes that actually arrive.
 const BODY_READ: usize = 64 * 1024;
 
+/// A message whose length word is above this is asked for ([`Admission`]) as soon as its header is there, before its body
+/// is read. Up to it a message costs a client no more than its share of the read buffer.
+pub(crate) const LARGE_MESSAGE: usize = 64 * 1024;
+
+/// Whether the message with this payload was a large one, which has a buffer of its own that holds nothing else.
+pub(crate) fn is_large(payload: &Bytes) -> bool {
+    payload.len() + 4 > LARGE_MESSAGE
+}
+
+/// What is to become of a message longer than [`LARGE_MESSAGE`].
+pub(crate) enum Admission {
+    /// It is read whole, and handed on with the reservation.
+    Keep(Reservation),
+    /// It is thrown away as it arrives. Its length is known, so what follows it is read as if it had been kept.
+    Drop,
+    /// It is handed on in pieces as they arrive, each a message with the same tag.
+    Pieces,
+}
+
+/// A message of a client.
+pub(crate) struct Incoming {
+    /// Without its payload if `dropped`.
+    pub(crate) msg: Message,
+    /// The bytes of a large one, header included.
+    pub(crate) memory: Option<Reservation>,
+    pub(crate) dropped: bool,
+}
+
+/// The large message being read, and how many of its bytes are still to come.
+enum Large {
+    /// The header and the body, in a buffer of exactly their size.
+    Kept {
+        frame: BytesMut,
+        left: usize,
+        memory: Reservation,
+    },
+    Dropped {
+        tag: u8,
+        left: usize,
+    },
+    Pieces {
+        tag: u8,
+        left: usize,
+    },
+}
+
 /// Reads frontend messages into a buffer it owns and only ever consumes complete messages.
 ///
 /// [`FrontendReader::read`] and [`FrontendReader::read_within`] are cancel-safe: their only await point is
@@ -134,22 +181,25 @@ const BODY_READ: usize = 64 * 1024;
 /// `read_message` is not, which is why the session uses this instead.
 pub(crate) struct FrontendReader {
     buf: BytesMut,
+    /// `buf` holds what follows it.
+    large: Option<Large>,
 }
 
 impl FrontendReader {
     pub(crate) fn new() -> Self {
-        Self {
-            buf: BytesMut::new(),
-        }
+        Self::holding(&[])
     }
 
     /// For [`crate::fuzzing`]: with these bytes already read.
     pub(crate) fn holding(bytes: &[u8]) -> Self {
-        Self { buf: bytes.into() }
+        Self {
+            buf: bytes.into(),
+            large: None,
+        }
     }
 
     /// The next message, or `None` on a clean end of stream (between messages). A length word above `max` is
-    /// rejected as soon as the header is buffered.
+    /// rejected as soon as the header is buffered. For streams on which no message is large: `max` is the bound.
     pub(crate) async fn read<R: AsyncRead + Unpin>(
         &mut self,
         r: &mut R,
@@ -166,22 +216,25 @@ impl FrontendReader {
     }
 
     /// As [`Self::read`], but `Err(Elapsed)` once the peer has sent no byte at all for `silence` (`None`: no limit).
-    /// A long message that keeps arriving is not silence.
+    /// A long message that keeps arriving is not silence. `admit` decides, once for each, about a message longer than
+    /// [`LARGE_MESSAGE`], from its tag and its size with the header.
     pub(crate) async fn read_within<R: AsyncRead + Unpin>(
         &mut self,
         r: &mut R,
         max: usize,
         silence: Option<Duration>,
-    ) -> Result<Result<Option<Message>, CodecError>, Elapsed> {
-        let Some(silence) = silence else {
-            return Ok(self.read(r, max).await);
-        };
+        admit: impl Fn(u8, usize) -> Admission,
+    ) -> Result<Result<Option<Incoming>, CodecError>, Elapsed> {
         loop {
-            match self.try_next(max) {
+            match self.try_incoming(max, &admit) {
                 Ok(None) => {}
                 done => return Ok(done),
             }
-            match tokio::time::timeout(silence, self.fill(r)).await? {
+            let filled = match silence {
+                Some(silence) => tokio::time::timeout(silence, self.fill(r)).await?,
+                None => self.fill(r).await,
+            };
+            match filled {
                 Ok(true) => {}
                 Ok(false) => return Ok(Ok(None)),
                 Err(e) => return Ok(Err(e)),
@@ -203,18 +256,140 @@ impl FrontendReader {
 
     /// Reads some bytes into the buffer. `false`: a clean end of stream.
     async fn fill<R: AsyncRead + Unpin>(&mut self, r: &mut R) -> Result<bool, CodecError> {
-        let want = match self.announced_len() {
-            Some(len) => (1 + len - self.buf.len()).min(BODY_READ),
-            None => HEADER_READ,
+        let read = if let Some(Large::Kept { frame, left, .. }) = &mut self.large {
+            let read = r.read_buf(&mut frame.limit(*left)).await?;
+            *left -= read;
+            read
+        } else {
+            let want = match (&self.large, self.announced_len()) {
+                (Some(Large::Dropped { left, .. } | Large::Pieces { left, .. }), _) => {
+                    (*left).min(BODY_READ)
+                }
+                (_, Some(len)) => (1 + len - self.buf.len()).min(BODY_READ),
+                (_, None) => HEADER_READ,
+            };
+            self.buf.reserve(want);
+            r.read_buf(&mut self.buf).await?
         };
-        self.buf.reserve(want);
-        if r.read_buf(&mut self.buf).await? > 0 {
+        if read > 0 {
             return Ok(true);
         }
-        if self.buf.is_empty() {
+        if self.buf.is_empty() && self.large.is_none() {
             Ok(false)
         } else {
             Err(CodecError::Io(io::ErrorKind::UnexpectedEof.into()))
+        }
+    }
+
+    /// As [`Self::try_next`], for a stream with large messages: see [`Self::read_within`].
+    pub(crate) fn try_incoming(
+        &mut self,
+        max: usize,
+        admit: impl Fn(u8, usize) -> Admission,
+    ) -> Result<Option<Incoming>, CodecError> {
+        if self.large.is_none() {
+            let len = self.announced_len();
+            let Some(len) = len.filter(|len| (LARGE_MESSAGE + 1..=max).contains(len)) else {
+                let whole = |msg| Incoming {
+                    msg,
+                    memory: None,
+                    dropped: false,
+                };
+                return Ok(self.try_next(max)?.map(whole));
+            };
+            let (tag, size) = (self.buf[0], 1 + len);
+            self.large = Some(match admit(tag, size) {
+                Admission::Keep(memory) => {
+                    let mut frame = BytesMut::with_capacity(size);
+                    let here = self.buf.split_to(size.min(self.buf.len()));
+                    frame.extend_from_slice(&here);
+                    Large::Kept {
+                        left: size - here.len(),
+                        frame,
+                        memory,
+                    }
+                }
+                Admission::Drop => Large::Dropped { tag, left: size },
+                Admission::Pieces => {
+                    self.buf.advance(5);
+                    Large::Pieces {
+                        tag,
+                        left: size - 5,
+                    }
+                }
+            });
+        }
+        Ok(self.take_large())
+    }
+
+    /// What there is to hand on of the large message.
+    fn take_large(&mut self) -> Option<Incoming> {
+        let (taken, rest) = match self.large.take()? {
+            Large::Kept {
+                mut frame,
+                left: 0,
+                memory,
+            } => {
+                let tag = frame[0];
+                frame.advance(5);
+                let msg = Message {
+                    tag,
+                    payload: frame.freeze(),
+                };
+                let whole = Incoming {
+                    msg,
+                    memory: Some(memory),
+                    dropped: false,
+                };
+                (Some(whole), None)
+            }
+            kept @ Large::Kept { .. } => (None, Some(kept)),
+            Large::Dropped { tag, left } => {
+                let here = left.min(self.buf.len());
+                self.buf.advance(here);
+                let left = left - here;
+                let msg = Message {
+                    tag,
+                    payload: Bytes::new(),
+                };
+                let gone = Incoming {
+                    msg,
+                    memory: None,
+                    dropped: true,
+                };
+                if left == 0 {
+                    (Some(gone), None)
+                } else {
+                    (None, Some(Large::Dropped { tag, left }))
+                }
+            }
+            Large::Pieces { tag, left } => {
+                let here = left.min(self.buf.len());
+                let msg = Message {
+                    tag,
+                    payload: self.buf.split_to(here).freeze(),
+                };
+                let piece = Incoming {
+                    msg,
+                    memory: None,
+                    dropped: false,
+                };
+                let left = left - here;
+                let rest = (left > 0).then_some(Large::Pieces { tag, left });
+                ((here > 0).then_some(piece), rest)
+            }
+        };
+        self.large = rest;
+        if self.large.is_none() {
+            self.shrink();
+        }
+        taken
+    }
+
+    /// Does not keep a large buffer for an idle client.
+    fn shrink(&mut self) {
+        if self.buf.is_empty() && self.buf.capacity() > BODY_READ {
+            self.buf = BytesMut::new();
         }
     }
 
@@ -235,10 +410,7 @@ impl FrontendReader {
         let mut frame = self.buf.split_to(1 + len);
         let tag = frame[0];
         frame.advance(5);
-        if self.buf.is_empty() && self.buf.capacity() > BODY_READ {
-            // Do not keep a large buffer for an idle client.
-            self.buf = BytesMut::new();
-        }
+        self.shrink();
         Ok(Some(Message {
             tag,
             payload: frame.freeze(),
@@ -255,6 +427,7 @@ impl FrontendReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Budget;
     use tokio::io::AsyncWriteExt;
 
     fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
@@ -367,11 +540,12 @@ mod tests {
             }
             tx
         });
-        let m = r.read_within(&mut rx, 1024, limit).await.unwrap();
-        assert_eq!(&m.unwrap().unwrap().payload[..], b"select 42\0");
+        let none = |_, _| Admission::Drop;
+        let m = r.read_within(&mut rx, 1024, limit, none).await.unwrap();
+        assert_eq!(&m.unwrap().unwrap().msg.payload[..], b"select 42\0");
         let _tx = sender.await.unwrap();
         let start = tokio::time::Instant::now();
-        assert!(r.read_within(&mut rx, 1024, limit).await.is_err());
+        assert!(r.read_within(&mut rx, 1024, limit, none).await.is_err());
         assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 
@@ -387,5 +561,95 @@ mod tests {
         let second = r.try_next(1024).unwrap().expect("buffered");
         assert_eq!(&second.payload[..], b"b");
         assert!(r.try_next(1024).unwrap().is_none(), "incomplete");
+    }
+
+    /// Whatever becomes of a large message, what follows it is read right, however the bytes are cut.
+    #[tokio::test]
+    async fn a_large_message_is_admitted_from_its_header() {
+        const MAX: usize = 1024 * 1024;
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut bytes = frame(b'P', b"small");
+        bytes.extend(frame(b'd', &body));
+        bytes.extend(frame(b'S', b""));
+        bytes.extend(frame(b'd', &body));
+        let budget = Budget::new();
+        for how in ["keep", "drop", "pieces"] {
+            for step in [1, 1000, 70_000, bytes.len()] {
+                let asked = std::cell::Cell::new(0);
+                let admit = |tag, size| {
+                    assert_eq!((tag, size), (b'd', 200_005));
+                    asked.set(asked.get() + 1);
+                    match how {
+                        "keep" => Admission::Keep(budget.reserve(size, 2 * MAX).unwrap()),
+                        "drop" => Admission::Drop,
+                        _ => Admission::Pieces,
+                    }
+                };
+                let mut r = FrontendReader::new();
+                let mut seen: Vec<(u8, Vec<u8>)> = Vec::new();
+                for part in bytes.chunks(step) {
+                    let mut data = part;
+                    while !data.is_empty() {
+                        assert!(r.fill(&mut data).await.unwrap());
+                        while let Some(m) = r.try_incoming(MAX, admit).unwrap() {
+                            assert_eq!(m.dropped, how == "drop" && m.msg.tag == b'd');
+                            let held = m.memory.as_ref().map(Reservation::bytes);
+                            let kept = how == "keep" && m.msg.tag == b'd';
+                            assert_eq!(held, kept.then_some(200_005));
+                            match seen.last_mut() {
+                                Some(last) if last.0 == b'd' && m.msg.tag == b'd' => {
+                                    last.1.extend_from_slice(&m.msg.payload)
+                                }
+                                _ => seen.push((m.msg.tag, m.msg.payload.to_vec())),
+                            }
+                        }
+                    }
+                }
+                let body = if how == "drop" {
+                    Vec::new()
+                } else {
+                    body.clone()
+                };
+                let expected = [
+                    (b'P', b"small".to_vec()),
+                    (b'd', body.clone()),
+                    (b'S', Vec::new()),
+                    (b'd', body),
+                ];
+                assert!(seen == expected, "{how} in steps of {step}");
+                assert_eq!(asked.get(), 2, "{how} in steps of {step}");
+                assert_eq!(budget.used(), 0);
+                // Nothing is left: the end is a clean one.
+                assert!(!r.fill(&mut &[][..]).await.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_end_inside_a_large_message_is_an_error() {
+        for keep in [true, false] {
+            let budget = Budget::new();
+            let bytes = frame(b'Q', &[b'x'; 100_000]);
+            let mut data = &bytes[..90_000];
+            let mut r = FrontendReader::new();
+            let admit = |_, size| match keep {
+                true => Admission::Keep(budget.reserve(size, usize::MAX).unwrap()),
+                false => Admission::Drop,
+            };
+            let end = r.read_within(&mut data, 1 << 20, None, admit).await;
+            assert!(matches!(end, Ok(Err(CodecError::Io(_)))));
+            drop(r);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    /// No longer than allowed, large or not, and nobody is asked.
+    #[tokio::test]
+    async fn too_large_a_message_is_not_offered() {
+        let mut header = vec![b'Q'];
+        header.extend_from_slice(&(1_000_001u32).to_be_bytes());
+        let mut r = FrontendReader::holding(&header);
+        let taken = r.try_incoming(1_000_000, |_, _| panic!("asked"));
+        assert!(matches!(taken, Err(CodecError::TooLarge { .. })));
     }
 }

@@ -38,6 +38,7 @@
 //! map for replies already passed, so [`Replies::rewind`] can take the whole batch back. It disarms itself at the
 //! first reply to an `Execute` (sent in order, so none has run before it) and at every other error.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -45,15 +46,15 @@ use bytes::{Bytes, BytesMut};
 
 use super::params::SetStmt;
 use super::statements::{
-    ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, ServerStatements, StatementId,
-    StatementKey, Stored, is_transaction_exit, rewrite_bind_parts, rewrite_describe, split_cstr,
-    stored_cost, touches_server_names,
+    ClientStatements, MAX_CLIENT_STATEMENTS, MAX_NAME_BYTES, ParseBody, STATEMENT_OVERHEAD,
+    ServerStatements, StatementId, StatementKey, Stored, is_transaction_exit, part_of,
+    rewrite_bind_parts, rewrite_describe, split_cstr, stored_cost, touches_server_names,
 };
 use crate::memory::Reservation;
 use crate::protocol::{
     Message, close_complete, error_response, parse_complete, ready_for_query, write_message,
 };
-use crate::server::Outgoing;
+use crate::server::{BY_REFERENCE, Outgoing};
 
 /// The portal the proxy executes to make the server fail at a given position. Nothing creates it.
 const PROBE_PORTAL: &str = "ARCO_PROBE";
@@ -68,25 +69,25 @@ pub(crate) const IN_FAILED_TRANSACTION: &str =
 /// A decoded frontend message of a batch.
 pub(crate) enum Request {
     Parse {
-        name: Vec<u8>,
+        name: Bytes,
         body: ParseBody,
         /// The message as sent, for the unnamed statement only: a named one is sent from `body`.
         msg: Option<Message>,
-        /// The [`stored_cost`] of a named statement in the node's budget, shared with the client's entry for it.
+        /// What a named statement takes of the node's budget, shared with the client's entry for it.
         memory: Option<Arc<Reservation>>,
     },
     Bind {
-        stmt: Vec<u8>,
+        stmt: Bytes,
         msg: Message,
     },
     Describe {
         kind: u8,
-        name: Vec<u8>,
+        name: Bytes,
         msg: Message,
     },
     Close {
         kind: u8,
-        name: Vec<u8>,
+        name: Bytes,
         msg: Message,
     },
     Execute(Message),
@@ -106,18 +107,66 @@ impl Request {
     }
 
     /// Hands the bytes of a named statement over from `batch`, the reservation of the messages it came with. A `Parse`
-    /// costs its batch more than the statement costs the store, so this always suffices.
+    /// costs its batch more than the statement costs the store ([`memory_cost`]), so this always suffices.
     pub(crate) fn take_memory(&mut self, batch: &mut Reservation) -> Option<Arc<Reservation>> {
         match self {
             Request::Parse {
                 name, body, memory, ..
             } if !name.is_empty() => {
-                *memory = Some(Arc::new(batch.split(stored_cost(name, body))));
+                let cost = stored_cost(name, body) + STATEMENT_OVERHEAD;
+                *memory = Some(Arc::new(batch.split(cost)));
                 memory.clone()
             }
             _ => None,
         }
     }
+}
+
+/// What a message takes of `memory_limit` from when it is buffered until its batch is written: its bytes, once more if they
+/// are copied for the server ([`Outgoing::message`]), and the proxy's records of it, in vectors that may have twice the
+/// room they need. For a small message the records are most of it. What a named `Parse` leaves behind comes on top.
+pub(crate) fn memory_cost(msg: &Message) -> usize {
+    const RECORDS: usize = 2 * (size_of::<Message>() + size_of::<Bytes>())
+        + size_of::<Request>()
+        + size_of::<Option<Arc<SetStmt>>>()
+        + REPLY_COST;
+    let len = msg.payload.len();
+    let copy = copied(len);
+    let named = msg.tag == b'P' && msg.payload.first().is_some_and(|&b| b != 0);
+    let stored = if named {
+        STATEMENT_OVERHEAD + UNDO_COST
+    } else {
+        0
+    };
+    5 + len + copy + RECORDS + stored
+}
+
+/// What the server's copy of `len` bytes takes, with what is left empty in its buffer. None is made of long ones.
+fn copied(len: usize) -> usize {
+    if len < BY_REFERENCE { len + len / 7 } else { 0 }
+}
+
+/// The part of [`memory_cost`] that is held until the message is answered: a reply slot.
+pub(crate) const REPLY_COST: usize = size_of::<Slot>();
+/// How to take back what a `Parse` did: a vector of more than one record.
+const UNDO_COST: usize = 4 * size_of::<Undo>();
+
+/// What planning may make of a `Bind` or `Describe` of a named statement beyond its [`memory_cost`]: if the connection
+/// lacks the statement, its text is sent again, copied if it is short, after the `Close` of another. A connection keeps
+/// `prepared_cache_size` statements, so a long batch that goes round more of them can have that at every message.
+pub(crate) fn repreparing_cost(reqs: &[Request], client: &ClientStatements) -> usize {
+    let cost = |name: &Bytes| {
+        let text = client.get(name).map_or(0, |(_, body)| body.query().len());
+        copied(text) + 2 * (REPLY_COST + size_of::<Bytes>() + UNDO_COST)
+    };
+    let named = reqs.iter().filter_map(|r| match r {
+        Request::Bind { stmt: name, .. }
+        | Request::Describe {
+            kind: b'S', name, ..
+        } => Some(name),
+        _ => None,
+    });
+    named.filter(|n| !n.is_empty()).map(cost).sum()
 }
 
 /// Decodes a message of a batch. Messages whose names the proxy reads are checked in full. Names stay bytes, as
@@ -127,7 +176,6 @@ pub(crate) fn decode(
     key: &StatementKey,
     search_path: Option<&str>,
 ) -> Result<Request, &'static str> {
-    let name = |b: &[u8]| b.to_vec();
     Ok(match msg.tag {
         b'P' => {
             let (name, body) =
@@ -144,7 +192,7 @@ pub(crate) fn decode(
             let (_, rest) = split_cstr(&msg.payload).ok_or("malformed Bind")?;
             let (stmt, _) = split_cstr(rest).ok_or("malformed Bind")?;
             Request::Bind {
-                stmt: name(stmt),
+                stmt: part_of(&msg.payload, stmt),
                 msg,
             }
         }
@@ -157,7 +205,7 @@ pub(crate) fn decode(
             if !matches!(kind, b'S' | b'P') || !after.is_empty() {
                 return Err("malformed Describe/Close");
             }
-            let target = name(target);
+            let target = part_of(&msg.payload, target);
             if msg.tag == b'D' {
                 Request::Describe {
                     kind,
@@ -243,18 +291,18 @@ pub(crate) struct Slot {
     /// For a `Bind` or `Describe` of a shared statement: which.
     uses: Option<StatementId>,
     /// For an `Execute`: what its statement does to session parameters, set by [`Plan::tag_executes`].
-    set: Option<SetStmt>,
+    set: Option<Arc<SetStmt>>,
 }
 
 /// How to take back a change to the statement maps made while planning. Records taken before a `clear` (whose
 /// generation no longer matches) are ignored.
 enum Undo {
     ClientAdded {
-        name: Vec<u8>,
+        name: Bytes,
         generation: u64,
     },
     ClientRemoved {
-        name: Vec<u8>,
+        name: Bytes,
         entry: (StatementId, Arc<Stored>),
         generation: u64,
     },
@@ -305,7 +353,7 @@ pub(crate) struct Plan {
 
 impl Plan {
     /// Records, for each `Execute` of the batch in order, what its statement does to session parameters.
-    pub(crate) fn tag_executes(&mut self, sets: &[Option<SetStmt>]) {
+    pub(crate) fn tag_executes(&mut self, sets: &[Option<Arc<SetStmt>>]) {
         let executes = self
             .slots
             .iter_mut()
@@ -511,7 +559,7 @@ impl<'a> Planner<'a> {
                 kind: b'S', msg, ..
             } => self.raw(msg, Expect::DescribeStatement),
             Request::Describe { name, msg, .. } => {
-                if let Some(&named) = self.shared_portals.get(name.as_slice()) {
+                if let Some(&named) = self.shared_portals.get(&name[..]) {
                     self.describes(named);
                 }
                 self.raw(msg, Expect::DescribePortal);
@@ -582,7 +630,7 @@ impl<'a> Planner<'a> {
     }
 
     /// A named `Parse`: recorded for the client, and prepared on the server unless the connection has it.
-    fn parse(&mut self, name: &[u8], body: &ParseBody, memory: Option<&Arc<Reservation>>) {
+    fn parse(&mut self, name: &Bytes, body: &ParseBody, memory: Option<&Arc<Reservation>>) {
         let id = body.id();
         let duplicate = self.client.contains(name);
         // In a failed transaction PostgreSQL refuses a Parse before looking at the name, unless the statement ends
@@ -596,10 +644,7 @@ impl<'a> Planner<'a> {
         } else if duplicate {
             self.fail(
                 "42P05",
-                &format!(
-                    "prepared statement \"{}\" already exists",
-                    String::from_utf8_lossy(name)
-                ),
+                &format!("prepared statement \"{}\" already exists", shown(name)),
             );
         } else if self.client.len() >= MAX_CLIENT_STATEMENTS {
             self.fail("53400", TOO_MANY_STATEMENTS);
@@ -608,9 +653,9 @@ impl<'a> Planner<'a> {
         } else {
             let generation = self.client.generation();
             self.client
-                .insert_reserved(name, body.clone(), memory.cloned());
+                .insert_reserved(name.clone(), body.clone(), memory.cloned());
             let undo = vec![Undo::ClientAdded {
-                name: name.to_vec(),
+                name: name.clone(),
                 generation,
             }];
             if self.server.contains(id) {
@@ -659,10 +704,7 @@ impl<'a> Planner<'a> {
         let Some((id, body)) = self.client.get(name) else {
             self.fail(
                 "26000",
-                &format!(
-                    "prepared statement \"{}\" does not exist",
-                    String::from_utf8_lossy(name)
-                ),
+                &format!("prepared statement \"{}\" does not exist", shown(name)),
             );
             return None;
         };
@@ -695,6 +737,11 @@ impl<'a> Planner<'a> {
         }
         self.shared_slot(kind, undo, None);
     }
+}
+
+/// A client's name for a statement, for an error message: of an absurdly long one the start.
+fn shown(name: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(&name[..name.len().min(MAX_NAME_BYTES)])
 }
 
 /// The portal a `Bind` or `Execute` names (empty if malformed).
@@ -896,7 +943,7 @@ impl Replies {
     }
 
     /// What the statement of the `Execute` whose replies come next does to session parameters.
-    pub(crate) fn head_set(&self) -> Option<&SetStmt> {
+    pub(crate) fn head_set(&self) -> Option<&Arc<SetStmt>> {
         self.slots.front().and_then(|s| s.set.as_ref())
     }
 

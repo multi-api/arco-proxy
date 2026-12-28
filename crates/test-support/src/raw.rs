@@ -245,6 +245,11 @@ impl RawClient {
         self.stream.write_all(&out).await
     }
 
+    /// Writes framed messages, or parts of them.
+    pub async fn send_raw(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).await.expect("send");
+    }
+
     /// Sends `frames` and reads up to and including ReadyForQuery.
     pub async fn exchange(&mut self, frames: &[Frame]) -> Vec<Message> {
         self.send_all(frames).await;

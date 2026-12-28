@@ -9,10 +9,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use arco_proxy_core::protocol::Message;
-use test_support::raw::{Frame, RawClient, close, error_fields, parse, sync, tags};
+use arco_proxy_core::protocol::{Message, write_message};
+use bytes::BytesMut;
+use test_support::http::get;
+use test_support::raw::{
+    Frame, RawClient, bind, close, error_fields, execute, parse, query, sync, tags, values,
+};
 use test_support::{
-    TempDir, TestProxy, assert_upstream_encryption, create_tenant, skipped, spawn_proxy, test_pg,
+    TempDir, TestProxy, assert_upstream_encryption, create_tenant, free_port, skipped, spawn_proxy,
+    test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -365,6 +370,12 @@ fn big_parse(name: &str, mib: usize) -> Frame {
     )
 }
 
+/// The tags of `reply`, and what an error in it says.
+fn told(reply: &[Message]) -> String {
+    let errors = reply.iter().filter(|m| m.tag == b'E').map(error_fields);
+    format!("{} {:?}", tags(reply), errors.collect::<Vec<_>>())
+}
+
 fn refusal(m: &Message) {
     assert_eq!(m.tag, b'E', "{m:?}");
     assert_eq!(error_fields(m), ("53200".into(), OUT_OF_MEMORY.into()));
@@ -419,6 +430,136 @@ async fn a_statement_of_most_of_the_limit_is_accepted() {
     assert_eq!(tags(&c.exchange(&[big_parse("s", 32), sync()]).await), "1Z");
     assert_eq!(tags(&c.exchange(&[close(b'S', "s"), sync()]).await), "3Z");
     assert_eq!(tags(&c.exchange(&[big_parse("s", 60), sync()]).await), "1Z");
+}
+
+/// A line `name:   123 kB` of the proxy's `/proc/<pid>/status`, in bytes.
+fn proxy_memory(env: &Env, name: &str) -> usize {
+    let path = format!("/proc/{}/status", env.proxy.id());
+    let status = std::fs::read_to_string(path).expect("the status of the proxy");
+    let line = status
+        .lines()
+        .find_map(|l| l.strip_prefix(name))
+        .expect(name);
+    let kb = line.trim_start_matches(':').trim().strip_suffix(" kB");
+    kb.expect("kB").parse::<usize>().expect("a number") * 1024
+}
+
+async fn memory_used(http: u16) -> usize {
+    let metrics = get(http, "/metrics", "").await.body;
+    let line = metrics
+        .lines()
+        .find_map(|l| l.strip_prefix("arco_proxy_memory_used "));
+    line.expect("the metric").parse().expect("a number")
+}
+
+/// What `memory_limit` is for: whatever 50 clients of one pool send at once, the process grows by no more than the limit
+/// and a little for each. Those that do not fit are told so and go on.
+async fn crowd(test: &str, frames: Vec<Frame>, expected: &str) {
+    const CLIENTS: usize = 50;
+    const LIMIT: usize = 64 * MIB;
+    /// For the clients' small buffers, one reply buffer each, and what the allocator does not give back at once.
+    const MARGIN: usize = 32 * MIB;
+    if !Path::new("/proc/self/status").exists() {
+        return skipped("no /proc");
+    }
+    let http = free_port();
+    let node = format!(
+        "memory_limit = \"64MiB\"\nquery_wait_timeout = \"5m\"\n[http]\nlisten = \"127.0.0.1:{http}\""
+    );
+    let Some(env) = setup(test, &node, false).await else {
+        return;
+    };
+    let mut clients = Vec::new();
+    for _ in 0..CLIENTS {
+        let mut c = env.client().await;
+        assert_eq!(tags(&c.query("select 1").await), "TDCZ");
+        clients.push(c);
+    }
+    let before = proxy_memory(&env, "VmHWM");
+    let mut sent = BytesMut::new();
+    for (tag, payload) in frames {
+        write_message(&mut sent, tag, &payload);
+    }
+    let sent = sent.freeze();
+    let mut tasks = tokio::task::JoinSet::new();
+    for mut c in clients {
+        let sent = sent.clone();
+        tasks.spawn(async move {
+            c.send_raw(&sent).await;
+            let reply = c.until_ready().await;
+            // Admitted or not, the client goes on.
+            assert_eq!(told(&c.query("select 1").await), "TDCZ []");
+            (reply, c)
+        });
+    }
+    let (mut admitted, mut refused, mut open) = (0, 0, Vec::new());
+    while let Some(done) = tasks.join_next().await {
+        let (reply, c) = done.expect("a client");
+        open.push(c);
+        if tags(&reply) == expected {
+            assert!(values(&reply).iter().all(|v| v == "1"), "{reply:?}");
+            admitted += 1;
+        } else {
+            assert_eq!(tags(&reply), "EZ", "{}", told(&reply));
+            refusal(&reply[0]);
+            refused += 1;
+        }
+    }
+    let grown = proxy_memory(&env, "VmHWM") - before;
+    println!(
+        "{test}: {admitted} admitted, {refused} refused, grown by {} KiB",
+        grown / 1024
+    );
+    assert!(admitted > 0 && refused > 0, "{admitted} and {refused}");
+    assert_eq!(memory_used(http).await, 0);
+    assert!(grown <= LIMIT + MARGIN, "grown by {grown} bytes");
+}
+
+#[tokio::test]
+async fn a_crowd_of_large_queries_stays_within_the_limit() {
+    let sql = format!("select 1 /*{}*/", "x".repeat(16 * MIB));
+    crowd("crowdquery", vec![query(&sql)], "TDCZ").await;
+}
+
+#[tokio::test]
+async fn a_crowd_of_large_statements_stays_within_the_limit() {
+    let frames = vec![big_parse("", 16), bind("", "", &[]), execute("", 0), sync()];
+    crowd("crowdparse", frames, "12DCZ").await;
+}
+
+/// A batch of many small messages costs the proxy far more than their bytes, and that is counted.
+#[tokio::test]
+async fn a_crowd_of_small_messages_stays_within_the_limit() {
+    let mut frames = vec![parse("", "select 1 where false", &[]), bind("", "", &[])];
+    frames.extend((0..20_000).map(|_| execute("", 0)));
+    frames.push(sync());
+    let expected = format!("12{}Z", "C".repeat(20_000));
+    crowd("crowdsmall", frames, &expected).await;
+}
+
+/// COPY data goes on to the server as it comes, however long the client's messages are.
+#[tokio::test]
+async fn copy_data_is_not_held() {
+    let Some(env) = setup("copydata", "memory_limit = \"64MiB\"", false).await else {
+        return;
+    };
+    let mut c = env.client().await;
+    c.query("create table copied (v text)").await;
+    let before = proxy_memory(&env, "VmHWM");
+    c.send_query("copy copied from stdin").await;
+    assert_eq!(c.recv().await.tag, b'G');
+    let mut data = "x".repeat(60 * MIB).into_bytes();
+    data.push(b'\n');
+    c.send(b'd', &data).await;
+    c.send(b'd', b"last\n").await;
+    c.send(b'c', b"").await;
+    assert_eq!(told(&c.until_ready().await), "CZ []");
+    let grown = proxy_memory(&env, "VmHWM") - before;
+    println!("grown by {} KiB", grown / 1024);
+    let lengths = "select string_agg(length(v)::text, ',' order by length(v)) from copied";
+    let length = values(&c.query(lengths).await);
+    assert_eq!(length, [format!("4,{}", 60 * MIB)]);
+    assert!(grown <= 4 * MIB, "grown by {grown} bytes");
 }
 
 #[tokio::test]

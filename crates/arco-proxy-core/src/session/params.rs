@@ -78,6 +78,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use bytes::BytesMut;
 
@@ -90,10 +91,14 @@ use crate::server::IN_HOT_STANDBY;
 pub const MAX_PARAMS: usize = 256;
 /// Bytes of names and values one client session may hold. A `SET` beyond it is treated as `Unreadable`.
 pub const MAX_PARAM_BYTES: usize = 64 * 1024;
-/// Changes held in one transaction; beyond it a `SET` is treated as `Unreadable`.
+/// Changes held in one transaction, and at most [`MAX_PARAM_BYTES`] of names and values, those they were seen to give
+/// included. Beyond either, what the transaction changes is not known.
 const MAX_HELD: usize = 1024;
-/// Portals remembered per session until the transaction ends.
+/// Portals of `SET`s remembered per session until the transaction ends, with at most [`MAX_PARAM_BYTES`] of their names and
+/// statements. A `SET` run through another one counts as `Unreadable`.
 const MAX_PORTALS: usize = 1024;
+/// PostgreSQL cuts the name of a portal to this length. A longer one is not remembered.
+const MAX_PORTAL_NAME: usize = 63;
 /// Reported parameters that `RESET ALL` leaves alone.
 const NOT_RESET: [&str; 3] = [IN_HOT_STANDBY, "is_superuser", "session_authorization"];
 
@@ -134,6 +139,17 @@ pub enum SetStmt {
     Local,
     /// A `SET`/`RESET` the proxy cannot replay safely.
     Unreadable,
+}
+
+impl SetStmt {
+    /// Bytes of its name and value.
+    fn len(&self) -> usize {
+        match self {
+            Self::Set { name, value } => name.len() + value.len(),
+            Self::Reset { name } => name.len(),
+            Self::ResetAll | Self::Local | Self::Unreadable => 0,
+        }
+    }
 }
 
 impl fmt::Debug for SetStmt {
@@ -620,15 +636,22 @@ pub(crate) struct SessionParams {
     client: ParamState,
     /// Changes waiting for their transaction to end.
     held: Vec<Held>,
+    /// Bytes of names and values in `held`.
+    held_bytes: usize,
+    /// There were too many of them: none counts.
+    too_many: bool,
     /// An error was reported since the last ReadyForQuery.
     failed: bool,
     /// A savepoint was created in the current transaction block.
     savepoint: bool,
     /// The simple Query being relayed.
-    query: Option<SetStmt>,
-    /// The unnamed prepared statement, and each portal, classified.
-    unnamed: Option<SetStmt>,
-    portals: HashMap<Vec<u8>, Option<SetStmt>>,
+    query: Option<Arc<SetStmt>>,
+    /// The unnamed prepared statement, classified.
+    unnamed: Option<Arc<SetStmt>>,
+    /// The portals of a `SET` or `RESET`, and the bytes of their names and statements. However many share a statement, each
+    /// counts it.
+    portals: HashMap<Vec<u8>, Arc<SetStmt>>,
+    portal_bytes: usize,
     /// The last value the client was told for each reported parameter.
     told: BTreeMap<String, String>,
     /// What the client was told at login of the parameters it gave: the values they have when it does not change them.
@@ -643,7 +666,7 @@ pub(crate) struct SessionParams {
 
 /// A tracked statement whose transaction has not ended.
 struct Held {
-    stmt: SetStmt,
+    stmt: Arc<SetStmt>,
     gives: Gives,
 }
 
@@ -664,11 +687,14 @@ impl SessionParams {
             client: startup.clone(),
             startup,
             held: Vec::new(),
+            held_bytes: 0,
+            too_many: false,
             failed: false,
             savepoint: false,
             query: None,
             unnamed: None,
             portals: HashMap::new(),
+            portal_bytes: 0,
             told: BTreeMap::new(),
             login: BTreeMap::new(),
             mixed: false,
@@ -702,6 +728,11 @@ impl SessionParams {
         });
         match pair {
             Some((name, value)) if self.told.get(name).map(String::as_str) == Some(value) => {}
+            // Not remembered, so it is told again if it is still so.
+            Some((name, value)) if value.len() > MAX_PARAM_BYTES => {
+                self.told.remove(name);
+                out.extend_from_slice(&parameter_status(name, value));
+            }
             Some((name, value)) => {
                 self.told.insert(name.to_string(), value.to_string());
                 out.extend_from_slice(&parameter_status(name, value));
@@ -723,7 +754,11 @@ impl SessionParams {
     ) {
         for (name, value) in reported {
             if self.told.get(name) != Some(value) {
-                self.told.insert(name.clone(), value.clone());
+                if value.len() > MAX_PARAM_BYTES {
+                    self.told.remove(name);
+                } else {
+                    self.told.insert(name.clone(), value.clone());
+                }
                 out.extend_from_slice(&parameter_status(name, value));
             }
         }
@@ -749,7 +784,7 @@ impl SessionParams {
     /// it has none, so the server's default applies.
     pub(crate) fn search_path(&self) -> Option<&str> {
         for h in self.held.iter().rev() {
-            match &h.stmt {
+            match &*h.stmt {
                 SetStmt::Set { name, value } if name == "search_path" => return Some(value),
                 SetStmt::Reset { name } if name == "search_path" => {
                     return self.startup.get("search_path");
@@ -775,7 +810,7 @@ impl SessionParams {
 
     /// A simple Query is about to be relayed.
     pub(crate) fn start_query(&mut self, sql: &[u8]) {
-        self.query = classify_bytes(sql);
+        self.query = classify_bytes(sql).map(Arc::new);
     }
 
     /// A server message relayed for a simple Query.
@@ -802,20 +837,35 @@ impl SessionParams {
     /// Classifies what each `Execute` of `reqs` runs, in order, from the `Parse` behind its portal. Notes whether anything
     /// else in the batch can run a function: preparing a statement evaluates its constants, and binding it plans it and
     /// checks the values, with no CommandComplete to tell. (What is executed has one.)
+    ///
+    /// The `Execute`s of one portal share what is known of it. What a batch has more than [`MAX_PARAM_BYTES`] of, a
+    /// transaction could not hold: beyond them its `SET`s are `Unreadable`.
     pub(crate) fn tag_batch(
         &mut self,
         reqs: &[Request],
         statements: &ClientStatements,
-    ) -> Vec<Option<SetStmt>> {
-        let mut parsed: HashMap<&[u8], Option<SetStmt>> = HashMap::new();
+    ) -> Vec<Option<Arc<SetStmt>>> {
+        let mut parsed: HashMap<&[u8], Option<Arc<SetStmt>>> = HashMap::new();
         let mut executes = Vec::new();
         // The unnamed statement is a BEGIN of this batch.
         let mut begins = false;
+        let mut bytes = 0;
+        // What a statement does, and whether preparing it may run a function.
+        let mut classify = |sql: &[u8]| {
+            let stmt = classify_bytes(sql);
+            let mixes = !runs_no_function(sql, stmt.as_ref());
+            let shared = stmt.map(|stmt| {
+                bytes += stmt.len();
+                let fits = bytes <= MAX_PARAM_BYTES;
+                Arc::new(if fits { stmt } else { SetStmt::Unreadable })
+            });
+            (shared, mixes)
+        };
         for r in reqs {
             match r {
                 Request::Parse { name, body, .. } => {
-                    let s = classify_bytes(body.query());
-                    self.mixed |= !runs_no_function(body.query(), s.as_ref());
+                    let (s, mixes) = classify(body.query());
+                    self.mixed |= mixes;
                     if name.is_empty() {
                         begins = is_begin(body.query());
                         self.unnamed = s;
@@ -825,30 +875,26 @@ impl SessionParams {
                 }
                 Request::Bind { stmt, msg } => {
                     let s = if stmt.is_empty() {
-                        self.mixed |= !tracks(self.unnamed.as_ref()) && !begins;
+                        self.mixed |= !tracks(self.unnamed.as_deref()) && !begins;
                         self.unnamed.clone()
-                    } else if let Some(s) = parsed.get(stmt.as_slice()) {
+                    } else if let Some(s) = parsed.get(&stmt[..]) {
                         s.clone()
                     } else {
                         let stored = statements.get(stmt);
                         let sql = stored.as_ref().map_or(&[][..], |(_, body)| body.query());
-                        let s = classify_bytes(sql);
-                        self.mixed |= !runs_no_function(sql, s.as_ref());
+                        let (s, mixes) = classify(sql);
+                        self.mixed |= mixes;
                         s
                     };
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
-                    if self.portals.len() < MAX_PORTALS || self.portals.contains_key(portal) {
-                        self.portals.insert(portal.to_vec(), s);
-                    }
+                    self.remember_portal(portal, s);
                 }
                 Request::Close {
                     kind: b'P', name, ..
-                } => {
-                    self.portals.remove(name);
-                }
+                } => self.forget_portal(name),
                 Request::Execute(msg) => {
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
-                    executes.push(self.portals.get(portal).cloned().flatten());
+                    executes.push(self.portals.get(portal).cloned());
                 }
                 _ => {}
             }
@@ -856,12 +902,59 @@ impl SessionParams {
         executes
     }
 
+    /// `portal` was bound to a statement that does `stmt`.
+    fn remember_portal(&mut self, portal: &[u8], stmt: Option<Arc<SetStmt>>) {
+        self.forget_portal(portal);
+        let Some(stmt) = stmt else { return };
+        let bytes = self.portal_bytes + portal.len() + stmt.len();
+        if portal.len() <= MAX_PORTAL_NAME
+            && self.portals.len() < MAX_PORTALS
+            && bytes <= MAX_PARAM_BYTES
+        {
+            self.portals.insert(portal.to_vec(), stmt);
+            self.portal_bytes = bytes;
+        }
+    }
+
+    /// `portal` is no more, or another.
+    fn forget_portal(&mut self, portal: &[u8]) {
+        let portal = &portal[..portal.len().min(MAX_PORTAL_NAME)];
+        if let Some(stmt) = self.portals.remove(portal) {
+            self.portal_bytes -= portal.len() + stmt.len();
+        }
+    }
+
+    fn forget_portals(&mut self) {
+        self.portals = HashMap::new();
+        self.portal_bytes = 0;
+    }
+
+    /// Holds a change until its transaction ends, if there is room for it.
+    fn hold(&mut self, stmt: Arc<SetStmt>) -> bool {
+        self.held_bytes += stmt.len();
+        self.too_many |= self.held.len() >= MAX_HELD || self.held_bytes > MAX_PARAM_BYTES;
+        if !self.too_many {
+            self.held.push(Held {
+                stmt,
+                gives: Gives::Open,
+            });
+        }
+        !self.too_many
+    }
+
+    /// Hands out the held changes, and whether there were too many. There are none afterwards.
+    fn take_held(&mut self) -> (Vec<Held>, bool) {
+        self.held_bytes = 0;
+        let too_many = std::mem::take(&mut self.too_many);
+        (std::mem::take(&mut self.held), too_many)
+    }
+
     /// The connection is gone: whatever its transaction changed went with it.
     pub(crate) fn forget_transaction(&mut self) {
-        self.held.clear();
+        self.take_held();
         self.failed = false;
         self.savepoint = false;
-        self.portals.clear();
+        self.forget_portals();
         self.mixed = false;
         self.restored = false;
         self.half_datestyle = false;
@@ -892,10 +985,13 @@ impl SessionParams {
     fn settle(&mut self) {
         for i in 0..self.held.len() {
             if matches!(self.held[i].gives, Gives::Open) {
-                self.held[i].gives = if self.mixed {
+                self.held[i].gives = if self.mixed || self.too_many {
                     Gives::Unknown
                 } else {
-                    Gives::Seen(self.reported_of(&self.held[i].stmt))
+                    let seen = self.reported_of(&self.held[i].stmt);
+                    self.held_bytes += seen.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+                    self.too_many = self.held_bytes > MAX_PARAM_BYTES;
+                    Gives::Seen(seen)
                 };
             }
         }
@@ -905,28 +1001,26 @@ impl SessionParams {
     /// something that ran since the last ReadyForQuery may have committed them first: a procedure can.
     fn roll_back(&mut self, server: &mut ServerSession) {
         let committed = self.mixed && !self.held.is_empty();
-        if committed || self.held.iter().any(|h| h.stmt == SetStmt::ResetAll) {
+        if committed || self.held.iter().any(|h| *h.stmt == SetStmt::ResetAll) {
             server.mark_dirty();
         }
-        self.held.clear();
+        self.take_held();
     }
 
     /// `stmt`: what the statement that a CommandComplete `SET`/`RESET` answers does (`None` if unknown).
-    fn on_reply(&mut self, msg: &Message, server: &mut ServerSession, stmt: Option<SetStmt>) {
+    fn on_reply(&mut self, msg: &Message, server: &mut ServerSession, stmt: Option<Arc<SetStmt>>) {
         match msg.tag {
             b'C' => {
                 match command_tag(msg) {
-                    b"SET" | b"RESET" => match stmt.unwrap_or(SetStmt::Unreadable) {
-                        SetStmt::Local => {}
-                        SetStmt::Unreadable => server.mark_dirty(),
-                        _ if self.held.len() >= MAX_HELD => server.mark_dirty(),
-                        stmt => {
-                            self.held.push(Held {
-                                stmt,
-                                gives: Gives::Open,
-                            });
-                            return;
+                    b"SET" | b"RESET" => match stmt {
+                        Some(stmt) if *stmt == SetStmt::Local => {}
+                        Some(stmt) if *stmt != SetStmt::Unreadable => {
+                            if self.hold(stmt) {
+                                return;
+                            }
+                            server.mark_dirty();
                         }
+                        _ => server.mark_dirty(),
                     },
                     // Triggers put off until now may have run, and with `AND CHAIN` more may follow.
                     b"COMMIT" => {
@@ -945,7 +1039,7 @@ impl SessionParams {
                         if !self.held.is_empty() {
                             server.mark_dirty();
                         }
-                        self.held.clear();
+                        self.take_held();
                     }
                     b"DISCARD ALL" => {
                         self.client = self.startup.clone();
@@ -954,11 +1048,8 @@ impl SessionParams {
                         server.state = ParamState::default();
                         server.dirty = false;
                         // For the values it leaves.
-                        self.held.clear();
-                        self.held.push(Held {
-                            stmt: SetStmt::ResetAll,
-                            gives: Gives::Open,
-                        });
+                        self.take_held();
+                        self.hold(Arc::new(SetStmt::ResetAll));
                         return;
                     }
                     // It may have ended transactions, with the changes before it committed or rolled back.
@@ -987,7 +1078,7 @@ impl SessionParams {
                         self.client.0.insert("datestyle".into(), whole);
                     }
                     self.savepoint = false;
-                    self.portals.clear();
+                    self.forget_portals();
                 }
                 self.failed = false;
                 self.mixed = false;
@@ -998,7 +1089,15 @@ impl SessionParams {
 
     fn commit(&mut self, server: &mut ServerSession) {
         self.settle();
-        for Held { mut stmt, gives } in std::mem::take(&mut self.held) {
+        let (held, too_many) = self.take_held();
+        if too_many {
+            // Not some of them: the client goes on with what it had before the transaction, and is told what differs.
+            server.mark_dirty();
+            self.restored = true;
+            return;
+        }
+        for Held { stmt, gives } in held {
+            let mut stmt = Arc::unwrap_or_clone(stmt);
             // A `SET` may name one half of it; the record needs both.
             if let SetStmt::Set { name, value } = &mut stmt
                 && name == "datestyle"
@@ -1894,10 +1993,7 @@ mod tests {
         p.on_query_reply(&rfq(b'I'), &mut srv);
         srv.clear();
         // An implicit transaction that fails after the SET undoes it.
-        p.held.push(Held {
-            stmt: timeout("4"),
-            gives: Gives::Open,
-        });
+        p.hold(Arc::new(timeout("4")));
         p.on_query_reply(&err(), &mut srv);
         p.on_query_reply(&rfq(b'I'), &mut srv);
         assert_eq!(p.client.get("statement_timeout"), Some("2"));
@@ -2152,14 +2248,128 @@ mod tests {
         };
         assert_eq!(
             p.tag_batch(&reqs, &statements),
-            vec![Some(timeout("1")), None, Some(lock), None]
+            [Some(timeout("1")), None, Some(lock), None].map(|s| s.map(Arc::new))
         );
         // The unnamed statement carries over to the next batch.
         let next: Vec<Request> = [bind("", ""), exec("")]
             .into_iter()
             .map(|m| decode(m, &key, None).unwrap())
             .collect();
-        assert_eq!(p.tag_batch(&next, &statements), vec![Some(timeout("1"))]);
+        assert_eq!(
+            p.tag_batch(&next, &statements),
+            [Some(Arc::new(timeout("1")))]
+        );
+    }
+
+    /// PostgreSQL cuts the names of portals, so a long one can be another name of a short one.
+    #[test]
+    fn a_portal_with_a_long_name_is_not_known() {
+        use crate::session::extended::decode;
+        use crate::session::statements::StatementKey;
+        let key = StatementKey::from_bytes([1; 32]);
+        let message = |tag, parts: &[&[u8]]| Message {
+            tag,
+            payload: parts.concat().into(),
+        };
+        let bind = |portal: &str, stmt: &str| {
+            message(b'B', &[portal.as_bytes(), b"\0", stmt.as_bytes(), &[0; 7]])
+        };
+        let parse = |sql: &str| message(b'P', &[b"\0", sql.as_bytes(), &[0; 3]]);
+        let exec = |portal: &str| message(b'E', &[portal.as_bytes(), &[0; 5]]);
+        let close = |portal: &str| message(b'C', &[b"P", portal.as_bytes(), b"\0"]);
+        let (cut, long) = ("p".repeat(63), "p".repeat(64));
+        let mut p = SessionParams::new(ParamState::default());
+        let mut tag = |messages: Vec<Message>| {
+            let reqs: Vec<Request> = messages
+                .into_iter()
+                .map(|m| decode(m, &key, None).unwrap())
+                .collect();
+            p.tag_batch(&reqs, &ClientStatements::new())
+        };
+        let set = Some(Arc::new(timeout("1")));
+        let batch = vec![
+            parse("set statement_timeout = 1"),
+            bind(&cut, ""),
+            exec(&cut),
+            exec(&long),
+        ];
+        assert_eq!(tag(batch), [set, None]);
+        let batch = vec![
+            close(&long),
+            parse("set lock_timeout = 1"),
+            bind(&long, ""),
+            exec(&cut),
+            exec(&long),
+        ];
+        assert_eq!(tag(batch), [None, None]);
+    }
+
+    /// The client goes on with what it had, not with some of what the transaction set, and hears of it.
+    #[test]
+    fn too_many_changes_in_a_transaction_are_unknown() {
+        let status = |value: &str| Message {
+            tag: b'S',
+            payload: format!("TimeZone\0{value}\0").into_bytes().into(),
+        };
+        let big = "v".repeat(MAX_PARAM_BYTES / 2);
+        let changes = [
+            vec![format!("set x.a = '{big}'"), format!("set x.b = '{big}'")],
+            (0..=MAX_HELD).map(|_| "set x.a = 1".to_string()).collect(),
+        ];
+        for changes in changes {
+            let mut p = SessionParams::new(state(&[("timezone", "E'UTC'")]));
+            p.told_at_login(&pairs(&[("TimeZone", "UTC")]));
+            let mut srv = ServerSession::default();
+            run(&mut p, &mut srv, "set x.a = 0", &[cc("SET"), rfq(b'I')]);
+            run(&mut p, &mut srv, "begin", &[cc("BEGIN"), rfq(b'T')]);
+            run(
+                &mut p,
+                &mut srv,
+                "set timezone = 'Asia/Tokyo'",
+                &[cc("SET")],
+            );
+            p.relay_status(&status("Asia/Tokyo"), &mut BytesMut::new());
+            p.on_query_reply(&rfq(b'T'), &mut srv);
+            for sql in &changes {
+                run(&mut p, &mut srv, sql, &[cc("SET"), rfq(b'T')]);
+            }
+            assert!(p.held_bytes <= 2 * MAX_PARAM_BYTES && p.held.len() <= MAX_HELD);
+            run(&mut p, &mut srv, "commit", &[cc("COMMIT"), rfq(b'I')]);
+            assert!(srv.is_dirty());
+            assert_eq!(p.client.get("x.a"), Some("0"));
+            assert_eq!(p.client.get("timezone"), Some("E'UTC'"));
+            let mut told = BytesMut::new();
+            p.tell_restored(&mut told);
+            assert_eq!(told, parameter_status("TimeZone", "UTC"));
+            // The next transaction starts afresh.
+            srv.clear();
+            run(&mut p, &mut srv, "set x.a = 5", &[cc("SET"), rfq(b'I')]);
+            assert!(!srv.is_dirty());
+            assert_eq!(p.client.get("x.a"), Some("5"));
+        }
+    }
+
+    /// The value of a parameter can be as long as a message. It is not kept with what the client was told.
+    #[test]
+    fn a_very_long_reported_value_is_told_and_not_kept() {
+        let long = "a".repeat(MAX_PARAM_BYTES + 1);
+        let mut p = SessionParams::new(ParamState::default());
+        p.told_at_login(&pairs(&[("search_path", "x")]));
+        let msg = Message {
+            tag: b'S',
+            payload: format!("search_path\0{long}\0").into_bytes().into(),
+        };
+        let mut out = BytesMut::new();
+        p.relay_status(&msg, &mut out);
+        let reported = BTreeMap::from([("search_path".to_string(), long.clone())]);
+        p.report_differences(&reported, &mut out);
+        let once = parameter_status("search_path", &long);
+        assert!(out == [&once[..], &once[..]].concat());
+        assert!(p.told.is_empty());
+        out.clear();
+        let reported = BTreeMap::from([("search_path".to_string(), "x".to_string())]);
+        p.report_differences(&reported, &mut out);
+        assert_eq!(out, parameter_status("search_path", "x"));
     }
 
     #[test]
