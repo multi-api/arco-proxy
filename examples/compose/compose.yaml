@@ -16,6 +16,8 @@ services:
       POSTGRES_PASSWORD: example-postgres
     volumes:
       - pgdata:/var/lib/postgresql
+      # Read by the container's own user, like the proxy's file below: both have to be readable by everybody. After a
+      # checkout under umask 077 they are not: chmod a+r them.
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       # Over TCP: the server that runs init.sql listens on the Unix socket only.

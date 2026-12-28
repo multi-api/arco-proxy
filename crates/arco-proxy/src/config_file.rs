@@ -940,10 +940,10 @@ pool_size = 20
         }
     }
 
-    /// The configuration reference of the README has a row for every setting the loader reads, and no other; the
+    /// The configuration reference in `docs/operations.md` has a row for every setting the loader reads, and no other; the
     /// settings of the node are also those of `NodeConfig`.
     #[test]
-    fn the_readme_lists_every_setting() {
+    fn the_operations_page_lists_every_setting() {
         let source = include_str!("config_file.rs");
         // Of each section of the file, the structure that reads it.
         let sections = [
@@ -981,8 +981,8 @@ pool_size = 20
             );
         }
 
-        let readme = include_str!("../../../README.md");
-        let (_, table) = readme
+        let page = include_str!("../../../docs/operations.md");
+        let (_, table) = page
             .split_once("## Configuration reference")
             .expect("the section");
         let table = table.split("\n## ").next().unwrap_or_default();
@@ -991,6 +991,6 @@ pool_size = 20
             .filter_map(|l| l.strip_prefix("| `")?.split_once("` |"))
             .map(|(name, _)| name.to_string())
             .collect();
-        assert_eq!(listed, settings, "left: the README; right: what is read");
+        assert_eq!(listed, settings, "left: the page; right: what is read");
     }
 }

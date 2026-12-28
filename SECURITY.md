@@ -20,9 +20,8 @@ include real credentials or production data in it.
   error message of the proxy's own.
 - A client or a server can crash or stall the proxy.
 
-The cases the README lists under [What is not detected or supported](README.md#what-is-not-detected-or-supported) are
-known and documented, and are not security defects by themselves. Anything else that passes from one client to another is
-a defect, also between clients of the same database and user. If in doubt, report it privately.
+The cases listed in [Limitations](docs/limitations.md) are known and documented, and are not security defects by
+themselves. Anything else that passes from one client to another is a defect, also between clients of the same database and user. If in doubt, report it privately.
 
 ## Supported versions
 

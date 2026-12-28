@@ -950,6 +950,41 @@ const KNOWN: &[Known] = &[
         &["refused 08P01"]),
 ];
 
+/// The reasons in [`KNOWN`] and the entries of `docs/limitations.md` are the same.
+///
+/// The anchor of an entry, `<a id="...">`, is the name of the constant in lower case: `LEAK` is at `#leak`. The names are
+/// read from the source of the table, as an entry has only the text of its reason.
+#[test]
+fn the_limitations_page_names_every_known_difference() {
+    let (_, table) = include_str!("differential.rs")
+        .split_once("\nconst KNOWN: &[Known] = &[\n")
+        .expect("the table");
+    let (table, _) = table.split_once("\n];").expect("its end");
+    let entries: Vec<&str> = table
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("known(\""))
+        .map(|l| {
+            let why = l.trim_end_matches(',').rsplit(", ").next();
+            why.expect("a reason")
+        })
+        .collect();
+    assert_eq!(entries.len(), KNOWN.len(), "{entries:?}");
+    let reasons: BTreeSet<String> = entries.iter().map(|why| why.to_lowercase()).collect();
+
+    let (_, section) = include_str!("../../../docs/limitations.md")
+        .split_once("\n## Differences from PgBouncer\n")
+        .expect("the section");
+    let section = section.split("\n## ").next().unwrap_or_default();
+    let anchors: Vec<String> = section
+        .split("<a id=\"")
+        .skip(1)
+        .filter_map(|rest| Some(rest.split_once('"')?.0.to_string()))
+        .collect();
+    let named: BTreeSet<String> = anchors.iter().cloned().collect();
+    assert_eq!(anchors.len(), named.len(), "an anchor is there twice");
+    assert_eq!(named, reasons, "left: the page; right: `KNOWN`");
+}
+
 /// No connection of the tenant is left at the server, and the table `w` is empty.
 async fn clean(pg: &TestPg, name: &str) {
     let admin = admin_client(pg, name).await;

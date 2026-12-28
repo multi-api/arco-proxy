@@ -1,4 +1,4 @@
-# The configuration of the example in compose.yaml. The README describes every setting.
+# The configuration of the example in compose.yaml. docs/operations.md describes every setting.
 
 [node]
 listen = "0.0.0.0:6432"

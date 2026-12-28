@@ -1250,20 +1250,29 @@ async fn the_dashboard_uses_metrics_that_exist() {
     }
 }
 
-/// The tables of metrics in the README name what is served, all of it and nothing else.
+/// The tables of metrics in `docs/operations.md` name what is served, all of it and nothing else. The rest of the page,
+/// such as what it says to watch, names no other metric either.
 #[tokio::test]
-async fn the_readme_lists_the_metrics_that_exist() {
+async fn the_operations_page_lists_the_metrics_that_exist() {
     let port = free_port();
     let _proxy = start(&(unreached("") + &http(port, ""))).await;
     let families = parse_metrics(&get(port, "/metrics", "").await.body);
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let listed: BTreeSet<&str> = include_str!("../../../README.md")
+    let served: BTreeSet<&str> = families.keys().map(String::as_str).collect();
+    let page = include_str!("../../../docs/operations.md");
+    let names = |text: &'static str| {
+        let words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        words.filter(|w| w.starts_with("arco_proxy_"))
+    };
+    let (_, tables) = page.split_once("\n## Metrics\n").expect("the section");
+    let tables = tables.split("\n## ").next().unwrap_or_default();
+    let listed: BTreeSet<&str> = tables
         .lines()
         .filter(|line| line.starts_with("| `arco_proxy_"))
         .filter_map(|line| line.split('|').nth(1))
-        .flat_map(|cell| cell.split(move |c| !word(c)))
-        .filter(|name| name.starts_with("arco_proxy_"))
+        .flat_map(names)
         .collect();
-    let served: BTreeSet<&str> = families.keys().map(String::as_str).collect();
     assert_eq!(listed, served);
+    for name in names(page) {
+        assert!(served.contains(name), "{name} is not served");
+    }
 }

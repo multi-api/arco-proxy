@@ -1,7 +1,8 @@
 //! Structured logs: one JSON object per line, `ts`, `level`, `event`, then the event's fields.
 //!
 //! What can be printed is fixed by the code. An event is a name of [`EVENTS`] and typed fields; there is no free-text
-//! message built from what a client or a server sends. The README lists every event and its fields.
+//! message built from what a client or a server sends. `docs/operations.md` lists every event and its
+//! fields.
 //!
 //! A call never waits for the output and never panics: the line is queued and a thread of the logger writes it. If the
 //! output is not read, lines past [`MAX_QUEUED`] are dropped, and their number is written as `log_dropped` once it is
@@ -561,7 +562,8 @@ mod tests {
         assert_eq!(t.hit("e"), Some((Some("e"), 2)));
     }
 
-    /// Every name given to `log::event` in either crate is in [`EVENTS`], as a literal, and the README lists them all.
+    /// Every name given to `log::event` in either crate is in [`EVENTS`], as a literal, and
+    /// `docs/operations.md` lists them all.
     #[test]
     fn event_names_are_from_the_fixed_list() {
         fn sources(dir: &std::path::Path, out: &mut Vec<String>) {
@@ -595,11 +597,11 @@ mod tests {
             }
         }
         assert!(seen >= 15, "only {seen} calls found");
-        let readme = std::fs::read_to_string(root.join("../../README.md")).unwrap();
+        let page = std::fs::read_to_string(root.join("../../docs/operations.md")).unwrap();
         for name in EVENTS {
             assert!(
-                readme.contains(&format!("| `{name}` |")),
-                "{name} is not in the README"
+                page.contains(&format!("| `{name}` |")),
+                "{name} is not in docs/operations.md"
             );
         }
     }

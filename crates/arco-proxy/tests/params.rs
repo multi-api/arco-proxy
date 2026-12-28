@@ -3784,7 +3784,7 @@ async fn random_transactions_leave_every_client_its_own() {
             for (p, name) in NAMES.iter().enumerate() {
                 let seen = shown_value(c, &format!("show {name}")).await;
                 let expected = own[p].as_ref().unwrap_or(&defaults[p]);
-                // What a function gave an unreported parameter stays on the server connection, as the README says:
+                // What a function gave an unreported parameter stays on the server connection, as docs/limitations.md says:
                 // the next client sees it, also one that set a value of its own, which the proxy believes is there.
                 // Not if the server was asked, or the connection reset for another reason.
                 let left = !reported[p] && history.given.left[p].iter().any(|v| same(p, v, &seen));

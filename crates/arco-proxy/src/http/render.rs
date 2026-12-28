@@ -256,7 +256,7 @@ impl<T: Json> Json for [T] {
     }
 }
 
-/// The metrics, in the text format of Prometheus. The README has the same list.
+/// The metrics, in the text format of Prometheus. `docs/operations.md` has the same list.
 pub fn metrics(snapshot: &Snapshot) -> String {
     let node = &snapshot.node;
     let mut m = Metrics {
