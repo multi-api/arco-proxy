@@ -24,12 +24,15 @@ jobs:
     name: fmt, clippy, build, unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # shellcheck 0.12.0
       - name: Shell scripts
         run: >-
           docker run --rm -v "$PWD":/repo:ro -w /repo
-          koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f scripts/*
+          koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f
+          scripts/* php/run.sh
       - name: Format
         run: scripts/dev cargo fmt --all -- --check
       - name: Clippy
@@ -47,7 +50,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build and check
         run: scripts/release-build --check
 
@@ -62,7 +67,9 @@ jobs:
     env:
       ARCO_TEST_REQUIRED: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Start PostgreSQL ${{ matrix.pg }}
         run: PG_VERSION=${{ matrix.pg }} scripts/test-pg.sh up
       - name: All tests
@@ -78,7 +85,9 @@ jobs:
       # A test that skips itself, because a container is gone, fails here.
       ARCO_DIFFERENTIAL_REQUIRED: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Start PostgreSQL
         run: scripts/test-pg.sh up
       - name: Start PgBouncer
@@ -94,7 +103,9 @@ jobs:
     env:
       ARCO_RUST_IMAGE: rust:1.95-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check
         run: scripts/dev cargo check --locked --workspace --all-targets
 
@@ -112,7 +123,9 @@ jobs:
       ARCO_TEST_UPSTREAM_TLS: "1"
       ARCO_TEST_REQUIRED: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Start PostgreSQL ${{ matrix.pg }}
         run: PG_VERSION=${{ matrix.pg }} scripts/test-pg.sh up
       - name: All tests
@@ -132,7 +145,9 @@ jobs:
     env:
       ARCO_TEST_REQUIRED: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Start PostgreSQL ${{ matrix.pg }}
         run: PG_VERSION=${{ matrix.pg }} scripts/test-pg.sh up
       - name: Isolation gate (prints its seed; rerun with ARCO_ISOLATION_SEED)
@@ -154,7 +169,9 @@ jobs:
       # For php/run.sh too, which starts a server itself if there is none.
       PG_VERSION: ${{ matrix.pg }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Start PostgreSQL ${{ matrix.pg }}
         run: scripts/test-pg.sh up
       - name: PDO cases through the proxy and directly

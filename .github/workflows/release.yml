@@ -1,8 +1,11 @@
 name: Release
 
 # A tag v<version> publishes that version: a GitHub release with an archive for each architecture, and a container image
-# for both. Nothing else starts it. Before tagging, set the date of the version in CHANGELOG.md and see that CI is green
-# on the commit: the test suites are not repeated here.
+# for both. Nothing else starts it. Before tagging, set the date of the version in CHANGELOG.md, start CI by hand on that
+# commit (Actions, CI, Run workflow) and wait for the full matrix: the test suites are not repeated here, and while the
+# repository is private a green push has run only a part of them.
+# A version that is out is never replaced, neither by a second run nor by a tag that was moved. If publishing failed
+# halfway, use "Re-run failed jobs", which publishes the same files; "Re-run all jobs" builds others, which are refused.
 # What a tag or the repository is called reaches a `run:` only through `env:`, never as part of the script.
 
 on:
@@ -10,6 +13,10 @@ on:
     tags: ["v*"]
 
 permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -43,6 +50,19 @@ jobs:
             exit 1
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Refuse a version that is out
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if said="$(gh release view "$TAG" --repo "$REPOSITORY" 2>&1)"; then
+            echo "$TAG is released already, and a release is never replaced: publish another version" >&2
+            exit 1
+          elif [ "$said" != "release not found" ]; then
+            echo "cannot tell whether $TAG is released: $said" >&2
+            exit 1
+          fi
 
   build:
     name: build and check, ${{ matrix.arch }}
@@ -105,39 +125,76 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          path: release
-          merge-multiple: true
+          name: release-amd64
+          path: release/amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-arm64
+          path: release/arm64
       # The checksums of what was packed, and, inside each archive, the one scripts/release-build made of the binary.
       - name: Verify the checksums
         run: |
-          cd release
           for arch in amd64 arm64; do
             name="arco-proxy-$VERSION-linux-$arch"
-            sha256sum -c "$name.tar.gz.sha256" "image-$arch.tar.sha256"
+            (cd "release/$arch" && sha256sum -c "$name.tar.gz.sha256" "image-$arch.tar.sha256")
             mkdir "$RUNNER_TEMP/$arch"
-            tar -xzf "$name.tar.gz" -C "$RUNNER_TEMP/$arch"
+            tar -xzf "release/$arch/$name.tar.gz" -C "$RUNNER_TEMP/$arch"
             (cd "$RUNNER_TEMP/$arch/$name" && sha256sum -c "$name.sha256")
           done
       - name: Take the notes from CHANGELOG.md
         run: |
           awk -v start="## $VERSION - " '/^## / { on = index($0, start) == 1; next } on' CHANGELOG.md >"$RUNNER_TEMP/notes.md"
           grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"
-      - name: Push the image for both architectures
+      - name: Log in to the registry
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: |
           # The registry takes lower case only.
-          image="ghcr.io/$(tr '[:upper:]' '[:lower:]' <<<"$REPOSITORY")"
+          echo "IMAGE=ghcr.io/$(tr '[:upper:]' '[:lower:]' <<<"$REPOSITORY")" >>"$GITHUB_ENV"
           docker login ghcr.io -u "$ACTOR" --password-stdin <<<"$GITHUB_TOKEN"
+      # Before anything is pushed. A tag that is there already has to hold the image about to be pushed, as after a run
+      # that failed halfway. Images are compared by the digest of their configuration, which names the content of every
+      # layer: that of the manifest is known only after a push, which may compress the layers anew.
+      - name: Refuse to replace an image
+        run: |
+          inspect() { docker buildx imagetools inspect --raw "$1" 2>"$RUNNER_TEMP/error"; }
+          # The configurations of the image or images in the manifest $1, one line each.
+          configurations() {
+            local digests digest manifest
+            digests="$(jq -r '.manifests[]?.digest' <<<"$1")"
+            [ -n "$digests" ] || { jq -er .config.digest <<<"$1"; return; }
+            for digest in $digests; do
+              manifest="$(inspect "$IMAGE@$digest")" || { cat "$RUNNER_TEMP/error" >&2; return 1; }
+              jq -er .config.digest <<<"$manifest"
+            done
+          }
           for arch in amd64 arm64; do
-            docker load -i "release/image-$arch.tar"
-            docker tag "arco-proxy:$VERSION-$arch" "$image:$VERSION-$arch"
-            docker push "$image:$VERSION-$arch"
+            tar -xOf "release/$arch/image-$arch.tar" manifest.json |
+              jq -er '.[0].Config | split("/") | "sha256:" + last' >"$RUNNER_TEMP/$VERSION-$arch"
           done
-          docker buildx imagetools create -t "$image:$VERSION" "$image:$VERSION-amd64" "$image:$VERSION-arm64"
-          docker logout ghcr.io
+          sort "$RUNNER_TEMP/$VERSION-amd64" "$RUNNER_TEMP/$VERSION-arm64" >"$RUNNER_TEMP/$VERSION"
+          for tag in "$VERSION" "$VERSION-amd64" "$VERSION-arm64"; do
+            if manifest="$(inspect "$IMAGE:$tag")"; then
+              there="$(configurations "$manifest")"
+              if [ "$(sort <<<"$there")" != "$(cat "$RUNNER_TEMP/$tag")" ]; then
+                echo "$IMAGE:$tag is there already with another image, and is never replaced: publish another version" >&2
+                exit 1
+              fi
+              echo "$IMAGE:$tag is there already, with this image"
+            elif ! grep -q ': not found$' "$RUNNER_TEMP/error"; then
+              echo "cannot tell whether $IMAGE:$tag is there: $(cat "$RUNNER_TEMP/error")" >&2
+              exit 1
+            fi
+          done
+      - name: Push the image for both architectures
+        run: |
+          for arch in amd64 arm64; do
+            docker load -i "release/$arch/image-$arch.tar"
+            docker tag "arco-proxy:$VERSION-$arch" "$IMAGE:$VERSION-$arch"
+            docker push "$IMAGE:$VERSION-$arch"
+          done
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
       # Last, so that a release never names an image that is not there.
       - name: Create the GitHub release
         env:
@@ -146,4 +203,5 @@ jobs:
         run: |
           gh release create "$TAG" --repo "$REPOSITORY" --verify-tag --prerelease --title "$TAG" \
             --notes-file "$RUNNER_TEMP/notes.md" \
-            release/arco-proxy-"$VERSION"-linux-{amd64,arm64}.tar.gz{,.sha256}
+            release/amd64/arco-proxy-"$VERSION"-linux-amd64.tar.gz{,.sha256} \
+            release/arm64/arco-proxy-"$VERSION"-linux-arm64.tar.gz{,.sha256}

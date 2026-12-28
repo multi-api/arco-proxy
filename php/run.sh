@@ -22,6 +22,7 @@ proxy=arco-php-proxy
 work="$(mktemp -d)"
 started_pg=0
 
+# shellcheck disable=SC2329  # the trap runs it
 cleanup() {
   docker rm -f -v "$proxy" >/dev/null 2>&1 || true
   if [ "$started_pg" = 1 ]; then "$root/scripts/test-pg.sh" down || true; fi
@@ -40,7 +41,7 @@ ca_file = "/certs/ca.crt"' ;;
   *) echo "ARCO_TEST_UPSTREAM_TLS must be 0 or 1" >&2; exit 2 ;;
 esac
 
-if ! docker ps --format '{{.Names}}' | grep -qx "$pg"; then
+if ! grep -qx "$pg" <<<"$(docker ps --format '{{.Names}}')"; then
   echo "starting the test PostgreSQL (PG_VERSION=${PG_VERSION:-16})"
   "$root/scripts/test-pg.sh" up
   started_pg=1
@@ -110,7 +111,7 @@ docker run -d --name "$proxy" --network arco-test \
   "$dev_image" /target/debug/arco-proxy --config /cfg/arco-proxy.toml >/dev/null
 listening=0
 for _ in $(seq 1 100); do
-  if docker logs "$proxy" 2>/dev/null | grep -q '"event":"listening"'; then listening=1; break; fi
+  if grep -q '"event":"listening"' <<<"$(docker logs "$proxy" 2>/dev/null)"; then listening=1; break; fi
   [ "$(docker inspect -f '{{.State.Running}}' "$proxy")" = true ] || break
   sleep 0.1
 done
