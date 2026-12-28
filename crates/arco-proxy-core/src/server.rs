@@ -716,22 +716,28 @@ fn rds_roots() -> Result<&'static RootCertStore, ServerError> {
 fn build_roots(extra: Option<&[u8]>) -> Result<RootCertStore, ServerError> {
     let mut roots = rds_roots()?.clone();
     if let Some(pem) = extra {
-        add_extra_roots(&mut roots, pem)?;
+        add_extra_roots(&mut roots, pem)
+            .map_err(|problem| ServerError::Tls(format!("extra CA {problem}")))?;
     }
     Ok(roots)
 }
 
-fn add_extra_roots(roots: &mut RootCertStore, pem: &[u8]) -> Result<(), ServerError> {
+/// Whether `pem` can be used as `ca_file`; if not, what is wrong with it.
+pub(crate) fn check_extra_ca(pem: &[u8]) -> Result<(), &'static str> {
+    add_extra_roots(&mut RootCertStore::empty(), pem)
+}
+
+fn add_extra_roots(roots: &mut RootCertStore, pem: &[u8]) -> Result<(), &'static str> {
     let certs = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ServerError::Tls("extra CA is not valid PEM".into()))?;
+        .map_err(|_| "is not valid PEM")?;
     if certs.is_empty() {
-        return Err(ServerError::Tls("extra CA contains no certificate".into()));
+        return Err("contains no certificate");
     }
     for cert in certs {
         roots
             .add(cert)
-            .map_err(|_| ServerError::Tls("extra CA contains an unusable certificate".into()))?;
+            .map_err(|_| "contains an unusable certificate")?;
     }
     Ok(())
 }

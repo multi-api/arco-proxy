@@ -251,7 +251,7 @@ impl<C: Connector> Shared<C> {
     /// Validates `config`, builds the pools and the client TLS acceptor, and derives the SCRAM verifiers on a
     /// blocking thread (4096 PBKDF2 rounds each).
     pub async fn new(config: Arc<Config>, connector: C) -> Result<Self, ConfigError> {
-        config.validate()?;
+        config.check()?;
         let tls = config
             .node
             .client_tls
@@ -323,7 +323,7 @@ impl<C: Connector> Shared<C> {
     }
 
     async fn apply(&self, new: Arc<Config>) -> Result<ConfigDiff, ConfigError> {
-        new.validate()?;
+        new.check()?;
         let diff = self.config().diff(&new);
         // The running certificate stays, but the file must be one the proxy can be restarted with.
         if let Some(tls) = &new.node.client_tls {
@@ -542,14 +542,30 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         peer,
         shutdown: shared.shutdown.subscribe(),
     };
-    let result = tokio::select! {
+    let served = async {
+        session.greet(startup_params.err(), &cancel).await?;
+        Ok(session.serve().await)
+    };
+    let served = tokio::select! {
         biased;
-        result = session.greet_and_run(startup_params.err(), &cancel) => result,
+        served = served => served,
         () = reached(&mut shutdown, Phase::Ending) => {
             shared.cut.fetch_add(1, Ordering::SeqCst);
             session.cut().await;
             return Err(SessionError::ShuttingDown);
         }
+    };
+    let result = match served {
+        Ok(result) => {
+            // The client is gone or was told to go: nobody is cut if this takes too long, but the connection is closed.
+            tokio::select! {
+                biased;
+                () = session.end() => {}
+                () = reached(&mut shutdown, Phase::Ending) => {}
+            }
+            result
+        }
+        Err(e) => Err(e),
     };
     drop(cancel);
     if let Err(SessionError::PoolRemoved | SessionError::ShuttingDown) = result {
@@ -642,6 +658,7 @@ struct Stale {
 enum Next {
     Message(Result<Option<Message>, CodecError>),
     Shutdown,
+    PoolRemoved,
 }
 
 impl<S, C> Session<S, C>
@@ -649,8 +666,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     C: Connector<Conn = ServerConn>,
 {
-    /// Everything after authentication. `refused`: what is wrong with the startup parameters.
-    async fn greet_and_run(
+    /// What follows authentication, up to the first ReadyForQuery. `refused`: what is wrong with the startup parameters.
+    async fn greet(
         &mut self,
         refused: Option<&'static str>,
         cancel: &CancelKey,
@@ -675,8 +692,7 @@ where
         self.out
             .extend_from_slice(&backend_key_data(cancel.pid(), cancel.key()));
         self.out.extend_from_slice(&ready_for_query(b'I'));
-        self.flush().await?;
-        self.run().await
+        self.flush().await
     }
 
     /// The end of the shutdown came first: whatever the session was doing was dropped, and may have been anything. The
@@ -697,24 +713,18 @@ where
         self.stream
     }
 
-    async fn run(&mut self) -> Result<(), SessionError> {
-        let result = self.serve().await;
-        self.end().await;
-        result
-    }
-
+    /// Serves the client until it goes or is told to. [`Self::end`] is to follow.
     async fn serve(&mut self) -> Result<(), SessionError> {
         let shared = self.shared.clone();
+        let mut retired = std::pin::pin!(self.pool.until_retired());
         loop {
-            if self.checkout.is_none() && self.pool.is_retired() {
-                return self.pool_removed().await;
-            }
             // Each read has its own clock: time in the pool's queue or waiting for the server is not client silence.
             let read = if self.checkout.is_none() {
                 let limit = shared.config().node.client_idle_timeout;
                 tokio::select! {
                     biased;
                     () = reached(&mut self.shutdown, Phase::Draining) => Ok(Next::Shutdown),
+                    () = &mut retired => Ok(Next::PoolRemoved),
                     m = self.reader.read_within(&mut self.stream, MAX_MESSAGE_LEN, limit) => m.map(Next::Message),
                 }
             } else {
@@ -730,6 +740,7 @@ where
             };
             let msg = match next {
                 Next::Shutdown => return self.shutting_down().await,
+                Next::PoolRemoved => return self.pool_removed().await,
                 Next::Message(Ok(Some(m))) => m,
                 Next::Message(Ok(None)) => return Ok(()),
                 Next::Message(Err(e)) => {
@@ -742,10 +753,6 @@ where
             };
             match msg.tag {
                 b'X' => return Ok(()),
-                // Removed while the client was idle.
-                _ if self.checkout.is_none() && self.pool.is_retired() => {
-                    return self.pool_removed().await;
-                }
                 b'Q' if self.extended_idle() => self.query(&msg).await?,
                 b'P' | b'B' | b'D' | b'E' | b'C' => self.buffer(msg).await?,
                 b'S' | b'H' | b'Q' => {
@@ -1658,8 +1665,9 @@ where
         }
     }
 
-    /// Ends a cycle that left the connection idle. A connection that needs no reset goes back to its pool before the
-    /// reply is flushed, so a client that does not read never holds it. A dirty one is reset only once the client has
+    /// Ends a cycle that left the connection idle. A connection that needs no reset goes back to its pool whether or not
+    /// the client takes its reply, so one that does not read never holds it, and the reply is written whether or not the
+    /// connection can go back yet: a cancel in flight to it may take a while. A dirty one is reset only once the client has
     /// its reply (ParameterStatus included), and that flush is bounded by [`RESET_FLUSH_TIMEOUT`], or by
     /// `client_write_timeout` if that is shorter: if it fails or expires the client is closed, and the connection is
     /// still reset and returned. Either way the reply, with the ParameterStatus values told, is already in the
@@ -1670,8 +1678,8 @@ where
             .as_ref()
             .is_some_and(|conn| conn.session().is_dirty());
         if !dirty {
-            self.release().await;
-            return self.flush().await;
+            let released = self.release();
+            return tokio::join!(released, self.flush()).1;
         }
         // Not `flush`: its timeout would close the connection, whose reply is read to the end here.
         let limit = RESET_FLUSH_TIMEOUT.min(self.shared.config().node.client_write_timeout);
@@ -1686,24 +1694,31 @@ where
     /// Returns the held connection to its pool at the end of a transaction (see [`put_back`]) once the client's cancels
     /// in flight to it have completed, or closes it if they do not within 2 s or if its prepared statements are out of
     /// step with the proxy's record or went stale.
-    async fn release(&mut self) {
-        let Some(conn) = self.end_transaction() else {
-            return;
-        };
-        let unlinked = self.shared.cancels.unlink(self.cancel_pid);
-        if std::mem::take(&mut self.poisoned) {
-            self.shared
-                .events
-                .server_lost(self.pool.counters(), "statements_changed");
+    ///
+    /// The session no longer has the connection when this returns; the future does the rest.
+    fn release(&mut self) -> impl Future<Output = ()> + Send + use<S, C> {
+        let held = self.end_transaction().map(|conn| {
+            let poisoned = std::mem::take(&mut self.poisoned);
+            if poisoned {
+                self.shared
+                    .events
+                    .server_lost(self.pool.counters(), "statements_changed");
+            }
+            (conn, self.shared.cancels.unlink(self.cancel_pid), poisoned)
+        });
+        let client = self.client.clone();
+        async move {
+            let Some((conn, unlinked, poisoned)) = held else {
+                return;
+            };
+            if !poisoned && unlinked.settled().await {
+                client.idle(put_back(conn).await);
+                return;
+            }
+            // If not poisoned, a cancel of this client may still land on it: nobody else may get it.
             conn.discard();
-        } else if unlinked.settled().await {
-            self.client.idle(put_back(conn).await);
-            return;
-        } else {
-            // A cancel of this client may still land on it: nobody else may get it.
-            conn.discard();
+            client.idle(Instant::now());
         }
-        self.client.idle(Instant::now());
     }
 
     async fn server_lost(&mut self) -> Result<(), SessionError> {
@@ -3619,7 +3634,8 @@ mod tests {
     }
 
     async fn expect_removed(c: &mut DuplexStream) {
-        let m = recv(c).await;
+        let told = tokio::time::timeout(Duration::from_secs(5), recv(c));
+        let m = told.await.expect("told in time");
         assert_eq!(error_of(&m), ("FATAL".into(), "57P01".into()));
         let end = read_message(c, &mut BytesMut::new()).await;
         assert!(end.is_err(), "closed");
@@ -3696,8 +3712,7 @@ mod tests {
         assert_eq!(s.node.login_failures_unknown_total, 2);
         assert_eq!(s.pools[0].login_failures_total, 0);
 
-        // A message that needs no connection is a request as any.
-        send(&mut idle, b'Q', b"DEALLOCATE x\0").await;
+        // Told though it asks for nothing.
         expect_removed(&mut idle).await;
 
         // Inside its transaction the client goes on, and gets the reply that ends it.
@@ -4059,9 +4074,9 @@ mod tests {
         assert_eq!(pool_now(&shared).servers_idle, 0);
     }
 
-    /// The server is told, and the client too unless it was in the middle of a message.
-    #[tokio::test]
-    async fn the_end_of_the_shutdown_cuts_who_is_left() {
+    /// A scripted PostgreSQL for one connection that answers `BEGIN` and nothing else. Returns the tags of the messages
+    /// it got.
+    async fn stuck_server() -> (u16, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -4075,11 +4090,7 @@ mod tests {
             let (mut buf, mut tags) = (BytesMut::new(), String::new());
             while let Ok(m) = read_message(&mut s, &mut buf).await {
                 tags.push(m.tag as char);
-                // Never answered to the end.
-                if m.payload.starts_with(b"SLOW") {
-                    continue;
-                }
-                if m.tag == b'Q' {
+                if m.payload.starts_with(b"BEGIN") {
                     let mut r = command_complete("BEGIN").to_vec();
                     r.extend_from_slice(&ready_for_query(b'T'));
                     s.write_all(&r).await.unwrap();
@@ -4087,6 +4098,100 @@ mod tests {
             }
             tags
         });
+        (port, server)
+    }
+
+    /// A client that left in a transaction is not cut, though its connection is still being rolled back.
+    #[tokio::test]
+    async fn a_client_that_left_is_not_counted_as_cut() {
+        let (port, server) = stuck_server().await;
+        let shared = Shared::new(Arc::new(config(port)), UpstreamConnector);
+        let shared = Arc::new(shared.await.unwrap());
+        let (mut gone, session) = logged_in(&shared).await;
+        assert_eq!(answer(&mut gone, b"BEGIN\0").await.1, b'T');
+        drop(gone);
+        shared.begin_shutdown();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(shared.clients(), 1, "the rollback is not answered");
+        shared.end_shutdown();
+        assert!(session.await.unwrap().is_ok(), "it closed the connection");
+        assert_eq!((shared.clients(), shared.clients_cut()), (0, 0));
+        let server = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(server.unwrap().unwrap().starts_with("QQ"));
+        assert_eq!(shared.snapshot().node.upstreams[0].servers, 0);
+    }
+
+    /// A cancel in flight holds up the connection, not the reply that ended the transaction.
+    #[tokio::test]
+    async fn a_reply_does_not_wait_for_cancels_in_flight() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancelling = Arc::new(AtomicUsize::new(0));
+        let seen = cancelling.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                if let crate::protocol::Startup::Cancel { .. } = read_startup(&mut s).await.unwrap()
+                {
+                    // Open for as long as the test runs.
+                    held.push(s);
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut out = BytesMut::new();
+                    write_message(&mut out, b'R', &0i32.to_be_bytes());
+                    out.extend_from_slice(&backend_key_data(1, &[0; 4]));
+                    out.extend_from_slice(&ready_for_query(b'I'));
+                    s.write_all(&out).await.unwrap();
+                    let mut buf = BytesMut::new();
+                    while let Ok(m) = read_message(&mut s, &mut buf).await {
+                        let begins = m.payload.starts_with(b"BEGIN");
+                        let mut r = command_complete("DONE").to_vec();
+                        r.extend_from_slice(&ready_for_query(if begins { b'T' } else { b'I' }));
+                        if s.write_all(&r).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let shared = Shared::new(Arc::new(config(port)), UpstreamConnector);
+        let shared = Arc::new(shared.await.unwrap());
+        let (mut c, messages) = login_with(&shared, "pw").await.unwrap();
+        let key = messages.iter().find(|m| m.tag == b'K').unwrap().clone();
+        assert_eq!(answer(&mut c, b"BEGIN\0").await.1, b'T');
+        let mut packet = (12 + key.payload.len() as u32 - 4).to_be_bytes().to_vec();
+        packet.extend_from_slice(&80_877_102u32.to_be_bytes());
+        packet.extend_from_slice(&key.payload);
+        let (mut cancel, _session) = connect(&shared);
+        cancel.write_all(&packet).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cancelling.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the cancel reached the server");
+
+        shared.begin_shutdown();
+        send(&mut c, b'Q', b"COMMIT\0").await;
+        // Before the 2 s that the cancel may take are over.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        shared.end_shutdown();
+        let complete = recv(&mut c).await;
+        assert_eq!(
+            (complete.tag, &complete.payload[..]),
+            (b'C', &b"DONE\0"[..])
+        );
+        assert_eq!(recv(&mut c).await.payload[..], b"I"[..]);
+    }
+
+    /// The server is told, and the client too unless it was in the middle of a message.
+    #[tokio::test]
+    async fn the_end_of_the_shutdown_cuts_who_is_left() {
+        let (port, server) = stuck_server().await;
         let shared = Shared::new(Arc::new(config(port)), UpstreamConnector);
         let shared = Arc::new(shared.await.unwrap());
         let (mut busy, session) = logged_in(&shared).await;

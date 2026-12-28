@@ -400,7 +400,7 @@ fn startup_failures() {
     );
     assert!(!text.contains("cfgmarker"), "{text}");
 
-    let out = run(&format!("[node]\nlisten = \"{listen}\"\n"));
+    let out = run(&unreached(&format!("listen = \"{listen}\"\n")));
     assert!(!out.status.success());
     assert!(
         out.stderr.is_empty(),

@@ -1093,6 +1093,15 @@ impl<C: Connector> Pool<C> {
         self.setup.borrow().retired
     }
 
+    /// Waits until [`Self::is_retired`]. Holds nothing of the pool, and is safe to drop at any time.
+    pub(crate) fn until_retired(&self) -> impl Future<Output = ()> + Send + use<C> {
+        let mut setup = self.setup.subscribe();
+        async move {
+            // An error means that the pool is gone, which its clients hold.
+            let _ = setup.wait_for(|now| now.retired).await;
+        }
+    }
+
     pub fn is_paused(&self) -> bool {
         self.load.borrow().paused
     }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::secret::Secret;
+use crate::server::check_extra_ca;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -171,17 +172,18 @@ const TLS: &str = "node.tls";
 const ADMIN_LISTEN: &str = "admin.listen";
 const HTTP_LISTEN: &str = "http.listen";
 
-/// Never carries a password: the texts are built by the loader, and name settings, files and variables.
+/// Never carries a password: the texts are built by the loader and name settings. Not the file or variable that a
+/// setting names either: someone may have written the password itself there.
 #[derive(Debug)]
 pub enum ConfigError {
     /// A file could not be read: the one that the setting `named_by` has the path of, or the configuration file.
     Unreadable {
-        named_by: Option<(String, String)>,
+        named_by: Option<String>,
         kind: io::ErrorKind,
         errno: Option<i32>,
     },
-    /// The configuration file has nothing in it.
-    Empty,
+    /// There is no pool: more likely a file that is still being written than a wish.
+    NoPools,
     DuplicatePool(PoolKey),
     UnknownUpstream {
         pool: PoolKey,
@@ -217,10 +219,10 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
-    /// [`Self::Unreadable`] for the file at `path`, which the setting `field` names.
-    pub fn unreadable(field: &str, path: &str, e: &io::Error) -> Self {
+    /// [`Self::Unreadable`] for the file that the setting `field` names.
+    pub fn unreadable(field: &str, e: &io::Error) -> Self {
         Self::Unreadable {
-            named_by: Some((field.into(), path.into())),
+            named_by: Some(field.into()),
             kind: e.kind(),
             errno: e.raw_os_error(),
         }
@@ -238,7 +240,7 @@ impl ConfigError {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::Unreadable { .. } => "unreadable",
-            Self::Empty => "empty",
+            Self::NoPools => "no_pools",
             Self::DuplicatePool(_) => "duplicate_pool",
             Self::UnknownUpstream { .. } => "unknown_upstream",
             Self::ZeroLimit(_) => "zero_limit",
@@ -256,15 +258,15 @@ impl ConfigError {
     /// The setting that is wrong.
     pub fn field(&self) -> Option<&str> {
         match self {
-            Self::Unreadable { named_by, .. } => named_by.as_ref().map(|(field, _)| field.as_str()),
-            Self::DuplicatePool(_) => Some("pools"),
+            Self::Unreadable { named_by, .. } => named_by.as_deref(),
+            Self::NoPools | Self::DuplicatePool(_) => Some("pools"),
             Self::UnknownUpstream { .. } => Some("pools.upstream"),
             Self::ZeroLimit(name) | Self::TooSmall { name, .. } => Some(name),
             Self::AdminNotLocal => Some(ADMIN_LISTEN),
             Self::HttpNeedsPassword => Some("http.password"),
             Self::PoolLargerThanUpstream { .. } => Some("pool_size"),
             Self::Setting { field, .. } | Self::Password { field, .. } => Some(field),
-            Self::Empty | Self::Syntax { .. } | Self::Internal(_) => None,
+            Self::Syntax { .. } | Self::Internal(_) => None,
         }
     }
 
@@ -288,12 +290,12 @@ impl fmt::Display for ConfigError {
                 errno,
             } => {
                 match named_by {
-                    Some((field, path)) => write!(f, "{field}: cannot read {path}: {kind:?}")?,
+                    Some(field) => write!(f, "{field}: cannot read the file: {kind:?}")?,
                     None => write!(f, "cannot read the configuration file: {kind:?}")?,
                 }
                 errno.map_or(Ok(()), |n| write!(f, " (errno {n})"))
             }
-            Self::Empty => f.write_str("the configuration file is empty"),
+            Self::NoPools => f.write_str("the configuration has no pools"),
             Self::DuplicatePool(k) => write!(f, "duplicate pool {}/{}", k.database, k.user),
             Self::UnknownUpstream { pool, upstream } => write!(
                 f,
@@ -328,6 +330,25 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl Config {
+    /// Whether the proxy can serve with it, at the start or after a reload: [`Self::validate`], at least one pool, and CA
+    /// files that can be used. They are only needed when a connection is opened, which would be too late to refuse them.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        self.validate()?;
+        if self.pools.is_empty() {
+            return Err(ConfigError::NoPools);
+        }
+        for (name, upstream) in &self.upstreams {
+            if let UpstreamTls::VerifyFull {
+                extra_ca_pem: Some(pem),
+            } = &upstream.tls
+            {
+                check_extra_ca(pem)
+                    .map_err(|e| ConfigError::setting(format!("upstreams.{name}.ca_file"), e))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.node.max_clients == 0 {
             return Err(ConfigError::ZeroLimit("max_clients"));

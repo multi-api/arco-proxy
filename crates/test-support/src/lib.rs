@@ -193,13 +193,13 @@ impl TestProxy {
 
     /// Waits up to 5 s for a log line that contains every one of `parts`; panics, showing the log, if none comes.
     pub async fn expect_log(&self, parts: &[&str]) -> String {
-        self.expect_log_after(0, parts).await
+        self.expect_log_after(0, parts, Duration::from_secs(5))
+            .await
     }
 
-    /// [`Self::expect_log`] without the first `seen` lines, and waiting up to 15 s.
-    pub async fn expect_log_after(&self, seen: usize, parts: &[&str]) -> String {
-        let limit = if seen == 0 { 5 } else { 15 };
-        let deadline = Instant::now() + Duration::from_secs(limit);
+    /// [`Self::expect_log`] without the first `seen` lines, and waiting up to `limit`.
+    pub async fn expect_log_after(&self, seen: usize, parts: &[&str], limit: Duration) -> String {
+        let deadline = Instant::now() + limit;
         loop {
             let lines = self.stdout_lines();
             let mut new = lines.iter().skip(seen);
@@ -209,6 +209,36 @@ impl TestProxy {
             assert!(
                 Instant::now() < deadline,
                 "no line with {parts:?} in {lines:#?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits until the log says that the proxy listens.
+    pub async fn until_listening(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = 0;
+        loop {
+            {
+                let captured = self.stdout.lock();
+                if captured.lines[seen..]
+                    .iter()
+                    .any(|l| l.contains("\"event\":\"listening\""))
+                {
+                    return;
+                }
+                seen = captured.lines.len();
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                panic!(
+                    "the proxy exited before listening: {status}; stderr: {:?}",
+                    self.stderr_lines()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the proxy did not listen on port {} within 20 s",
+                self.port
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -299,6 +329,13 @@ pub async fn spawn_proxy(bin: &Path, toml: &str) -> TestProxy {
 
 /// [`spawn_proxy`] with `env` added to the proxy's environment.
 pub async fn spawn_proxy_with_env(bin: &Path, toml: &str, env: &[(&str, &str)]) -> TestProxy {
+    let mut proxy = launch_proxy(bin, toml, env);
+    proxy.until_listening().await;
+    proxy
+}
+
+/// [`spawn_proxy_with_env`] without waiting for the proxy to listen, for a start that is held up or fails.
+pub fn launch_proxy(bin: &Path, toml: &str, env: &[(&str, &str)]) -> TestProxy {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .expect("pick a free port")
@@ -321,32 +358,6 @@ pub async fn spawn_proxy_with_env(bin: &Path, toml: &str, env: &[(&str, &str)]) 
     // Both pipes are drained for the life of the process: a full one would stall its writer.
     let stdout = Lines::read(child.stdout.take().expect("piped stdout"), echo);
     let stderr = Lines::read(child.stderr.take().expect("piped stderr"), echo);
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut seen = 0;
-    loop {
-        {
-            let captured = stdout.lock();
-            if captured.lines[seen..]
-                .iter()
-                .any(|l| l.contains("\"event\":\"listening\""))
-            {
-                break;
-            }
-            seen = captured.lines.len();
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!(
-                "the proxy exited before listening: {status}; stderr: {:?}",
-                stderr.lock().lines
-            );
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("the proxy did not listen on port {port} within 20 s");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     TestProxy {
         port,
         child,

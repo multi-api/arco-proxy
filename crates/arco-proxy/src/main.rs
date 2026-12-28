@@ -1,15 +1,15 @@
 //! arco-proxy binary: `arco-proxy --config <path>`.
 //!
-//! Errors before the configuration is loaded are text on stderr. From then on stdout carries the log, one JSON object
-//! per line ([`arco_proxy_core::log`]), and nothing else is written. `ARCO_LOG` sets its level.
+//! Bad arguments and a configuration that cannot be loaded at the start are text on stderr. Otherwise stdout carries the
+//! log, one JSON object per line ([`arco_proxy_core::log`]), and nothing else is written. `ARCO_LOG` sets its level.
 //!
-//! SIGHUP reads the file again. SIGTERM or SIGINT drains and exits; a second one does not wait.
+//! SIGHUP reads the file again, once the proxy listens. SIGTERM or SIGINT drains and exits; a second one does not wait.
 #![forbid(unsafe_code)]
 
 mod config_file;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +20,7 @@ use arco_proxy_core::log::{self, Level, Value};
 use arco_proxy_core::session::{Shared, log_config_rejected, serve_client};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::task::JoinSet;
 
 /// Longest wait for the clients cut at the end of the grace time to be gone.
 const CUT_LIMIT: Duration = Duration::from_secs(1);
@@ -62,20 +63,13 @@ fn main() -> ExitCode {
         eprintln!("arco-proxy: ARCO_LOG must be error, warn, info or debug");
         return ExitCode::from(2);
     };
-    let config = match config_file::load(&path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("arco-proxy: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
     log::init(level, Box::new(std::io::stdout()));
-    let code = start(config, path);
+    let code = start(path);
     log::flush(LOG_FLUSH);
     code
 }
 
-fn start(config: Config, path: PathBuf) -> ExitCode {
+fn start(path: PathBuf) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -86,7 +80,7 @@ fn start(config: Config, path: PathBuf) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let ended = runtime.block_on(run(config, path));
+    let ended = runtime.block_on(run(path));
     // Not a plain drop, which would wait for a lookup or a file read that hangs.
     runtime.shutdown_timeout(RUNTIME_END);
     match ended {
@@ -100,50 +94,29 @@ fn start(config: Config, path: PathBuf) -> ExitCode {
     }
 }
 
-/// The process could not start; the log says why.
+/// The process could not start; the log says why, or stderr.
 struct Failed;
 
-struct Signals {
-    hangup: Signal,
-    terminate: Signal,
-    interrupt: Signal,
-}
-
-impl Signals {
-    fn new() -> std::io::Result<Self> {
-        Ok(Self {
-            hangup: signal(SignalKind::hangup())?,
-            terminate: signal(SignalKind::terminate())?,
-            interrupt: signal(SignalKind::interrupt())?,
-        })
-    }
+fn catch(kind: SignalKind) -> Result<Signal, Failed> {
+    signal(kind).map_err(|e| {
+        startup_failed("signal", None, &e);
+        Failed
+    })
 }
 
 /// Serves until SIGTERM or SIGINT, then drains. Returns how many clients were cut at the end of the grace time.
-async fn run(config: Config, path: PathBuf) -> Result<usize, Failed> {
-    // First of all: until then a SIGHUP ends the process. One that arrives before the proxy listens reloads after that.
-    let Signals {
-        hangup,
-        mut terminate,
-        mut interrupt,
-    } = Signals::new().map_err(|e| {
-        startup_failed("signal", None, &e);
-        Failed
-    })?;
-    let listen = config.node.listen;
-    // From here on what is in force is `shared.config()`: nothing else may keep it, or replaced passwords would stay in
-    // memory.
-    let shared = match Shared::new(Arc::new(config), UpstreamConnector).await {
-        Ok(shared) => Arc::new(shared),
-        Err(e) => {
-            log_config_rejected(&e);
-            return Err(Failed);
-        }
+async fn run(path: PathBuf) -> Result<usize, Failed> {
+    // First of all: until then each of them ends the process.
+    let mut terminate = catch(SignalKind::terminate())?;
+    let mut interrupt = catch(SignalKind::interrupt())?;
+    let _ = catch(SignalKind::hangup())?;
+    let (shared, listener, listen) = tokio::select! {
+        started = start_up(&path) => started?,
+        _ = terminate.recv() => return Ok(0),
+        _ = interrupt.recv() => return Ok(0),
     };
-    let listener = TcpListener::bind(listen).await.map_err(|e| {
-        startup_failed("listen", Some(listen), &e);
-        Failed
-    })?;
+    // Sees only what comes from now on: a SIGHUP during the start was ignored.
+    let hangup = catch(SignalKind::hangup())?;
     log::event(Level::Info, "listening", &[("listen", Value::Addr(listen))]);
     let reloads = tokio::spawn(reload_on(hangup, path, shared.clone()));
     // For the counts that rate limits hold back.
@@ -199,19 +172,60 @@ async fn run(config: Config, path: PathBuf) -> Result<usize, Failed> {
     Ok(shared.clients_cut())
 }
 
+/// Loads the configuration, builds the pools and opens the listener.
+async fn start_up(
+    path: &Path,
+) -> Result<(Arc<Shared<UpstreamConnector>>, TcpListener, SocketAddr), Failed> {
+    let config = load(path).await.map_err(|e| {
+        eprintln!("arco-proxy: {e}");
+        Failed
+    })?;
+    let listen = config.node.listen;
+    // From here on what is in force is `shared.config()`: nothing else may keep it, or replaced passwords would stay in
+    // memory.
+    let shared = Shared::new(Arc::new(config), UpstreamConnector)
+        .await
+        .map_err(|e| {
+            log_config_rejected(&e);
+            Failed
+        })?;
+    let listener = TcpListener::bind(listen).await.map_err(|e| {
+        startup_failed("listen", Some(listen), &e);
+        Failed
+    })?;
+    Ok((Arc::new(shared), listener, listen))
+}
+
+/// Reads the configuration file. That can wait for a disk or a network.
+async fn load(path: &Path) -> Result<Config, ConfigError> {
+    let path = path.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || config_file::load(&path)).await;
+    read.unwrap_or(Err(ConfigError::Internal("reading the file failed")))
+}
+
 /// Reads the configuration file again at each SIGHUP and puts it in force. One at a time: a signal that arrives
 /// meanwhile, or several, lead to one more reload after it, so the last content of the file wins.
 async fn reload_on(mut hangup: Signal, path: PathBuf, shared: Arc<Shared<UpstreamConnector>>) {
     while hangup.recv().await.is_some() {
-        let path = path.clone();
-        // Reading can wait for a disk or a network.
-        let read = tokio::task::spawn_blocking(move || config_file::load(&path)).await;
-        match read.unwrap_or(Err(ConfigError::Internal("reading the file failed"))) {
-            // It logs and records the outcome itself.
-            Ok(config) => drop(shared.reload(config).await),
-            Err(e) => shared.reject_config(&e),
+        if !survives(reload(path.clone(), shared.clone())).await {
+            shared.reject_config(&ConfigError::Internal("the reload panicked"));
         }
     }
+}
+
+async fn reload(path: PathBuf, shared: Arc<Shared<UpstreamConnector>>) {
+    match load(&path).await {
+        // It logs and records the outcome itself.
+        Ok(config) => drop(shared.reload(config).await),
+        Err(e) => shared.reject_config(&e),
+    }
+}
+
+/// Runs `work`; `false` if it panicked, which ends nothing else. Dropping this stops the work.
+async fn survives(work: impl Future<Output = ()> + Send + 'static) -> bool {
+    let mut task = JoinSet::new();
+    task.spawn(work);
+    matches!(task.join_next().await, Some(Ok(())))
 }
 
 /// Waits until no client is connected and the last line of each is in the log.
@@ -220,5 +234,26 @@ async fn all_gone(shared: &Shared<UpstreamConnector>) {
     while shared.open_sockets() > 0 || shared.serving() > 0 {
         tokio::time::sleep(Duration::from_millis(20)).await;
         shared.report_held_events(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_is_noticed_and_dropping_stops_the_work() {
+        assert!(survives(async {}).await);
+        assert!(!survives(async { panic!("on purpose") }).await);
+
+        let (held, mut released) = tokio::sync::oneshot::channel::<()>();
+        let work = survives(async move {
+            let _held = held;
+            std::future::pending().await
+        });
+        let limit = Duration::from_millis(50);
+        assert!(tokio::time::timeout(limit, work).await.is_err());
+        let released = tokio::time::timeout(Duration::from_secs(5), &mut released);
+        assert!(released.await.expect("dropped in time").is_err());
     }
 }

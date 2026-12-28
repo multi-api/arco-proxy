@@ -1,6 +1,7 @@
 //! TOML loader for `Config`.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -99,25 +100,29 @@ struct RawPool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPassword {
-    value: Option<String>,
-    env: Option<String>,
-    file: Option<String>,
-    ssm: Option<String>,
+    value: Option<Wiped>,
+    env: Option<Wiped>,
+    file: Option<Wiped>,
+    ssm: Option<Wiped>,
+}
+
+/// Text that is a password, or may be one by mistake: wiped on drop, whatever becomes of the rest of the file.
+struct Wiped(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for Wiped {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(|s| Self(Zeroizing::new(s)))
+    }
 }
 
 /// Reads and validates the file at `path` and the files it names, as they are now.
 pub(crate) fn load(path: &Path) -> Result<Config, ConfigError> {
-    let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Unreadable {
+    // It has passwords.
+    let text = read_secret(path).map_err(|e| ConfigError::Unreadable {
         named_by: None,
         kind: e.kind(),
         errno: e.raw_os_error(),
     })?;
-    // It has passwords.
-    let text = Zeroizing::new(text);
-    // Valid TOML, but what is found while the file is being written: not a wish to have no pools.
-    if text.trim().is_empty() {
-        return Err(ConfigError::Empty);
-    }
     parse(&text, &|name| std::env::var(name).ok())
 }
 
@@ -214,12 +219,11 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
     }
     if let Some(t) = n.tls {
         let cert_pem = read_file("node.tls.cert_file", &t.cert_file)?;
-        let key = read_file("node.tls.key_file", &t.key_file)?;
-        let key = String::from_utf8(key)
-            .map_err(|_| ConfigError::setting("node.tls.key_file", "not valid UTF-8 PEM"))?;
+        let key = read_secret(t.key_file.as_ref())
+            .map_err(|e| ConfigError::unreadable("node.tls.key_file", &e))?;
         node.client_tls = Some(ClientTls {
             cert_pem,
-            key_pem: Secret::new(key),
+            key_pem: into_secret(key),
             required: t.required,
         });
     }
@@ -311,7 +315,7 @@ fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Con
         admin,
         http,
     };
-    cfg.validate()?;
+    cfg.check()?;
     Ok(cfg)
 }
 
@@ -342,31 +346,52 @@ fn resolve_password(
             "`ssm` passwords are not supported yet (planned for a later milestone); use value, env or file",
         ));
     }
-    match (p.value, p.env, p.file) {
-        (Some(v), None, None) => Ok(Secret::new(v)),
-        (None, Some(name), None) => {
-            env(&name)
-                .map(Secret::new)
-                .ok_or_else(|| ConfigError::Password {
-                    field: at.into(),
-                    problem: format!("environment variable {name} is not set"),
-                })
-        }
+    let unusable = |problem: &str| ConfigError::Password {
+        field: at.into(),
+        problem: problem.into(),
+    };
+    let password = match (p.value, p.env, p.file) {
+        (Some(v), None, None) => into_secret(v.0),
+        (None, Some(name), None) => env(&name.0)
+            .map(Secret::new)
+            .ok_or_else(|| unusable("the environment variable is not set"))?,
         (None, None, Some(path)) => {
-            let s = std::fs::read_to_string(&path)
-                .map_err(|e| ConfigError::unreadable(at, &path, &e))?;
-            let s = Zeroizing::new(s);
-            Ok(Secret::new(s.trim_end_matches(['\n', '\r']).to_string()))
+            let s = read_secret(path.0.as_str().as_ref())
+                .map_err(|e| ConfigError::unreadable(at, &e))?;
+            Secret::new(s.trim_end_matches(['\n', '\r']).to_string())
         }
-        _ => Err(ConfigError::setting(
-            at,
-            "set exactly one of value, env or file",
-        )),
+        _ => {
+            return Err(ConfigError::setting(
+                at,
+                "set exactly one of value, env or file",
+            ));
+        }
+    };
+    // As found in a file that is being written.
+    if password.expose().is_empty() {
+        return Err(unusable("it is empty"));
     }
+    Ok(password)
+}
+
+fn into_secret(mut s: Zeroizing<String>) -> Secret {
+    Secret::new(std::mem::take(&mut *s))
 }
 
 fn read_file(what: &str, path: &str) -> Result<Vec<u8>, ConfigError> {
-    std::fs::read(path).map_err(|e| ConfigError::unreadable(what, path, &e))
+    std::fs::read(path).map_err(|e| ConfigError::unreadable(what, &e))
+}
+
+/// Reads a text file into memory that is wiped on drop, also when reading fails halfway.
+fn read_secret(path: &Path) -> std::io::Result<Zeroizing<String>> {
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    // One byte more than there is, so that the end is found without moving the text to a larger buffer.
+    let room = usize::try_from(size).unwrap_or(0).saturating_add(1);
+    let mut text = Zeroizing::new(String::new());
+    text.try_reserve_exact(room)?;
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// `<integer><ms|s|m|h>`.
@@ -520,6 +545,74 @@ pool_size = 20
         let c = parse(&t, &no_env).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(c.pools[0].password.expose(), "from-file");
+    }
+
+    /// Whatever is written where a password, or the name of what holds it, belongs.
+    #[test]
+    fn password_errors_name_only_the_setting() {
+        for (password, reason) in [
+            ("{ env = \"hunter2\" }", "password"),
+            ("{ file = \"hunter2\" }", "unreadable"),
+            ("{ file = \"/hunter2\\u0000\" }", "unreadable"),
+        ] {
+            let t = SPEC.replace("{ value = \"s3cret\" }", password);
+            let e = parse(&t, &no_env).unwrap_err();
+            assert_eq!(
+                (e.reason(), e.field()),
+                (reason, Some("pools[0].password")),
+                "{password}"
+            );
+            assert!(!format!("{e} {e:?}").contains("hunter2"), "{e:?}");
+        }
+        let tls = "max_clients = 5000\n[node.tls]\ncert_file = \"/hunter2\"\nkey_file = \"/x\"";
+        let e = parse(&SPEC.replace("max_clients = 5000", tls), &no_env).unwrap_err();
+        assert_eq!(e.field(), Some("node.tls.cert_file"));
+        assert!(!format!("{e} {e:?}").contains("hunter2"), "{e:?}");
+    }
+
+    #[test]
+    fn an_empty_password_is_refused() {
+        let empty = |_: &str| Some(String::new());
+        for password in ["{ value = \"\" }", "{ env = \"X\" }"] {
+            let t = SPEC.replace("{ value = \"s3cret\" }", password);
+            let e = parse(&t, &empty).unwrap_err();
+            assert_eq!(
+                (e.reason(), e.field()),
+                ("password", Some("pools[0].password")),
+                "{password}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configuration_without_pools_is_refused() {
+        let node = &SPEC[..SPEC.find("[upstreams").unwrap()];
+        let upstreams = &SPEC[..SPEC.find("[[pools").unwrap()];
+        for text in ["", " \n", "# only this\n", node, upstreams] {
+            let e = parse(text, &no_env).unwrap_err();
+            assert_eq!(e.reason(), "no_pools", "{text}");
+        }
+    }
+
+    #[test]
+    fn a_ca_file_needs_a_usable_certificate() {
+        let path = std::env::temp_dir().join(format!("arco-proxy-ca-{}", std::process::id()));
+        let t = SPEC.replace(
+            "upstream_max = 80",
+            &format!("upstream_max = 80\nca_file = {:?}", path.to_str().unwrap()),
+        );
+        let fake = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        for (text, problem) in [
+            ("", "contains no certificate"),
+            (&fake[..40], "is not valid PEM"),
+            (fake, "contains an unusable certificate"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let e = parse(&t, &no_env).unwrap_err();
+            assert_eq!(e.field(), Some("upstreams.main.ca_file"));
+            assert!(e.to_string().ends_with(problem), "{e}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

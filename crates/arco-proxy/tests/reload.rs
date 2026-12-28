@@ -11,7 +11,8 @@ use tokio_postgres::Client;
 
 use test_support::raw::{Frame, RawClient, error_fields, query, tags, values};
 use test_support::{
-    TestPg, TestProxy, admin_client, create_tenant, spawn_proxy, test_pg, test_pg_tls,
+    TempDir, TestPg, TestProxy, admin_client, create_tenant, launch_proxy, spawn_proxy, test_pg,
+    test_pg_tls,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -20,6 +21,8 @@ const POOL_REMOVED: &str =
     "terminating connection because the proxy no longer serves this database";
 /// "At once", with room for a busy machine; far below every timeout that could end the same wait.
 const SOON: Duration = Duration::from_secs(5);
+/// For a reload, which may have many passwords to derive.
+const RELOADED: Duration = Duration::from_secs(15);
 
 /// The test PostgreSQL allows 60 connections: at most four tests at once.
 static GATE: Semaphore = Semaphore::const_new(4);
@@ -135,7 +138,8 @@ impl Env {
 async fn hangup(proxy: &TestProxy) -> String {
     let seen = proxy.stdout_lines().len();
     proxy.signal("HUP");
-    proxy.expect_log_after(seen, &["\"event\":\"config_"]).await
+    let line = &["\"event\":\"config_"];
+    proxy.expect_log_after(seen, line, RELOADED).await
 }
 
 async fn reload(proxy: &TestProxy, toml: &str) -> String {
@@ -284,8 +288,7 @@ async fn removed_pool_drains() {
     let line = reload(&proxy, &env.toml("", &[&stays])).await;
     loaded(&line, 2);
     has(&line, &["\"added\":0", "\"removed\":1", "\"changed\":0"]);
-    // An idle client is told at its next statement at the latest.
-    idle.send_query("select 1").await;
+    // An idle client is told at once, without asking.
     expect_goodbye(&mut idle, POOL_REMOVED).await;
     assert_eq!(try_login(&proxy, &gone).await.err().unwrap(), "28P01");
     ask(&mut busy, "insert into t (n) values (-1)").await;
@@ -338,7 +341,8 @@ async fn invalid_reload_changes_nothing() {
     }
 }
 
-/// What a reader finds while someone writes the file in place: nothing, or its first part.
+/// What a reader finds while someone writes the file in place: nothing, or its first part. A reload can never take away
+/// every pool, whatever is left of the file.
 #[tokio::test]
 async fn half_written_file_changes_nothing() {
     let Some(env) = env().await else { return };
@@ -347,7 +351,15 @@ async fn half_written_file_changes_nothing() {
     let mut c = login(&proxy, &b).await;
     let whole = std::fs::read_to_string(proxy.config_path()).unwrap();
 
-    for (part, reason) in [("", "empty"), (&whole[..whole.len() - 15], "syntax")] {
+    let node = &whole[..whole.find("\n[upstreams").unwrap()];
+    let no_pools = &whole[..whole.find("\n[[pools").unwrap()];
+    for (part, reason) in [
+        ("", "no_pools"),
+        ("# Pools of the shop\n", "no_pools"),
+        (node, "no_pools"),
+        (no_pools, "no_pools"),
+        (&whole[..whole.len() - 15], "syntax"),
+    ] {
         std::fs::write(proxy.config_path(), part).unwrap();
         let line = hangup(&proxy).await;
         let reason = format!("\"reason\":\"{reason}\"");
@@ -358,6 +370,194 @@ async fn half_written_file_changes_nothing() {
     }
     std::fs::write(proxy.config_path(), &whole).unwrap();
     loaded(&hangup(&proxy).await, 2);
+}
+
+/// The CA is only used when a connection is opened, so nothing but the check at the reload keeps a bad one out.
+#[tokio::test]
+async fn broken_ca_file_changes_nothing() {
+    let Some(env) = env().await else { return };
+    let Some(tls) = test_pg_tls() else {
+        println!("skipped: ARCO_TEST_PG_TLS is not set");
+        return;
+    };
+    let name = "rl_ca";
+    let a = Tenant {
+        name: name.into(),
+        pw: create_tenant(&tls, name).await,
+        size: 2,
+        upstream: "main",
+    };
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.test-certs/ca.crt");
+    let whole = std::fs::read(ca).expect("scripts/test-pg.sh up makes it");
+    let dir = TempDir::new("arco-proxy-ca");
+    let file = dir.path().join("ca.crt");
+    std::fs::write(&file, &whole).unwrap();
+    let toml = env
+        .toml("", &[&a])
+        .replace(&env.pg.host, &tls.host)
+        .replace(
+            "tls = \"disable\"",
+            &format!("ca_file = \"{}\"", file.display()),
+        );
+    let proxy = spawn_proxy(Path::new(BIN), &toml).await;
+    let mut c = login(&proxy, &a).await;
+    let pid = ask(&mut c, "select pg_backend_pid()").await;
+
+    let key = b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+    for broken in [&b""[..], b"not PEM", &whole[..whole.len() / 2], key] {
+        std::fs::write(&file, broken).unwrap();
+        let line = hangup(&proxy).await;
+        has(
+            &line,
+            &[
+                "\"event\":\"config_rejected\"",
+                "\"reason\":\"invalid_setting\"",
+                "\"field\":\"upstreams.main.ca_file\"",
+            ],
+        );
+        assert_eq!(ask(&mut c, "select pg_backend_pid()").await, pid);
+    }
+    // The proxy does not start with it either.
+    let mut refused = launch_proxy(Path::new(BIN), &toml, &[]);
+    assert!(refused.wait_exit(SOON).await);
+    assert_eq!(refused.exit_code(), Some(1));
+    let said = refused.stderr_lines().join("\n");
+    has(&said, &["upstreams.main.ca_file"]);
+
+    std::fs::write(&file, &whole).unwrap();
+    loaded(&hangup(&proxy).await, 2);
+}
+
+#[tokio::test]
+async fn empty_password_file_changes_nothing() {
+    let Some(env) = env().await else { return };
+    let a = env.tenant("empty_pw").await;
+    let dir = TempDir::new("arco-proxy-pw");
+    let file = dir.path().join("password");
+    std::fs::write(&file, &a.pw).unwrap();
+    let toml = env.toml("", &[&a]).replace(
+        &format!("value = \"{}\"", a.pw),
+        &format!("file = \"{}\"", file.display()),
+    );
+    let proxy = spawn_proxy(Path::new(BIN), &toml).await;
+    let mut c = login(&proxy, &a).await;
+    let pid = ask(&mut c, "select pg_backend_pid()").await;
+    for empty in ["", "\n"] {
+        std::fs::write(&file, empty).unwrap();
+        let line = hangup(&proxy).await;
+        has(
+            &line,
+            &[
+                "\"event\":\"config_rejected\"",
+                "\"reason\":\"password\"",
+                "\"field\":\"pools[0].password\"",
+            ],
+        );
+        assert_eq!(ask(&mut c, "select pg_backend_pid()").await, pid);
+        login(&proxy, &a).await;
+    }
+}
+
+/// A password written where the name of its variable or file belongs is shown nowhere.
+#[tokio::test]
+async fn a_misplaced_password_is_not_shown() {
+    let marker = "marker-hunter2";
+    let toml = |key: &str| {
+        format!(
+            "[upstreams.main]\nhost = \"127.0.0.1\"\nupstream_max = 1\n\n[[pools]]\nupstream = \"main\"\n\
+             database = \"d\"\nuser = \"u\"\npool_size = 1\npassword = {{ {key} = \"{marker}\" }}\n"
+        )
+    };
+    let proxy = spawn_proxy(Path::new(BIN), &toml("value")).await;
+    for key in ["env", "file"] {
+        let line = reload(&proxy, &toml(key)).await;
+        has(
+            &line,
+            &["config_rejected", "\"field\":\"pools[0].password\""],
+        );
+
+        let mut refused = launch_proxy(Path::new(BIN), &toml(key), &[]);
+        assert!(refused.wait_exit(SOON).await);
+        assert_eq!(refused.exit_code(), Some(1));
+        let said = refused.stderr_lines().join("\n");
+        has(&said, &["pools[0].password"]);
+        assert!(!said.contains(marker), "{said}");
+    }
+    let log = proxy.stdout_lines().join("\n");
+    assert!(!log.contains(marker), "{log}");
+}
+
+/// A named pipe in place of a password file: whoever reads it waits until something is written.
+struct Pipe {
+    dir: TempDir,
+}
+
+impl Pipe {
+    fn new() -> Self {
+        let dir = TempDir::new("arco-proxy-pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("password"))
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success());
+        Self { dir }
+    }
+
+    /// A configuration whose only pool has its password there.
+    fn toml(&self) -> String {
+        format!(
+            "[upstreams.main]\nhost = \"127.0.0.1\"\nupstream_max = 1\n\n[[pools]]\nupstream = \"main\"\n\
+             database = \"d\"\nuser = \"u\"\npool_size = 1\npassword = {{ file = \"{}\" }}\n",
+            self.dir.path().join("password").display()
+        )
+    }
+
+    /// Waits until the proxy is reading it. Until the returned file is written to and closed, it stays so.
+    async fn being_read(&self) -> std::fs::File {
+        let path = self.dir.path().join("password");
+        let open =
+            tokio::task::spawn_blocking(move || std::fs::OpenOptions::new().write(true).open(path));
+        let file = tokio::time::timeout(SOON, open).await;
+        file.expect("read in time").unwrap().unwrap()
+    }
+
+    /// Puts an ordinary file in its place. Who reads the pipe goes on doing so.
+    fn replace(&self) {
+        let new = self.dir.path().join("new");
+        std::fs::write(&new, "pw").unwrap();
+        std::fs::rename(new, self.dir.path().join("password")).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sighup_while_starting_is_ignored() {
+    let pipe = Pipe::new();
+    let mut proxy = launch_proxy(Path::new(BIN), &pipe.toml(), &[]);
+    let mut file = pipe.being_read().await;
+    proxy.signal("HUP");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!proxy.has_exited(), "SIGHUP ended the process");
+    pipe.replace();
+    std::io::Write::write_all(&mut file, b"pw").unwrap();
+    drop(file);
+    proxy.until_listening().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let log = proxy.stdout_lines();
+    let loads = log.iter().filter(|l| l.contains("\"config_")).count();
+    assert_eq!(loads, 1, "{log:#?}");
+    loaded(&hangup(&proxy).await, 2);
+}
+
+#[tokio::test]
+async fn sigterm_while_starting_exits_cleanly() {
+    for signal in ["TERM", "INT"] {
+        let pipe = Pipe::new();
+        let proxy = launch_proxy(Path::new(BIN), &pipe.toml(), &[]);
+        let _file = pipe.being_read().await;
+        proxy.signal(signal);
+        let last = exits(proxy, SOON).await;
+        has(&last, &["\"event\":\"shutdown\"", "\"cut\":0"]);
+    }
 }
 
 #[tokio::test]
@@ -618,7 +818,7 @@ async fn two_sighups_in_a_row_apply_the_last_file() {
     proxy.rewrite_config(&env.toml("", &[&a, &c]));
     proxy.signal("HUP");
     proxy
-        .expect_log_after(1, &["\"event\":\"pool_added\"", &c.name])
+        .expect_log_after(1, &["\"event\":\"pool_added\"", &c.name], RELOADED)
         .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     login(&proxy, &a).await;
@@ -753,4 +953,64 @@ async fn a_commit_is_answered_though_the_client_goes_on_sending() {
     assert_eq!(&reply[reply.len() - 2].payload[..], b"COMMIT\0");
     expect_goodbye(&mut busy, SHUTTING_DOWN).await;
     exits(proxy, SOON).await;
+}
+
+/// While the reload waits for a file, and while it derives the verifiers of many new pools.
+#[tokio::test]
+async fn sigterm_during_a_reload_drops_it() {
+    let Some(env) = env().await else { return };
+    let a = env.tenant("reloading").await;
+    let pipe = Pipe::new();
+    let from_pipe = pipe.toml();
+    let from_pipe = &from_pipe[from_pipe.find("[[pools]]").unwrap()..];
+    let many: Vec<Tenant> = (0..200)
+        .map(|i| Tenant {
+            name: format!("rl_none_{i}"),
+            ..a.clone()
+        })
+        .collect();
+    let mut tenants = vec![&a];
+    tenants.extend(&many);
+    for new in [
+        format!("{}{from_pipe}", env.toml("", &[&a])),
+        env.toml("", &tenants),
+    ] {
+        let proxy = env.proxy("", &[&a]).await;
+        let mut idle = login(&proxy, &a).await;
+        proxy.rewrite_config(&new);
+        proxy.signal("HUP");
+        let _file = if new.contains("file =") {
+            Some(pipe.being_read().await)
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            None
+        };
+        proxy.signal("TERM");
+        expect_goodbye(&mut idle, SHUTTING_DOWN).await;
+        let log = proxy.stdout_lines().join("\n");
+        assert!(!log.contains("pool_added"), "{log}");
+        assert!(!log.contains("\"generation\":2"), "{log}");
+        exits(proxy, SOON).await;
+    }
+}
+
+/// One in a transaction and one outside, neither of which reads what it asked for.
+#[tokio::test]
+async fn clients_that_stop_reading_do_not_hold_up_the_exit() {
+    let Some(env) = env().await else { return };
+    let a = env.tenant("unread").await;
+    let proxy = env.proxy("shutdown_grace = \"1s\"", &[&a]).await;
+    let mut frozen = [login(&proxy, &a).await, login(&proxy, &a).await];
+    ask(&mut frozen[0], "begin").await;
+    for c in &mut frozen {
+        c.send_query("select repeat('x', 1000) from generate_series(1, 100000)")
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let start = Instant::now();
+    proxy.signal("TERM");
+    let last = exits(proxy, SOON).await;
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    has(&last, &["\"event\":\"shutdown\"", "\"cut\":2"]);
 }

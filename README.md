@@ -200,10 +200,16 @@ applies what changed. No transaction is cut, and pools that did not change are n
 
 - A file that cannot be read or has any error in it changes nothing. The log says why (`config_rejected`), and the proxy
   goes on with the configuration it has.
-- **Replace the file by rename** (write a new file beside it, then `mv` it over the old one). A file that is written in
-  place can be read half-written. Nearly always that is an error and changes nothing, and an empty file is refused too;
-  but a file cut exactly between two sections can be valid, and the pools missing from it would be removed.
-- A new pool can be logged in to at once. The clients of a removed one get `57P01` when they are outside a transaction.
+- **Replace the file by rename** (write a new file beside it, then `mv` it over the old one); do not rewrite it in place.
+  A file written in place can be read half-written, and not every half is an error. These still parse, and are applied:
+  a file cut between two `[[pools]]` sections (the pools after the cut are removed), inside the last number
+  (`pool_size = 20` becomes 2), or before an optional key such as `upstream_database` (which then has its default). The
+  same goes for the password, certificate and CA files.
+- A configuration without any pool is refused, also at the start: an empty file, one cut after its first comment or after
+  `[node]`. So a reload never removes every pool. An empty password, and a `ca_file` that is not PEM or has no usable
+  certificate, are refused too.
+- A new pool can be logged in to at once. The clients of a removed one get `57P01`: at once if they are outside a
+  transaction, otherwise when it ends.
 - A new password is required of clients at once; there is no period in which the old one still works. Clients that are
   logged in stay so. Their next transactions run on server connections opened with the new password, so change it in
   PostgreSQL first. The same way, transactions that begin after a change of server run on the new one, and those that are
@@ -211,7 +217,8 @@ applies what changed. No transaction is cut, and pools that did not change are n
 - `node.listen`, `[node.tls]` (certificate and key), `admin.listen` and `http.listen` need a restart. A reload that
   changes them applies the rest, keeps the running values of these, and names them in `restart_required`, each time until
   the restart. Environment variables are those the process was started with.
-- Signals that arrive during a reload lead to one more after it, so the last content of the file wins.
+- Signals that arrive during a reload lead to one more after it, so the last content of the file wins. A `SIGHUP` before
+  the log says `listening` is ignored.
 
 ## Stopping
 
@@ -220,7 +227,7 @@ connection, get `57P01` at once; the others when their transaction ends. A login
 `startup_timeout`, and its client is told then. The process exits with code 0 when no client is left, or when
 `shutdown_grace` ends: whoever is still in a transaction then is cut, and PostgreSQL rolls the transaction back (what was
 running at that moment, a `COMMIT` included, may still complete there). A second signal ends the wait at once. `SIGHUP`
-is ignored meanwhile.
+is ignored meanwhile. While the proxy is still starting, `SIGTERM` or `SIGINT` ends it at once, also with code 0.
 
 A client that was told to go and does not close its connection (a suspended Lambda) is waited for up to 1 second, so that
 it does not lose the end of its last reply.
@@ -233,8 +240,8 @@ After the configuration is loaded, the proxy writes one JSON object per line to 
 {"ts":"2026-01-15T10:15:30.123Z","level":"warn","event":"login_failed","database":"app","user":"app","source":"10.0.0.7","reason":"wrong_password","count":1}
 ```
 
-Every line starts with `ts` (UTC), `level` and `event`; the event's fields follow. Errors before the logger starts (bad
-arguments, an unreadable or invalid configuration) are plain text on stderr, and the process exits with a failure.
+Every line starts with `ts` (UTC), `level` and `event`; the event's fields follow. Bad arguments and a
+configuration that cannot be loaded at the start are plain text on stderr, and the process exits with a failure.
 `ARCO_LOG` sets the level: `error`, `warn`, `info` (default) or `debug`. At `info` nothing is printed per query or per
 connection while there are no errors.
 
@@ -256,7 +263,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | Event | Level | Fields |
 |---|---|---|
 | `config_loaded` | info | `generation` (1 at the start, one more for each reload), `pools`, `upstreams`; for a reload, the numbers of pools `added`, `removed` and `changed`, and if there are any, the names of the settings in `restart_required` (they keep their old value until a restart) and `new_connections` (only server connections opened from now on have them) |
-| `config_rejected` | error | `reason` (`unreadable`, `empty`, `syntax`, `invalid_setting`, `password`, `duplicate_pool`, `unknown_upstream`, `pool_larger_than_upstream`, `zero_limit`, `too_small`, `admin_not_local`, `http_needs_password`, `internal`); when there is one, `field` (the setting), `database` and `user` (the pool), `line`, `kind` and `errno`. Never a value |
+| `config_rejected` | error | `reason` (`unreadable`, `no_pools`, `syntax`, `invalid_setting`, `password`, `duplicate_pool`, `unknown_upstream`, `pool_larger_than_upstream`, `zero_limit`, `too_small`, `admin_not_local`, `http_needs_password`, `internal`: a fault of the proxy, which goes on serving); when there is one, `field` (the setting), `database` and `user` (the pool), `line`, `kind` and `errno`. Never a value |
 | `listening` | info | `listen` |
 | `startup_failed` | error | `reason` (`runtime`, `listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen` |
 | `accept_failed` | error | `kind`, `errno`, `count` |
@@ -276,7 +283,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `pool_paused` | info | `database`, `user` |
 | `pool_resumed` | info | `database`, `user` |
 | `shutdown_started` | info | `clients`, `unauthenticated` |
-| `shutdown` | info | `cut` (logged-in clients that were cut because the grace time ran out or a second signal came). The last line of the log |
+| `shutdown` | info | `cut` (logged-in clients that were cut because the grace time ran out or a second signal came; not those that had left by themselves). The last line of the log |
 | `log_dropped` | warn | `count` |
 
 ## Running the tests
