@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "arco-bench"
+version = "0.1.0"
+dependencies = [
+ "arco-proxy-core",
+ "tokio",
+]
+
+[[package]]
 name = "arco-proxy"
 version = "0.1.0"
 dependencies = [

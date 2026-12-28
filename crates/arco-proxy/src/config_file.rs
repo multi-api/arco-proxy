@@ -462,6 +462,8 @@ fn describe_message(line: Option<usize>, msg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     fn no_env(_: &str) -> Option<String> {
@@ -920,5 +922,59 @@ pool_size = 20
             assert!(!format!("{e}").contains("hunter2"), "{e}");
             assert!(!format!("{e:?}").contains("hunter2"), "{e:?}");
         }
+    }
+
+    /// The configuration reference of the README has a row for every setting the loader reads, and no other; the
+    /// settings of the node are also those of `NodeConfig`.
+    #[test]
+    fn the_readme_lists_every_setting() {
+        let source = include_str!("config_file.rs");
+        // Of each section of the file, the structure that reads it.
+        let sections = [
+            ("node", "RawNode"),
+            ("node.tls", "RawClientTls"),
+            ("upstreams.<name>", "RawUpstream"),
+            ("pools", "RawPool"),
+            ("admin", "RawAdmin"),
+            ("http", "RawHttp"),
+        ];
+        let mut settings = BTreeSet::new();
+        for (section, structure) in sections {
+            let start = format!("struct {structure} {{\n");
+            let (_, body) = source.split_once(&start).expect("the structure");
+            let (body, _) = body.split_once("\n}").expect("its end");
+            let fields = body.lines().filter_map(|l| l.trim().split_once(':'));
+            for (field, _) in fields.filter(|(f, _)| !f.starts_with(['#', '/'])) {
+                settings.insert(format!("{section}.{field}"));
+            }
+        }
+        // `[node.tls]` is a section of its own, not a setting.
+        assert!(settings.remove("node.tls"));
+
+        // Every field of `NodeConfig`, `client_tls` aside, has the name of its setting.
+        let node = format!("{:?}", NodeConfig::default());
+        let (_, fields) = node.split_once('{').expect("the fields");
+        let fields = fields.split(", ").filter_map(|f| f.split_once(':'));
+        for field in fields
+            .map(|(name, _)| name.trim())
+            .filter(|f| *f != "client_tls")
+        {
+            assert!(
+                settings.contains(&format!("node.{field}")),
+                "node.{field} is not read from the file"
+            );
+        }
+
+        let readme = include_str!("../../../README.md");
+        let (_, table) = readme
+            .split_once("## Configuration reference")
+            .expect("the section");
+        let table = table.split("\n## ").next().unwrap_or_default();
+        let listed: BTreeSet<String> = table
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `")?.split_once("` |"))
+            .map(|(name, _)| name.to_string())
+            .collect();
+        assert_eq!(listed, settings, "left: the README; right: what is read");
     }
 }

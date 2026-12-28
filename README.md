@@ -5,9 +5,9 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
 
 ## Status
 
-**Pre-release.** Milestone 1 is done: the core proxy with configuration from a file. Milestone 2 is under way; reload,
-graceful shutdown, the admin console, metrics and a status page are there. Not there yet: AWS SSM Parameter Store as a configuration
-source, and Arco Cloud mode. Do not run it in production yet.
+**Pre-release. Do not run it in production yet**: see [Known gaps before production](#known-gaps-before-production).
+Milestone 1 (the core proxy) and Milestone 2 (timeouts and limits, logs, reload, the admin console, metrics and a status
+page) are built. Not there yet: AWS SSM Parameter Store as a configuration source, and Arco Cloud mode.
 
 ## What it is
 
@@ -60,107 +60,11 @@ The Rust test suites pass against PostgreSQL 14, 15, 16, 17 and 18 (on 14 one te
 `pg_stat_force_next_flush()`, which 14 lacks, skips); the isolation gate and the PDO suite run against PostgreSQL 16
 and 18.
 
-## Things you must know
+## Quick start
 
-- **Client authentication is SCRAM-SHA-256 only.** No MD5, no `trust`. Toward PostgreSQL the proxy answers
-  SCRAM-SHA-256 or MD5 with the password from its configuration, and accepts a server that asks for no password
-  (`trust`); it refuses a server that asks for a cleartext password.
-- **TLS toward PostgreSQL verifies the certificate and the host name by default** (`tls = "verify-full"`), against the
-  Amazon RDS CA bundle embedded in the binary plus an optional `ca_file`, **not** against the public CAs of the
-  operating system. Other options: `tls = "require"` (encrypted, not verified) and `tls = "disable"`.
-- **TLS toward clients** is off unless `[node.tls]` gives a certificate and key; with `required = true` a client
-  whose connection is not TLS is refused with `28000` before authentication.
-- **Prepared statements are shared.** A named statement a client prepares (protocol `Parse`) is kept per client and
-  prepared on server connections under a name the proxy chooses (`ARCO_` and 16 hex digits), shared by all clients
-  of the same (database, user) pool that prepare the same text with the same `search_path`. A client must not use
-  statement names of the form `ARCO_...` in SQL. SQL-level `PREPARE` and `EXECUTE` sent as queries are not tracked:
-  they run on whatever server connection the transaction gets.
-- **After a schema change, a statement prepared before it is prepared again where that is safe.** When, for example, a
-  migration adds a column to a table a prepared statement reads, PostgreSQL refuses the old statement with `0A000`
-  (`cached plan must not change result type`). The proxy prepares it again and repeats the batch once, so the client
-  sees no error, if the batch started outside a transaction and ends with `Sync`, asks for the statement's description
-  by the name it runs it under before it executes anything (as PDO does each time), does not choose a result format for
-  each column, and nothing of it has run or reached the client. Otherwise the error is reported, once per server
-  connection: the proxy closes that connection when its transaction ends, but a retry can still land on another one
-  that holds the old statement. Applications should retry the transaction.
-
-  Repeating a batch has two visible effects. Its `Bind` evaluates the parameter input twice, so a domain check or type
-  input function with side effects that a rollback does not undo (a sequence, a session advisory lock) runs twice. And
-  a cancel request that arrives between the two sends is lost.
-- **`DEALLOCATE name` and `DEALLOCATE ALL`** sent as a query are answered by the proxy and only remove the client's
-  own statements; so is a protocol `Close`. Within a transaction, `DEALLOCATE ALL`, and a name the client did not
-  prepare by the protocol, go to the server, so SQL-level `PREPARE`, `EXECUTE` and `DEALLOCATE` work there.
-  `DISCARD ALL` is forwarded and clears the client's statements too.
-- **Session settings.** The proxy tracks, per client, its startup parameters and each session-level `SET` it can read
-  (`SET [SESSION] name = value`, `SET name TO value`, `SET TIME ZONE`, `SET NAMES`,
-  `SET SESSION CHARACTERISTICS AS TRANSACTION ...`), whether sent as a query or prepared and executed, and applies
-  them on every server connection the client gets. A `SET` inside a transaction counts only if the transaction
-  commits; `SET LOCAL` is not tracked. `RESET name` and `RESET ALL` are tracked.
-- **A `SET` the proxy cannot read** (a value bound as a parameter, several statements in one query, a comment, a
-  dollar quote or non-ASCII text in it) runs, but the server connection is reset after that transaction, so the
-  client loses the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and
-  changed settings.
-- **`set_config()`, and settings changed inside functions, are detected only for the parameters PostgreSQL reports to
-  clients** (`TimeZone`, `DateStyle`, `client_encoding`, `application_name` and a few more; `search_path` from PostgreSQL
-  18). The server connection is then reset after that transaction, so the client loses the setting after it and nobody
-  else gets it. Any other value set that way can stay on the server connection and be seen by the next client of the
-  same pool (never by another pool).
-- **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user). A login with
-  the right password never uses up that budget, but while a (source address, database, user) is at its limit, every
-  login for it is refused with `53300`, including one with the right password. So a single stale deployment that
-  still uses an old password, behind the same source address (for example the same NAT), can lock out correct logins
-  for that database user until it stops.
-- **Laravel sends `client_encoding` when it connects**, so each of its logins briefly takes a server connection from
-  the pool. When the pool stays saturated for `query_wait_timeout`, the login fails with `53300`.
-- **Messages larger than 64 MiB** are refused in either direction: a client that sends one is disconnected, and a
-  server connection that sends one is closed (the client gets `08006`).
-- **A pooled server connection that died while idle costs no client an error**: it is noticed before it is used, and
-  another one is taken or opened. There is no retry when a connection dies later, while a client holds it: that
-  client gets `08006` and is disconnected; it must reconnect.
-- **`query_wait_timeout` bounds the whole wait for a server connection**, including opening a new one. A client
-  waiting for an Aurora cluster to resume from 0 ACU needs a `query_wait_timeout` long enough for that
-  (`connect_timeout`, default 120 s, bounds the opening itself). The wait the proxy measures is this same one, and an
-  opening given up when it ends counts as a failed connect too.
-- **Pausing a pool** (`PAUSE` in the [admin console](#admin-console)) makes its queries wait, for at most `query_wait_timeout`, and is complete when no server connection of that (database, user) is
-  open, including those of a pool that was removed and added again. Clients can still log in, also after a change of the
-  password, with two exceptions: a client that sends startup parameters (Laravel does), and any client while the pool
-  knows nothing of the server it points at, because it has not connected since the proxy started, since the pool was
-  added or since it was pointed there. These logins need a server connection: they wait, and get `53300` at
-  `query_wait_timeout`.
-- **Pointing a pool at another server** (host, port, TLS mode or database) is safe for clients that log in afterwards:
-  they are told the parameters (`server_version`, `client_encoding`, `standard_conforming_strings` and the like) of the
-  new server, never those of the previous one. A client that was already logged in is sent the values that differ ahead
-  of the first reply from the new server, which is after it wrote its first statement for it; a parameter that only the
-  old server reported is not retracted. So if the new server has another `standard_conforming_strings`, encoding or
-  version, a statement can be read differently from how the client meant it: making sure the two agree, or that clients
-  reconnect, is up to you.
-- **`in_hot_standby` follows a promotion**: once a server connection of the pool has reported it, the next logins are
-  told. Other defaults changed on a running server (`ALTER SYSTEM`, `ALTER DATABASE`) are told to logins once the pool
-  has opened a new server connection. While a pool has no client that runs anything, nothing is learned: if a server is
-  replaced behind the same host name, clients that decide at login (`target_session_attrs`) see the old values until
-  some client of the pool has run a statement.
-- **Cancel requests** reach the server connection the client holds at that moment, and nothing at any other time. At
-  most 16 are on their way to servers at once, and at most `cancel_permits_per_pool` (default 4) for one pool;
-  further ones are dropped.
-
-## Unsupported session features
-
-Transaction pooling shares server connections between clients of the same pool, so state that must survive a
-transaction does not work:
-
-- `LISTEN` / `NOTIFY` listeners
-- session-level advisory locks (`pg_advisory_lock`; transaction-level ones work)
-- `WITH HOLD` cursors
-- temporary tables kept across transactions
-- `SET SESSION AUTHORIZATION` and `SET ROLE` across transactions
-- SQL-level `PREPARE` / `EXECUTE` across transactions
-- the unnamed prepared statement across transactions: a `Bind` without a `Parse` since the last transaction may find that
-  of another client of the pool (drivers send both together)
-
-The proxy does not try to detect all of these. Whatever such state is left behind can only ever be seen by clients
-of the same (database, user) pool.
-
-## Configuration
+Build the binary (everything runs in Docker; `scripts/dev` uses a Rust toolchain image, and the binary it makes is a
+Linux one, in the Docker volume `arco-proxy-target` as `release/arco-proxy`), or with Rust 1.95 or later on the machine
+`cargo build --release -p arco-proxy`.
 
 A minimal configuration file:
 
@@ -182,24 +86,181 @@ pool_size = 10
 ```
 
 Run it with `arco-proxy --config arco-proxy.toml`. Clients connect to port 6432 with database `shop`, user `shop` and
-the same password. The pool's password comes from `{ env = "NAME" }`, `{ file = "/path" }` or `{ value = "..." }`.
+the same password. TLS toward clients is off until `[node.tls]` gives a certificate and key; on a network you do not
+trust, configure it.
 
-Optional settings: in `[node]`, `max_clients` (5000), `query_wait_timeout` ("30s"), `server_idle_timeout` ("60s"),
-`server_lifetime` ("1h"), `connect_timeout` ("120s"), `prepared_cache_size` (200 statements per server connection),
-`client_write_timeout` ("30s"), `shutdown_grace` ("30s") and `[node.tls]` with `cert_file`, `key_file` and `required`; per upstream, `tls` and
-`ca_file`; per pool, `upstream_database` when the database has another name on the server. Durations are written like
-`"500ms"`, `"30s"`, `"5m"` or `"1h"`. A configuration with an error is refused as a whole, and error messages never
-show a password.
+## Configuration reference
 
-`client_write_timeout` is the time a client that holds a server connection gets to accept each chunk of up to 64 KiB
-of its result; a client that takes longer is disconnected. At the default, a client that reads a large result more
-slowly than a few tens of kilobytes per second can be cut. Raise the setting if you have such clients.
+One TOML file. A pool's password, and `admin.password` and `http.password`, are each written as one of
+`{ env = "NAME" }`, `{ file = "/path" }` (trailing line ends are dropped) or `{ value = "..." }`; an empty one is
+refused. Durations are a whole number with `ms`, `s`, `m` or `h` (`"500ms"`, `"5m"`), sizes a whole number with `MiB`
+or `GiB`. A configuration with an error is refused as a whole.
 
-`prepared_cache_size` is fixed for a server connection when it is opened: when the configuration changes at run time, the
-new value holds for connections opened from then on, and an open one keeps the old value until it closes
-(`server_lifetime` at the latest).
+The last column says what a reload does with a changed value: **yes**, it is in force at once; **restart**, the running
+value stays until the process is restarted; **new connections**, only server connections opened from then on have it.
 
-## Changing the configuration while it runs
+| Setting | Default | Unit, values and limits | Reload |
+|---|---|---|---|
+| `node.listen` | `0.0.0.0:5432` | address and port for clients | restart |
+| `node.max_clients` | `5000` | logged-in clients, at least 1 | yes |
+| `node.query_wait_timeout` | `30s` | longest wait for a server connection, at least 100 ms | yes |
+| `node.server_idle_timeout` | `60s` | an unused server connection is closed after it, at least 1 s | yes |
+| `node.server_lifetime` | `1h` | a server connection older than this is closed when it is not in use, at least 10 s | yes |
+| `node.connect_timeout` | `120s` | longest time to open and log in a server connection, at least 1 s | yes |
+| `node.prepared_cache_size` | `200` | prepared statements kept per server connection, at least 1 | new connections |
+| `node.client_write_timeout` | `30s` | see [Timeouts](#timeouts-and-what-a-client-sees), at least 1 s | yes |
+| `node.idle_in_transaction_timeout` | `60s` | at least 1 s; `0` turns it off | yes |
+| `node.client_idle_timeout` | `30m` | at least 10 s; `0` turns it off | yes |
+| `node.startup_timeout` | `10s` | from accept to the end of authentication, at least 1 s | yes |
+| `node.max_unauthenticated` | `2000` | connections that have not finished authentication, at least 1 | yes |
+| `node.shutdown_grace` | `30s` | time running transactions get at shutdown; may be 0 | yes |
+| `node.memory_limit` | `256MiB` | client data the proxy holds, at least `64MiB` | yes |
+| `node.cancel_permits_per_pool` | `4` | cancel requests on their way to servers for one pool, at least 1 | yes |
+| `node.tls.cert_file` | none | PEM certificate chain for clients; `[node.tls]` needs it and `key_file` | restart |
+| `node.tls.key_file` | none | PEM private key | restart |
+| `node.tls.required` | `false` | refuse clients without TLS | yes (restart if the certificate or key changes with it) |
+| `upstreams.<name>.host` | required | host name of the PostgreSQL | yes |
+| `upstreams.<name>.port` | `5432` | | yes |
+| `upstreams.<name>.upstream_max` | required | server connections of all pools of the upstream, at least 1 | yes |
+| `upstreams.<name>.tls` | `verify-full` | `verify-full`, `require` or `disable` | yes |
+| `upstreams.<name>.ca_file` | none | PEM certificates trusted beside the Amazon RDS ones; only with `verify-full` | yes |
+| `pools.upstream` | required | the name of an upstream | yes |
+| `pools.database` | required | the database clients ask for | yes (another name is another pool) |
+| `pools.upstream_database` | `database` | the database on the server | yes |
+| `pools.user` | required | the role, toward clients and server | yes (another name is another pool) |
+| `pools.password` | required | the role's password | yes |
+| `pools.pool_size` | required | server connections of the pool, from 1 to `upstream_max` | yes |
+| `admin.listen` | required in `[admin]` | `unix:/absolute/path` or a loopback address; without `[admin]` there is no console | restart |
+| `admin.password` | none | required when `listen` is an address | yes (restart if `listen` changes with it) |
+| `http.listen` | required in `[http]` | address and port; without `[http]` there is no HTTP listener | restart |
+| `http.password` | none | required when `listen` is not loopback | yes (restart if `listen` changes with it) |
+| `http.status_page` | `true` | serve the page at `/` | yes (restart if `listen` changes with it) |
+
+Adding or removing a whole `[admin]`, `[http]` or `[node.tls]` section needs a restart. `ARCO_LOG` in the environment
+sets the level of the log.
+
+## Authentication and TLS
+
+- **Client authentication is SCRAM-SHA-256 only.** No MD5, no `trust`. Toward PostgreSQL the proxy answers
+  SCRAM-SHA-256 or MD5 with the password from its configuration, and accepts a server that asks for no password
+  (`trust`); it refuses a server that asks for a cleartext password.
+- A server may ask for up to 10,000,000 SCRAM iterations. The proxy derives the key anew for every server connection it
+  opens, off the threads that serve clients; at high counts that is seconds of CPU per connection.
+- **TLS toward PostgreSQL verifies the certificate and the host name by default** (`tls = "verify-full"`), against the
+  Amazon RDS CA bundle embedded in the binary plus an optional `ca_file`, **not** against the public CAs of the
+  operating system. Other options: `tls = "require"` (encrypted, not verified) and `tls = "disable"`.
+- **TLS toward clients** is off unless `[node.tls]` gives a certificate and key; with `required = true` a client whose
+  connection is not TLS is refused with `28000` before authentication.
+
+## Pools and limits
+
+- There is one pool per (database, user) pair, and two pools of one pair are refused. A server connection is opened for
+  one pool and never serves another.
+- `pool_size` limits the server connections of a pool, `upstream_max` those of all pools of one upstream. When the
+  upstream's budget is used up, a pool is owed `upstream_max` divided by the number of pools that hold a connection or
+  wait for one: a unit is taken only from a pool that holds more than that. An idle connection keeps its pool's claim
+  until `server_idle_timeout`, so a busy pool already at its share waits rather than take another pool's idle
+  connection.
+- A client that finds no free server connection waits, in order of arrival, for at most `query_wait_timeout`, and then
+  gets `53300`. A full pool never closes or bans itself.
+- **`query_wait_timeout` bounds the whole wait**, the opening of a new connection included. A client waiting for an
+  Aurora cluster to resume from 0 ACU needs a `query_wait_timeout` long enough for that; `connect_timeout` bounds the
+  opening itself.
+- At most 16 cancel requests are on their way to servers at once, and at most `cancel_permits_per_pool` for one pool;
+  further ones are dropped. A cancel request reaches the server connection the client holds at that moment, and nothing
+  at any other time.
+- `memory_limit` is one budget for all pools: the extended-protocol batches not yet sent and the stored prepared
+  statements. A batch that does not fit gets `53200`, so the large data of one tenant can make another get it. It is not
+  a ceiling on the process's memory: a message being read, replies on their way and TLS buffers are outside it.
+- Each client may keep at most 10,000 named statements and 64 MiB of statement text.
+- A message larger than 64 MiB is refused in either direction.
+- **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user); an IPv6 source
+  counts as its /64. A login with the right password never uses up that budget, but while a key is at its limit every
+  login for it is refused with `53300`, the right password included. So one stale deployment with an old password behind
+  the same source address (the same NAT) can lock out correct logins for that database user until it stops. A login that
+  is cut after the server's first SCRAM message, by `startup_timeout` or a lost connection, counts as a failed one.
+- **Laravel sends `client_encoding` when it connects**, so each of its logins briefly takes a server connection from the
+  pool. When the pool stays saturated for `query_wait_timeout`, the login fails with `53300`.
+
+## Timeouts and what a client sees
+
+| Setting | What it bounds | When it runs out |
+|---|---|---|
+| `query_wait_timeout` | the wait for a server connection | `ERROR 53300`; the session goes on. At login, `FATAL 53300` |
+| `client_write_timeout` | the time a client that holds a server connection gets to accept each chunk of up to 64 KiB of its result | the connection is closed without a message, and the server connection with it |
+| `idle_in_transaction_timeout` | silence of a client that holds a server connection, a `COPY ... FROM STDIN` included | `FATAL 25P03`. With `0`, a silent client keeps its server connection for as long as its socket lasts |
+| `client_idle_timeout` | silence of a client that holds no server connection, and its not reading what it is sent | `FATAL 57P05`; closed without a message if it does not read |
+| `startup_timeout` | accept to the end of authentication | the connection is closed |
+| `connect_timeout` | opening a server connection | `FATAL 08006` |
+
+**The write timeout and slow readers.** Because of the way Linux wakes a writer whose send buffer is full, a client that
+reads a large result more slowly than about 40 KB/s can be cut at the default, although it never stopped. Raise the
+setting if you have such clients, over a VPN for example.
+
+**Why there is no TCP keep-alive toward clients.** A suspended Lambda sandbox cannot answer probes, so keep-alive would
+close exactly the connections the proxy exists to hold. Dead clients are removed by the timeouts above:
+`idle_in_transaction_timeout` frees a server connection that a frozen client holds, and `client_idle_timeout` (30 minutes,
+longer than a sandbox is usually kept) closes connections of clients that are gone. Toward servers the proxy does use
+keep-alive (30 s idle, 10 s apart, 3 probes) and, on Linux, a user timeout of 60 s.
+
+**A connection to PostgreSQL that died while idle** costs no client an error: it is found before it is used and another
+is taken or opened. A dead idle connection is found then and not earlier. There is no retry when a connection is lost
+while a client holds it: that client gets `08006` and is disconnected.
+
+Errors the proxy itself sends (PostgreSQL's own errors are passed on unchanged, a cancelled query's `57014` among them):
+
+| SQLSTATE | When |
+|---|---|
+| `08006` | a server connection could not be opened (the server is down, refuses the pool's password, or its certificate fails), or was lost while in use. The connection is closed |
+| `08P01` | a message that is not valid, or larger than 64 MiB, from the client. The connection is closed |
+| `0A000` | the function call protocol; `COPY BOTH`; a `replication` startup parameter that asks for replication; an `options` parameter other than `-c name=value` and `--name=value`; a startup parameter that cannot be replayed |
+| `25P02` | a command that the proxy answers itself, in a failed transaction |
+| `26000` | a statement the client did not prepare, such as `DEALLOCATE` of an unknown name outside a transaction |
+| `28000` | TLS is required and the client does not use it |
+| `28P01` | wrong password, or no pool for this database and user (the two look the same) |
+| `42939` | SQL that prepares or deallocates a name of the proxy's form `ARCO_...` |
+| `42P05` | a `Parse` with a name the client already has |
+| `53200` | `memory_limit` is reached |
+| `53300` | `max_clients`; too many failed logins; no server connection within `query_wait_timeout` |
+| `53400` | too many named statements, or too much statement text, for one client |
+| `54000` | an extended-protocol batch of more than 64 MiB before `Sync` or `Flush` |
+| `57P01` | the proxy is shutting down, or the client's pool was removed |
+| any | a startup parameter the server rejects: the server's SQLSTATE, `could not apply session parameters` |
+
+A connection over `max_unauthenticated` is closed at once, without a message.
+
+## Prepared statements and session settings
+
+- **Prepared statements are shared.** A named statement a client prepares (protocol `Parse`) is kept per client and
+  prepared on server connections under a name the proxy chooses (`ARCO_` and 16 hex digits), shared by all clients of the
+  same (database, user) pool that prepare the same text with the same `search_path`. A client must not use statement
+  names of the form `ARCO_...` in SQL. SQL-level `PREPARE` and `EXECUTE` sent as queries are not tracked: they run on
+  whatever server connection the transaction gets.
+- **After a schema change, a statement prepared before it is prepared again where that is safe.** When, for example, a
+  migration adds a column to a table a prepared statement reads, PostgreSQL refuses the old statement with `0A000`
+  (`cached plan must not change result type`). The proxy prepares it again and repeats the batch once, so the client
+  sees no error, if the batch started outside a transaction and ends with `Sync`, asks for the statement's description
+  by the name it runs it under before it executes anything (as PDO does each time), does not choose a result format for
+  each column, and nothing of it has run or reached the client. Otherwise the error is reported: the proxy closes that
+  server connection when its transaction ends, but a retry can land on another one that holds the old statement, and
+  after another client has had it prepared again a client that does not ask for the description may meet the error more
+  than once. Applications should retry the transaction.
+
+  Repeating a batch has two visible effects. Its `Bind` evaluates the parameter input twice, so a domain check or type
+  input function with side effects that a rollback does not undo (a sequence, a session advisory lock) runs twice. And
+  a cancel request that arrives between the two sends is lost.
+- **`DEALLOCATE name` and `DEALLOCATE ALL`** sent as a query are answered by the proxy and only remove the client's
+  own statements; so is a protocol `Close`. Within a transaction, `DEALLOCATE ALL`, and a name the client did not
+  prepare by the protocol, go to the server, so SQL-level `PREPARE`, `EXECUTE` and `DEALLOCATE` work there.
+  `DISCARD ALL` is forwarded and clears the client's statements too.
+- **Session settings.** The proxy tracks, per client, its startup parameters and each session-level `SET` it can read
+  (`SET [SESSION] name = value`, `SET name TO value`, `SET TIME ZONE`, `SET NAMES`,
+  `SET SESSION CHARACTERISTICS AS TRANSACTION ...`), whether sent as a query or prepared and executed, and applies
+  them on every server connection the client gets. A `SET` inside a transaction counts only if the transaction
+  commits; `SET LOCAL` is not tracked. `RESET name` and `RESET ALL` are tracked.
+- What it cannot follow is listed under [What is not detected or supported](#what-is-not-detected-or-supported).
+
+## Reload
 
 On `SIGHUP`, or `RELOAD` in the [admin console](#admin-console), the proxy reads its configuration file again, with the password, certificate and CA files it names, and
 applies what changed. No transaction is cut, and pools that did not change are not touched.
@@ -227,6 +288,24 @@ applies what changed. No transaction is cut, and pools that did not change are n
   `RELOAD`, then name `admin.password`, `http.password` or `http.status_page` as well. Environment variables are those the process was started with.
 - Signals that arrive during a reload lead to one more after it, so the last content of the file wins. A `SIGHUP` before
   the log says `listening` is ignored.
+- **Pausing a pool** (`PAUSE` in the [admin console](#admin-console)) makes its queries wait, for at most
+  `query_wait_timeout`, and is complete when no server connection of that (database, user) is open, including those of a
+  pool that was removed and added again. Clients can still log in, also after a change of the password, with two
+  exceptions: a client that sends startup parameters (Laravel does), and any client while the pool knows nothing of the
+  server it points at, because it has not connected since the proxy started, since the pool was added or since it was
+  pointed there. These logins need a server connection: they wait, and get `53300` at `query_wait_timeout`.
+- **Pointing a pool at another server** (host, port, TLS mode or database) is safe for clients that log in afterwards:
+  they are told the parameters (`server_version`, `client_encoding`, `standard_conforming_strings` and the like) of the
+  new server, never those of the previous one. A client that was already logged in is sent the values that differ ahead
+  of the first reply from the new server, which is after it wrote its first statement for it; a parameter that only the
+  old server reported is not retracted. So if the new server has another `standard_conforming_strings`, encoding or
+  version, a statement can be read differently from how the client meant it: making sure the two agree, or that clients
+  reconnect, is up to you.
+- **`in_hot_standby` follows a promotion**: once a server connection of the pool has reported it, the next logins are
+  told. Other defaults changed on a running server (`ALTER SYSTEM`, `ALTER DATABASE`) are told to logins once the pool
+  has opened a new server connection. While a pool has no client that runs anything, nothing is learned: if a server is
+  replaced behind the same host name, clients that decide at login (`target_session_attrs`) see the old values until
+  some client of the pool has run a statement.
 
 ## Admin console
 
@@ -293,7 +372,7 @@ The columns of `SHOW STATS`:
 
 The columns of the other kind are null. The console's own connections are in none of these numbers.
 
-## Health, metrics and status page
+## HTTP endpoint and status page
 
 An HTTP listener that only shows things: nothing that can be requested changes anything. It is off unless configured:
 
@@ -311,6 +390,12 @@ status_page = true                           # the default; false leaves /status
 | `/status` | The same numbers as JSON, with a row for each client and each server connection: `time`, `node`, `pools`, `clients`, `servers`. At most 5,000 rows of each of the last two; `clients_total` and `servers_total` say how many there are |
 | `/` | A page that shows `/status` and refreshes it every 5 seconds. It loads nothing from anywhere else |
 
+**Reaching the page over a private network.** Bind `listen` to the machine's private address, or to its address in a
+Tailscale network, set `http.password`, and open the port only to the machines that look at it. Never bind it to a
+public address, and never publish the port on the internet. Behind any reverse proxy set a password even if the listener
+is on loopback: a reverse proxy that rewrites `Host` to the address it connects to makes every request look like a local
+one, which defeats the check on `Host` described below.
+
 - The user is always `arco`, with HTTP Basic authentication. A reload can change the password and `status_page`; `listen` needs a
   restart. **There is no TLS**: the password and what is shown can be read on the way, so listen on loopback or on a network that
   encrypts, such as Tailscale, and never on a public address.
@@ -320,8 +405,7 @@ status_page = true                           # the default; false leaves /status
   from both. A request with an `Origin` that is not the listener's own address gets `403`. And as long as no password is set, so does
   one whose `Host` is missing or is anything but an IP address or `localhost`, with or without a port: a site can make its own name
   lead to 127.0.0.1, and then the browser takes the listener for a part of that site and sends no `Origin`. With a password `Host` is
-  not looked at, since a browser does not send the password to such a name. So **a listener reached by a name, through a reverse
-  proxy for example, needs a password**.
+  not looked at, since a browser does not send the password to such a name. So a listener reached by a name needs a password.
 - 10 wrong passwords in a minute from one address (an IPv6 one counts as its /64) get `429` for whatever comes from it, the right
   password included, until the minute is over. This is apart from the logins of clients and from `/healthz`. The address is that
   of the connection: behind a reverse proxy everyone has the same one, so the wrong guesses of one person lock out all users and a
@@ -344,6 +428,8 @@ scrape_configs:
     basic_auth: { username: arco, password_file: /etc/prometheus/arco-proxy-password }
     static_configs: [{ targets: ["100.64.0.7:9187"] }]
 ```
+
+## Metrics
 
 Metrics of the node, without labels unless given. Those that end in `_total` are counters from the start of the process; the others
 are gauges.
@@ -389,7 +475,7 @@ Metrics of each pool, with the labels `database`, `user` and `upstream`:
 There is one set of these for each configured pool, and for a removed one as long as it has clients: what clients send never
 makes a new one.
 
-## Stopping
+## Shutdown
 
 On `SIGTERM` or `SIGINT` the proxy stops listening, except that `/healthz` answers `503` until the end. Clients outside a transaction, also those waiting for a server
 connection, get `57P01` at once; the others when their transaction ends. A login in progress may finish, within
@@ -420,7 +506,9 @@ is there to tell those apart.
 No password, key, statement text or parameter value is logged at any level. Fields are configured names, database and
 user names sent by clients (cut to 63 bytes and escaped), peer addresses, SQLSTATE codes, counts and words fixed in the
 code. The one piece of server text is `message` in `server_connect_failed`, when the server refuses the pool's
-credentials (class 28).
+credentials (class 28). One thing in a configuration is repeated back in the message of a refused reload (standard error
+at the start, and `config_error` in the console and `/status`): the name a pool gives in `upstream` when there is no
+such upstream. Do not put a secret there.
 
 Events that can repeat quickly are rate limited: one line per window, with `count` saying how many occurrences it
 stands for. The window is 1 second, and 10 seconds for failed logins per (database, user, source). Counts held back are
@@ -458,6 +546,55 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `shutdown_started` | info | `clients`, `unauthenticated` |
 | `shutdown` | info | `cut` (logged-in clients that were cut because the grace time ran out or a second signal came; not those that had left by themselves). The last line of the log |
 | `log_dropped` | warn | `count` |
+
+## Operating system limits
+
+Every client, server connection and listener is a file descriptor. The most the proxy opens is about
+
+```
+max_clients + max_unauthenticated + the sum of upstream_max
+  + 16 (cancel requests)
+  + 36 if [http] is set, + 16 if [admin] is set
+  + 3 listeners and a few dozen for the runtime and files
+```
+
+With the defaults that is a little over 7,000 plus the sum of `upstream_max`, while a process usually starts with a
+limit of 1,024. Set it, for example `LimitNOFILE=16384` in the systemd unit or `--ulimit nofile=16384:16384` for a
+container. When the limit is reached, `accept_failed` is logged.
+
+## What is not detected or supported
+
+Transaction pooling shares server connections between clients of the same pool, so state that must survive a
+transaction does not work. The proxy does not try to detect all of it; whatever is left behind can only ever be seen by
+clients of the same (database, user) pool.
+
+- `LISTEN` / `NOTIFY`
+- session-level advisory locks (`pg_advisory_lock`; transaction-level ones work)
+- `WITH HOLD` cursors, and temporary tables kept across transactions
+- `SET SESSION AUTHORIZATION` and `SET ROLE` across transactions
+- SQL-level `PREPARE` / `EXECUTE` across transactions, and `DEALLOCATE` outside a transaction of a name made by SQL
+  `PREPARE` (the proxy answers it `26000`)
+- the unnamed prepared statement across transactions: a `Bind` without a `Parse` since the last transaction may find
+  that of another client of the pool (drivers send both together)
+- replication connections (refused at login)
+- **a `SET` the proxy cannot read** (a value bound as a parameter, several statements in one query, a comment, a dollar
+  quote or non-ASCII text in it) runs, but the server connection is reset after that transaction, so the client loses
+  the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and changed settings
+- **`set_config()`, and settings changed inside functions, are detected only for the parameters PostgreSQL reports to
+  clients** (`TimeZone`, `DateStyle`, `client_encoding`, `application_name` and a few more; `search_path` from
+  PostgreSQL 18). The server connection is then reset after that transaction, so the client loses the setting after it
+  and nobody else gets it. **A value of any other parameter set that way stays on the server connection and can be seen
+  by the next clients of the same pool** (never of another pool). **A known defect**: the same happens to a reported
+  parameter if the same transaction also has a `SET` or `RESET` of it, or `RESET ALL`.
+
+## Known gaps before production
+
+- The performance targets have not been measured on real hardware. The harness is in [`bench/`](bench/README.md).
+- The CI workflow has never run.
+- The defect about `set_config()` above.
+- A password change has no grace period: the old password stops working at the reload.
+- The configuration comes only from a file.
+- [SECURITY.md](SECURITY.md) has no contact for reports yet.
 
 ## Running the tests
 

@@ -1,0 +1,19 @@
+[package]
+name = "arco-bench"
+description = "The clients of the benchmark harness in bench/ (not published)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "arco-bench"
+path = "../../bench/burst.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+arco-proxy-core = { path = "../arco-proxy-core" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
