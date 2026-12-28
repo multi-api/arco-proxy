@@ -14,8 +14,10 @@ const ITERATIONS: u32 = 4096;
 const MAX_ITERATIONS: u32 = 10_000_000;
 const SALT_LEN: usize = 16;
 const NONCE_BYTES: usize = 18;
-/// Base64 of the GS2 header `n,,`.
-const GS2_B64: &str = "biws";
+/// Base64 of the GS2 header `n,,` (the only header this proxy sends as a client).
+const GS2_N_B64: &str = "biws";
+/// Base64 of the GS2 header `y,,`: the client supports channel binding but thinks we do not (libpq over TLS).
+const GS2_Y_B64: &str = "eSws";
 
 type Key = [u8; 32];
 
@@ -57,8 +59,8 @@ fn xor(a: &Key, b: &Key) -> Key {
 pub struct ScramVerifier {
     salt: Vec<u8>,
     iterations: u32,
-    stored_key: Key,
-    server_key: Key,
+    stored_key: Zeroizing<Key>,
+    server_key: Zeroizing<Key>,
 }
 
 impl ScramVerifier {
@@ -82,8 +84,8 @@ impl ScramVerifier {
         let salted = salted_password(password, &salt, iterations);
         let client_key = Zeroizing::new(hmac(&*salted, &[b"Client Key"]));
         Self {
-            stored_key: sha256(&*client_key),
-            server_key: hmac(&*salted, &[b"Server Key"]),
+            stored_key: Zeroizing::new(sha256(&*client_key)),
+            server_key: Zeroizing::new(hmac(&*salted, &[b"Server Key"])),
             salt,
             iterations,
         }
@@ -121,6 +123,7 @@ fn auth_message(
 enum ServerState {
     Start,
     AwaitFinal {
+        gs2_b64: &'static str,
         nonce: String,
         client_first_bare: String,
         server_first: String,
@@ -132,8 +135,8 @@ enum ServerState {
 pub struct ScramServer {
     salt_b64: String,
     iterations: u32,
-    stored_key: Key,
-    server_key: Key,
+    stored_key: Zeroizing<Key>,
+    server_key: Zeroizing<Key>,
     server_nonce: String,
     state: ServerState,
 }
@@ -152,8 +155,8 @@ impl ScramServer {
         Self {
             salt_b64: B64.encode(&v.salt),
             iterations: v.iterations,
-            stored_key: v.stored_key,
-            server_key: v.server_key,
+            stored_key: v.stored_key.clone(),
+            server_key: v.server_key.clone(),
             server_nonce,
             state: ServerState::Start,
         }
@@ -166,12 +169,16 @@ impl ScramServer {
             return Err(AuthError::Malformed);
         }
         let msg = utf8(msg)?;
-        let bare = match msg.strip_prefix("n,,") {
-            Some(b) => b,
-            None if msg.starts_with("y,") || msg.starts_with("p=") => {
-                return Err(AuthError::UnsupportedMechanism);
-            }
-            None => return Err(AuthError::Malformed),
+        // `y,,` is sent by libpq over TLS when it supports binding but we did not advertise -PLUS (RFC 5802 s6).
+        let (gs2_b64, bare) = if let Some(b) = msg.strip_prefix("n,,") {
+            (GS2_N_B64, b)
+        } else if let Some(b) = msg.strip_prefix("y,,") {
+            (GS2_Y_B64, b)
+        } else if msg.starts_with("p=") || msg.starts_with("n,a=") || msg.starts_with("y,a=") {
+            // Channel binding was demanded, or an authzid was given: neither is supported.
+            return Err(AuthError::UnsupportedMechanism);
+        } else {
+            return Err(AuthError::Malformed);
         };
         let at = attrs(bare)?;
         let (Some((b'n', _)), Some((b'r', client_nonce))) = (at.first(), at.get(1)) else {
@@ -183,6 +190,7 @@ impl ScramServer {
         let nonce = format!("{client_nonce}{}", self.server_nonce);
         let server_first = format!("r={nonce},s={},i={}", self.salt_b64, self.iterations);
         self.state = ServerState::AwaitFinal {
+            gs2_b64,
             nonce,
             client_first_bare: bare.to_string(),
             server_first: server_first.clone(),
@@ -193,6 +201,7 @@ impl ScramServer {
     /// Takes the client-final message, checks the proof and returns server-final.
     pub fn handle_client_final(&mut self, msg: &[u8]) -> Result<Vec<u8>, AuthError> {
         let ServerState::AwaitFinal {
+            gs2_b64,
             nonce,
             client_first_bare,
             server_first,
@@ -206,7 +215,7 @@ impl ScramServer {
         let (Some((b'c', cbind)), Some((b'r', r))) = (at.first(), at.get(1)) else {
             return Err(AuthError::Malformed);
         };
-        if *cbind != GS2_B64 || *r != nonce {
+        if *cbind != gs2_b64 || *r != nonce {
             return Err(AuthError::Malformed);
         }
         let proof: Key = B64
@@ -216,12 +225,12 @@ impl ScramServer {
             .ok_or(AuthError::Malformed)?;
 
         let auth = auth_message(&client_first_bare, &server_first, no_proof);
-        let client_signature = hmac(&self.stored_key, &[auth.as_bytes()]);
+        let client_signature = hmac(&*self.stored_key, &[auth.as_bytes()]);
         let client_key = Zeroizing::new(xor(&proof, &client_signature));
-        if !bool::from(sha256(&*client_key).ct_eq(&self.stored_key)) {
+        if !bool::from(sha256(&*client_key).ct_eq(&*self.stored_key)) {
             return Err(AuthError::BadProof);
         }
-        let server_signature = hmac(&self.server_key, &[auth.as_bytes()]);
+        let server_signature = hmac(&*self.server_key, &[auth.as_bytes()]);
         Ok(format!("v={}", B64.encode(server_signature)).into_bytes())
     }
 }
@@ -294,14 +303,14 @@ impl ScramClient {
 
         let salted = salted_password(&self.password, &salt, iterations);
         let client_key = Zeroizing::new(hmac(&*salted, &[b"Client Key"]));
-        let stored_key = sha256(&*client_key);
-        let server_key = hmac(&*salted, &[b"Server Key"]);
+        let stored_key = Zeroizing::new(sha256(&*client_key));
+        let server_key = Zeroizing::new(hmac(&*salted, &[b"Server Key"]));
 
-        let no_proof = format!("c={GS2_B64},r={nonce}");
+        let no_proof = format!("c={GS2_N_B64},r={nonce}");
         let auth = auth_message(&client_first_bare, server_first, &no_proof);
-        let client_signature = hmac(&stored_key, &[auth.as_bytes()]);
+        let client_signature = hmac(&*stored_key, &[auth.as_bytes()]);
         let proof = xor(&client_key, &client_signature);
-        let server_signature = hmac(&server_key, &[auth.as_bytes()]);
+        let server_signature = hmac(&*server_key, &[auth.as_bytes()]);
 
         self.state = ClientState::AwaitServerFinal { server_signature };
         Ok(format!("{no_proof},p={}", B64.encode(proof)).into_bytes())
@@ -429,14 +438,66 @@ mod tests {
         assert!(server.handle_client_final(&cfinal).is_ok());
     }
 
+    /// Client-final for a server-first, with the given `c=` value and the client-first sent.
+    fn y_exchange(c_value: &str, first_prefix: &str) -> Result<Vec<u8>, AuthError> {
+        let verifier = ScramVerifier::from_password(&secret("pw"));
+        let mut server = ScramServer::new(&verifier);
+        let mut client = ScramClient::new(&secret("pw"));
+        let first = String::from_utf8(client.client_first()).unwrap();
+        let first = first.replacen("n,,", first_prefix, 1);
+        let sfirst = server.handle_client_first(first.as_bytes()).unwrap();
+        let cfinal = String::from_utf8(client.handle_server_first(&sfirst).unwrap()).unwrap();
+        let cfinal = cfinal.replacen("c=biws", &format!("c={c_value}"), 1);
+        server.handle_client_final(cfinal.as_bytes())
+    }
+
     #[test]
-    fn channel_binding_requests_are_unsupported() {
+    fn server_accepts_gs2_y_flag() {
+        // The client's proof covers the c= value it sent, so build the exchange by hand for `y,,`.
+        let verifier = ScramVerifier::from_password(&secret("pw"));
+        let mut server = ScramServer::new(&verifier);
+        let sfirst = server.handle_client_first(b"y,,n=,r=abc").unwrap();
+        let sfirst = String::from_utf8(sfirst).unwrap();
+        let nonce = sfirst.split(',').next().unwrap().to_string();
+        let salt = B64
+            .decode(
+                sfirst
+                    .split(',')
+                    .nth(1)
+                    .unwrap()
+                    .strip_prefix("s=")
+                    .unwrap(),
+            )
+            .unwrap();
+        let salted = salted_password(&secret("pw"), &salt, 4096);
+        let ck = hmac(&*salted, &[b"Client Key"]);
+        let stored = sha256(&ck);
+        let no_proof = format!("c=eSws,{nonce}");
+        let auth = format!("n=,r=abc,{sfirst},{no_proof}");
+        let proof = xor(&ck, &hmac(&stored, &[auth.as_bytes()]));
+        let fin = format!("{no_proof},p={}", B64.encode(proof));
+        assert!(server.handle_client_final(fin.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn c_must_match_received_gs2_header() {
+        // Client proves over c=biws; server received y,, so expects eSws.
+        assert_eq!(y_exchange("biws", "y,,"), Err(AuthError::Malformed));
+        // Server received n,, so eSws is wrong.
+        assert_eq!(y_exchange("eSws", "n,,"), Err(AuthError::Malformed));
+        // Sanity: matching header and c= succeeds.
+        assert_eq!(y_exchange("biws", "n,,").map(|_| ()), Ok(()));
+    }
+
+    #[test]
+    fn p_and_authzid_are_rejected() {
         let verifier = ScramVerifier::from_password(&secret("x"));
-        for first in ["y,,n=,r=abc", "p=tls-server-end-point,,n=,r=abc"] {
+        for first in ["p=tls-server-end-point,,n=,r=abc", "n,a=someone,n=,r=abc"] {
             let mut s = ScramServer::new(&verifier);
             assert_eq!(
                 s.handle_client_first(first.as_bytes()),
-                Err(AuthError::UnsupportedMechanism)
+                Err(AuthError::UnsupportedMechanism),
+                "{first}"
             );
         }
     }

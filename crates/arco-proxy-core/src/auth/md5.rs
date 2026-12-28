@@ -3,6 +3,7 @@
 use crate::Secret;
 use md5::{Digest, Md5};
 use std::fmt::Write;
+use zeroize::Zeroizing;
 
 fn hex(bytes: &[u8]) -> String {
     bytes
@@ -18,7 +19,7 @@ pub fn md5_response(user: &str, password: &Secret, salt: [u8; 4]) -> String {
     let mut inner = Md5::new();
     inner.update(password.expose().as_bytes());
     inner.update(user.as_bytes());
-    let inner_hex = hex(&inner.finalize());
+    let inner_hex = Zeroizing::new(hex(&inner.finalize()));
     let mut outer = Md5::new();
     outer.update(inner_hex.as_bytes());
     outer.update(salt);
