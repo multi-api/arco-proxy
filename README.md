@@ -288,13 +288,17 @@ use `memory_limit`, a few KB for each idle client, and that part.
 
 **A long row does not take more memory than a short one.** A message longer than 64 KiB is passed on in parts as it arrives, and
 the next part is read only when the client has taken the one before. A test holds the proxy to it: 20 rows of 64 MiB on 20
-connections at once, all of them stopped halfway, make the process grow by up to 1.3 MiB, and by up to 3.6 MiB with TLS on both
-sides (the static release binary; a build with glibc grows by up to 2 and 7 MiB). Two things follow:
+connections at once, all of them stopped halfway, make the process grow by up to 1.3 MiB, and by up to 3.7 MiB with TLS on both
+sides (the static release binary; a build with glibc grows by up to 2 and 7.3 MiB). Two things follow:
 
 - **a client that reads a large row slowly holds its server connection** until it has read it, as with any long result.
   `client_write_timeout` bounds the wait for each part, not for the row
 - **if the server is lost in the middle of a large row, the client's connection is closed without a message**: it already has a
   part of the row, and would read an error as more of it
+
+**The static binary pays for its small memory with CPU**: the allocator of musl is slower than that of glibc. On an arm64 laptop
+the proxy used 380 ms of CPU against 300 ms with a glibc build to pass on 10,000 rows of 60 KiB from PostgreSQL 16, and 760 ms
+against 450 ms for 1,000 logins at once with 10 processors; the clients did not wait measurably longer.
 
 **`max_server_message` is a guard on what a server may announce**, not a means to save memory: there is no need to lower it on a
 small instance. A longer message ends the client's connection with `08006`, each time it is asked for, and `server_lost` with
