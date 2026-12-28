@@ -820,3 +820,265 @@ async fn large_pipeline_does_not_deadlock() {
     assert_eq!(r.iter().filter(|m| m.tag == b'D').count(), 16 * 1024);
     assert_eq!(r.last().unwrap().tag, b'Z');
 }
+
+#[tokio::test]
+async fn deallocate_unknown_name_is_answered_locally() {
+    let Some(env) = setup("deallocunknown", "query_wait_timeout = \"2s\"").await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    let p1 = env.client().await;
+    let p2 = env.client().await;
+    p1.batch_execute("BEGIN; SELECT 1").await.unwrap();
+    p2.batch_execute("BEGIN; SELECT 1").await.unwrap();
+    let start = Instant::now();
+    let r = c.query("DEALLOCATE never_prepared").await;
+    assert_eq!(tags(&r), "EZ");
+    assert_eq!(
+        error_fields(&r[0]),
+        (
+            "26000".to_string(),
+            "prepared statement \"never_prepared\" does not exist".to_string()
+        )
+    );
+    assert_eq!(&r[1].payload[..], b"I");
+    assert!(start.elapsed() < Duration::from_secs(1), "no checkout");
+    p1.batch_execute("COMMIT").await.unwrap();
+    p2.batch_execute("COMMIT").await.unwrap();
+
+    // Inside a transaction the error aborts it, as on PostgreSQL.
+    let direct_reply = {
+        let mut d = env.direct().await;
+        d.query("BEGIN").await;
+        let r = d.query("DEALLOCATE never_prepared").await;
+        d.query("ROLLBACK").await;
+        r
+    };
+    c.query("BEGIN").await;
+    let r = c.query("DEALLOCATE never_prepared").await;
+    assert_eq!(tags(&r), tags(&direct_reply));
+    assert_eq!(error_fields(&r[0]), error_fields(&direct_reply[0]));
+    assert_eq!(&r[1].payload[..], b"E");
+    assert_eq!(&c.query("ROLLBACK").await.last().unwrap().payload[..], b"I");
+}
+
+#[tokio::test]
+async fn sql_cannot_touch_shared_statement_names() {
+    let Some(env) = setup("reserved", "").await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    let reserved = "\"ARCO_0123456789abcdef\"";
+    for sql in [
+        format!("PREPARE {reserved} AS select 1"),
+        format!("DEALLOCATE {reserved}"),
+        format!("deallocate prepare {reserved};"),
+        format!("select 1; DEALLOCATE {reserved}; PREPARE {reserved} AS select 2"),
+        format!("/* c */ PREPARE {reserved} (int) AS select $1"),
+    ] {
+        let r = c.query(&sql).await;
+        assert_eq!(tags(&r), "EZ", "{sql}");
+        assert_eq!(error_fields(&r[0]).0, "42939", "{sql}");
+    }
+    // Not a statement: inside literals and comments, and ordinary names.
+    for sql in [
+        format!("select 'DEALLOCATE {reserved}'"),
+        format!("select $$PREPARE {reserved} AS select 1$$"),
+        format!("select 1 -- DEALLOCATE {reserved}"),
+        format!("select 1 /* PREPARE {reserved} AS select 1 */"),
+        "PREPARE arco_users AS select 1".to_string(),
+        "PREPARE ARCO_0123456789abcdef AS select 1".to_string(),
+    ] {
+        let r = c.query(&sql).await;
+        assert!(!tags(&r).contains('E'), "{sql}: {:?}", error_fields(&r[0]));
+    }
+    // A query inside an extended batch is checked too, and fails in its position.
+    let r = c
+        .exchange(&[
+            parse("", "select 1", &[]),
+            query(&format!("DEALLOCATE {reserved}")),
+        ])
+        .await;
+    assert_eq!(tags(&r), "1EZ");
+    assert_eq!(error_fields(&r[1]).0, "42939");
+}
+
+#[tokio::test]
+async fn poisoned_backend_is_discarded() {
+    let Some(env) = setup("poison", "").await else {
+        return;
+    };
+    // One backend is pinned, so the client always runs on the other.
+    let pin = env.client().await;
+    pin.batch_execute("BEGIN; SELECT 1").await.unwrap();
+    let mut c = env.raw().await;
+    assert_eq!(
+        tags(&c.exchange(&[parse("s1", "select 41", &[]), sync()]).await),
+        "1Z"
+    );
+    let before = values(&c.query("select pg_backend_pid()").await);
+    // Dynamic SQL is the gap no text check closes: it drops the shared statement behind the proxy's back.
+    let r = c
+        .query(
+            "DO $$ BEGIN EXECUTE format('DEALLOCATE %I', \
+             (select name from pg_prepared_statements where name like 'ARCO\\_%' limit 1)); END $$",
+        )
+        .await;
+    assert_eq!(tags(&r), "CZ");
+    // The client gets the error in place; the connection, now known to be out of step, is not reused.
+    let r = c.exchange(&bind_exec("s1", &[])).await;
+    assert_eq!(tags(&r), "EZ");
+    assert_eq!(error_fields(&r[0]).0, "26000");
+    let r = c.exchange(&bind_exec("s1", &[])).await;
+    assert_eq!(
+        (tags(&r), values(&r)),
+        ("2DCZ".into(), vec!["41".to_string()])
+    );
+    let after = values(&c.query("select pg_backend_pid()").await);
+    assert_ne!(after, before, "the poisoned backend was replaced");
+    let admin = admin_client(&env.pg, "postgres").await;
+    let pid: i32 = before[0].parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while admin
+        .query_one(
+            "select count(*) from pg_stat_activity where pid = $1",
+            &[&pid],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        > 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the poisoned backend was not closed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pin.batch_execute("COMMIT").await.unwrap();
+}
+
+#[tokio::test]
+async fn statement_bytes_are_bounded() {
+    let Some(env) = setup("stmtbytes", "").await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    // Four statements of 20 MiB: the fourth exceeds the 64 MiB a client may keep.
+    let big = "x".repeat(20 * 1024 * 1024);
+    for i in 0..3 {
+        let r = c
+            .exchange(&[
+                parse(&format!("big{i}"), &format!("select '{big}'"), &[]),
+                sync(),
+            ])
+            .await;
+        assert_eq!(tags(&r), "1Z", "statement {i}");
+    }
+    let r = c
+        .exchange(&[parse("big3", &format!("select '{big}'"), &[]), sync()])
+        .await;
+    assert_eq!(tags(&r), "EZ");
+    assert_eq!(error_fields(&r[0]).0, "53400");
+    // Freeing one makes room again.
+    assert_eq!(
+        tags(&c.exchange(&[close(b'S', "big0"), sync()]).await),
+        "3Z"
+    );
+    let r = c
+        .exchange(&[parse("big3", &format!("select '{big}'"), &[]), sync()])
+        .await;
+    assert_eq!(tags(&r), "1Z");
+}
+
+#[tokio::test]
+async fn parse_in_failed_transaction_is_refused() {
+    let Some(env) = setup("failedtx", "").await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    c.query("BEGIN").await;
+    assert_eq!(
+        tags(&c.exchange(&[parse("a", "select 1", &[]), sync()]).await),
+        "1Z"
+    );
+    let r = c.query("select 1/0").await;
+    assert_eq!(&r.last().unwrap().payload[..], b"E");
+    // The server already has this text; PostgreSQL still refuses any Parse in a failed transaction.
+    let r = c.exchange(&[parse("b", "select 1", &[]), sync()]).await;
+    assert_eq!(tags(&r), "EZ");
+    assert_eq!(
+        error_fields(&r[0]),
+        (
+            "25P02".to_string(),
+            "current transaction is aborted, commands ignored until end of transaction block"
+                .to_string()
+        )
+    );
+    c.query("ROLLBACK").await;
+    let r = c.exchange(&bind_exec("b", &[])).await;
+    assert_eq!(error_fields(&r[0]).0, "26000", "b was not recorded");
+}
+
+#[tokio::test]
+async fn function_call_inside_a_batch_is_refused() {
+    let Some(env) = setup("fcall", "").await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    c.send_all(&[
+        parse("", "select 1", &[]),
+        bind("", "", &[]),
+        execute("", 0),
+        flush(),
+    ])
+    .await;
+    for &tag in b"12DC" {
+        assert_eq!(c.recv().await.tag, tag);
+    }
+    // FunctionCall for oid 0 with no arguments: never answered with a ReadyForQuery here.
+    c.send_all(&[(b'F', vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 1])])
+        .await;
+    let m = c.recv().await;
+    assert_eq!(m.tag, b'E');
+    assert_eq!(error_fields(&m).0, "0A000");
+    assert!(m.payload.starts_with(b"SFATAL\0"), "the session is closed");
+    assert!(
+        c.try_recv().await.is_none(),
+        "no ReadyForQuery, the connection is closed"
+    );
+}
+
+#[tokio::test]
+async fn statement_names_are_bytes() {
+    let Some(env) = setup("bytenames", "").await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    // Two names that differ only in bytes that are not UTF-8: distinct statements, as on PostgreSQL.
+    let frame = |name: &[u8], sql: &str| {
+        let mut p = name.to_vec();
+        p.push(0);
+        p.extend_from_slice(sql.as_bytes());
+        p.extend_from_slice(&[0, 0, 0]);
+        (b'P', p)
+    };
+    let bind_named = |name: &[u8]| {
+        let mut p = vec![0];
+        p.extend_from_slice(name);
+        p.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        (b'B', p)
+    };
+    for (name, sql) in [
+        (&[0xff, b'a'][..], "select 1"),
+        (&[0xfe, b'a'][..], "select 2"),
+    ] {
+        assert_eq!(tags(&c.exchange(&[frame(name, sql), sync()]).await), "1Z");
+    }
+    for (name, want) in [(&[0xff, b'a'][..], "1"), (&[0xfe, b'a'][..], "2")] {
+        let r = c
+            .exchange(&[bind_named(name), execute("", 0), sync()])
+            .await;
+        assert_eq!(values(&r), vec![want]);
+    }
+}

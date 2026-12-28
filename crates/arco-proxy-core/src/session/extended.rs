@@ -33,36 +33,42 @@ use bytes::{Bytes, BytesMut};
 
 use super::statements::{
     ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, ServerStatements, StatementId,
-    rewrite_bind, rewrite_describe, rewrite_parse, split_cstr,
+    StatementKey, rewrite_bind_parts, rewrite_describe, split_cstr, touches_server_names,
 };
 use crate::protocol::{
     Message, close_complete, error_response, parse_complete, ready_for_query, write_message,
 };
+use crate::server::Outgoing;
 
 /// The portal the proxy executes to make the server fail at a given position. Nothing creates it.
 const PROBE_PORTAL: &str = "ARCO_PROBE";
 const TOO_MANY_STATEMENTS: &str =
     "too many prepared statements for this client session (limit 10000)";
+const STATEMENTS_TOO_LARGE: &str = "prepared statements of this client session exceed 64 MiB";
+pub(crate) const RESERVED_NAME: &str =
+    "statement names of the form ARCO_ followed by 16 hex digits are reserved by the proxy";
+pub(crate) const IN_FAILED_TRANSACTION: &str =
+    "current transaction is aborted, commands ignored until end of transaction block";
 
 /// A decoded frontend message of a batch.
 pub(crate) enum Request {
     Parse {
-        name: String,
+        name: Vec<u8>,
         body: ParseBody,
         msg: Message,
     },
     Bind {
-        stmt: String,
+        stmt: Vec<u8>,
         msg: Message,
     },
     Describe {
         kind: u8,
-        name: String,
+        name: Vec<u8>,
         msg: Message,
     },
     Close {
         kind: u8,
-        name: String,
+        name: Vec<u8>,
         msg: Message,
     },
     Execute(Message),
@@ -82,12 +88,13 @@ impl Request {
     }
 }
 
-/// Decodes a message of a batch. Messages whose names the proxy reads are checked in full.
-pub(crate) fn decode(msg: Message) -> Result<Request, &'static str> {
-    let name = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+/// Decodes a message of a batch. Messages whose names the proxy reads are checked in full. Names stay bytes, as
+/// PostgreSQL compares them.
+pub(crate) fn decode(msg: Message, key: &StatementKey) -> Result<Request, &'static str> {
+    let name = |b: &[u8]| b.to_vec();
     Ok(match msg.tag {
         b'P' => {
-            let (name, body) = ParseBody::decode(&msg.payload).ok_or("malformed Parse")?;
+            let (name, body) = ParseBody::decode(&msg.payload, key).ok_or("malformed Parse")?;
             Request::Parse { name, body, msg }
         }
         b'B' => {
@@ -186,17 +193,20 @@ enum Kind {
 pub(crate) struct Slot {
     kind: Kind,
     undo: Vec<Undo>,
+    /// The message names one of the proxy's shared server-side statements: an error saying it is missing (or
+    /// already there) means the proxy's record of the connection's statements is wrong.
+    shared: bool,
 }
 
 /// How to take back a change to the statement maps made while planning. Records taken before a `clear` (whose
 /// generation no longer matches) are ignored.
 enum Undo {
     ClientAdded {
-        name: String,
+        name: Vec<u8>,
         generation: u64,
     },
     ClientRemoved {
-        name: String,
+        name: Vec<u8>,
         entry: (StatementId, Arc<ParseBody>),
         generation: u64,
     },
@@ -235,69 +245,93 @@ fn undo(records: Vec<Undo>, client: &mut ClientStatements, server: &mut ServerSt
 
 /// A planned batch: bytes for the server and the reply slots.
 pub(crate) struct Plan {
-    pub(crate) out: BytesMut,
+    pub(crate) out: Outgoing,
     pub(crate) slots: Vec<Slot>,
 }
 
 /// Plans `reqs` against the client's statements and those of the server connection that will run them. Changes both
-/// maps as if every message succeeds; [`Replies`] undoes what fails or is skipped.
+/// maps as if every message succeeds; [`Replies`] undoes what fails or is skipped. `failed_tx`: the connection's
+/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`.
 pub(crate) fn plan(
     reqs: Vec<Request>,
     client: &mut ClientStatements,
     server: &mut ServerStatements,
+    failed_tx: bool,
 ) -> Plan {
     let mut p = Planner {
         client,
         server,
-        out: BytesMut::new(),
+        failed_tx,
+        out: Outgoing::new(),
         slots: Vec::with_capacity(reqs.len()),
     };
     for r in reqs {
         p.add(r);
     }
     Plan {
-        out: p.out,
+        out: p.out.finish(),
         slots: p.slots,
     }
+}
+
+/// A plan that makes the server fail in place of a simple Query and reports `ERROR sqlstate message` followed by
+/// ReadyForQuery, as for a query that failed: the probe, then `Sync`.
+pub(crate) fn refuse_query(sqlstate: &str, message: &str) -> Plan {
+    let mut out = Outgoing::new();
+    let mut slots = Vec::new();
+    refusal(&mut out, &mut slots, sqlstate, message);
+    Plan {
+        out: out.finish(),
+        slots,
+    }
+}
+
+fn probe(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &str) {
+    let mut payload = PROBE_PORTAL.as_bytes().to_vec();
+    payload.push(0);
+    payload.extend_from_slice(&0i32.to_be_bytes());
+    out.message(b'E', &Bytes::from(payload));
+    slots.push(Slot {
+        kind: Kind::Replace(error_response("ERROR", sqlstate, message)),
+        undo: Vec::new(),
+        shared: false,
+    });
+}
+
+fn refusal(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &str) {
+    probe(out, slots, sqlstate, message);
+    // A failed simple Query ends with ReadyForQuery and leaves nothing to skip: the Sync does both.
+    out.message(b'S', &Bytes::new());
+    slots.push(Slot {
+        kind: Kind::Server(Expect::Sync),
+        undo: Vec::new(),
+        shared: false,
+    });
 }
 
 struct Planner<'a> {
     client: &'a mut ClientStatements,
     server: &'a mut ServerStatements,
-    out: BytesMut,
+    failed_tx: bool,
+    out: Outgoing,
     slots: Vec<Slot>,
 }
 
 impl Planner<'_> {
     fn add(&mut self, r: Request) {
         match r {
-            Request::Parse { name, msg, .. } if name.is_empty() => self.raw(&msg, Expect::Parse),
-            Request::Parse { name, body, msg } => {
-                if self.client.get(&name).is_some() {
-                    self.fail(
-                        "42P05",
-                        &format!("prepared statement \"{name}\" already exists"),
-                    );
-                } else if self.client.len() >= MAX_CLIENT_STATEMENTS {
-                    self.fail("53400", TOO_MANY_STATEMENTS);
-                } else {
-                    let generation = self.client.generation();
-                    let id = self.client.insert(&name, body);
-                    let undo = vec![Undo::ClientAdded { name, generation }];
-                    if self.server.contains(id) {
-                        self.slot(Kind::Synth(parse_complete()), undo);
-                    } else {
-                        let parse = rewrite_parse(&msg, &id.server_name());
-                        self.prepare(id, &parse, Kind::Server(Expect::Parse), undo);
-                    }
-                }
+            Request::Parse { body, .. } if touches_server_names(body.query()) => {
+                self.fail("42939", RESERVED_NAME);
             }
+            Request::Parse { name, msg, .. } if name.is_empty() => self.raw(&msg, Expect::Parse),
+            Request::Parse { name, body, .. } => self.parse(name, body),
             Request::Bind { stmt, msg } if stmt.is_empty() => self.raw(&msg, Expect::Bind),
             Request::Bind { stmt, msg } => {
                 if let Some(id) = self.statement(&stmt) {
-                    self.out
-                        .extend_from_slice(&rewrite_bind(&msg, &id.server_name()));
-                    self.slot(Kind::Server(Expect::Bind), Vec::new());
+                    for part in rewrite_bind_parts(&msg, &id.server_name()) {
+                        self.out.bytes(part);
+                    }
+                    self.shared_slot(Kind::Server(Expect::Bind), Vec::new());
                 }
             }
             Request::Describe {
@@ -306,9 +340,8 @@ impl Planner<'_> {
                 msg,
             } if !name.is_empty() => {
                 if let Some(id) = self.statement(&name) {
-                    self.out
-                        .extend_from_slice(&rewrite_describe(&msg, &id.server_name()));
-                    self.slot(Kind::Server(Expect::DescribeStatement), Vec::new());
+                    self.out.bytes(rewrite_describe(&msg, &id.server_name()));
+                    self.shared_slot(Kind::Server(Expect::DescribeStatement), Vec::new());
                 }
             }
             Request::Describe {
@@ -332,64 +365,109 @@ impl Planner<'_> {
             Request::Close { msg, .. } => self.raw(&msg, Expect::Close),
             Request::Execute(msg) => self.raw(&msg, Expect::Execute),
             Request::Sync(msg) => self.raw(&msg, Expect::Sync),
+            Request::Query(msg) if touches_server_names(query_text(&msg)) => {
+                refusal(&mut self.out, &mut self.slots, "42939", RESERVED_NAME);
+            }
             Request::Query(msg) => self.raw(&msg, Expect::Query),
             Request::Flush(msg) => {
-                write_message(&mut self.out, msg.tag, &msg.payload);
+                self.out.message(msg.tag, &msg.payload);
                 self.slot(Kind::Flush, Vec::new());
             }
             Request::Copy { msg, end } => {
-                write_message(&mut self.out, msg.tag, &msg.payload);
+                self.out.message(msg.tag, &msg.payload);
                 self.slot(Kind::Copy { end }, Vec::new());
             }
         }
     }
 
+    /// A named `Parse`: recorded for the client, and prepared on the server unless the connection has it.
+    fn parse(&mut self, name: Vec<u8>, body: ParseBody) {
+        let id = body.id();
+        let duplicate = self.client.contains(&name);
+        if self.failed_tx && (duplicate || self.server.contains(id)) {
+            // PostgreSQL refuses a Parse in a failed transaction before looking at the name. A statement the
+            // server lacks is sent and refused there.
+            self.fail("25P02", IN_FAILED_TRANSACTION);
+        } else if duplicate {
+            self.fail(
+                "42P05",
+                &format!(
+                    "prepared statement \"{}\" already exists",
+                    String::from_utf8_lossy(&name)
+                ),
+            );
+        } else if self.client.len() >= MAX_CLIENT_STATEMENTS {
+            self.fail("53400", TOO_MANY_STATEMENTS);
+        } else if !self.client.fits(&name, &body) {
+            self.fail("53400", STATEMENTS_TOO_LARGE);
+        } else {
+            let generation = self.client.generation();
+            self.client.insert(&name, body);
+            let (_, body) = self.client.get(&name).expect("just inserted");
+            let undo = vec![Undo::ClientAdded { name, generation }];
+            if self.server.contains(id) {
+                self.slot(Kind::Synth(parse_complete()), undo);
+            } else {
+                let parse = body.message_parts(&id.server_name());
+                self.prepare(id, parse, Kind::Server(Expect::Parse), undo);
+            }
+        }
+    }
+
     fn slot(&mut self, kind: Kind, undo: Vec<Undo>) {
-        self.slots.push(Slot { kind, undo });
+        self.slots.push(Slot {
+            kind,
+            undo,
+            shared: false,
+        });
+    }
+
+    fn shared_slot(&mut self, kind: Kind, undo: Vec<Undo>) {
+        self.slots.push(Slot {
+            kind,
+            undo,
+            shared: true,
+        });
     }
 
     fn raw(&mut self, msg: &Message, expect: Expect) {
-        write_message(&mut self.out, msg.tag, &msg.payload);
+        self.out.message(msg.tag, &msg.payload);
         self.slot(Kind::Server(expect), Vec::new());
     }
 
     /// Makes the server fail at this position; the client gets `ERROR sqlstate message` here instead.
     fn fail(&mut self, sqlstate: &str, message: &str) {
-        let mut probe = PROBE_PORTAL.as_bytes().to_vec();
-        probe.push(0);
-        probe.extend_from_slice(&0i32.to_be_bytes());
-        write_message(&mut self.out, b'E', &probe);
-        self.slot(
-            Kind::Replace(error_response("ERROR", sqlstate, message)),
-            Vec::new(),
-        );
+        probe(&mut self.out, &mut self.slots, sqlstate, message);
     }
 
     /// The server-side id of the client's statement `name`, prepared on the server first if the connection lacks
     /// it; `None` (with a failure planned) if the client has no such statement.
-    fn statement(&mut self, name: &str) -> Option<StatementId> {
+    fn statement(&mut self, name: &[u8]) -> Option<StatementId> {
         let Some((id, body)) = self.client.get(name) else {
             self.fail(
                 "26000",
-                &format!("prepared statement \"{name}\" does not exist"),
+                &format!(
+                    "prepared statement \"{}\" does not exist",
+                    String::from_utf8_lossy(name)
+                ),
             );
             return None;
         };
         if !self.server.contains(id) {
-            let parse = body.message(&id.server_name());
-            self.prepare(id, &parse, Kind::Swallow(Expect::Parse), Vec::new());
+            let parse = body.message_parts(&id.server_name());
+            self.prepare(id, parse, Kind::Swallow(Expect::Parse), Vec::new());
         }
         Some(id)
     }
 
     /// Sends `parse` for `id`, preceded by a `Close` of the statement the cache evicts for it.
-    fn prepare(&mut self, id: StatementId, parse: &[u8], kind: Kind, mut undo: Vec<Undo>) {
+    fn prepare(&mut self, id: StatementId, parse: [Bytes; 2], kind: Kind, mut undo: Vec<Undo>) {
         let generation = self.server.generation();
         if let Some(old) = self.server.insert(id) {
             let mut close = vec![b'S'];
             close.extend_from_slice(old.server_name().as_bytes());
             close.push(0);
-            write_message(&mut self.out, b'C', &close);
+            self.out.message(b'C', &Bytes::from(close));
             self.slot(
                 Kind::Swallow(Expect::Close),
                 vec![Undo::ServerEvicted {
@@ -399,9 +477,23 @@ impl Planner<'_> {
             );
         }
         undo.push(Undo::ServerAdded { id, generation });
-        self.out.extend_from_slice(parse);
-        self.slot(kind, undo);
+        for part in parse {
+            self.out.bytes(part);
+        }
+        self.shared_slot(kind, undo);
     }
+}
+
+/// The SQL text of a simple Query message (without its terminating NUL).
+pub(crate) fn query_text(msg: &Message) -> &[u8] {
+    msg.payload.strip_suffix(&[0]).unwrap_or(&msg.payload)
+}
+
+/// The SQLSTATE of an ErrorResponse payload.
+fn sqlstate(payload: &[u8]) -> Option<&[u8]> {
+    payload
+        .split(|b| *b == 0)
+        .find_map(|f| f.strip_prefix(b"C"))
 }
 
 /// What a server message meant for the session.
@@ -455,6 +547,7 @@ fn classify(expect: Expect, tag: u8) -> Step {
 pub(crate) struct Replies {
     slots: VecDeque<Slot>,
     discarding: bool,
+    poisoned: bool,
 }
 
 impl Replies {
@@ -486,6 +579,13 @@ impl Replies {
     /// The proxy itself reported an error for a batch that never reached a server.
     pub(crate) fn start_discarding(&mut self) {
         self.discarding = true;
+    }
+
+    /// The server reported a shared statement missing that the proxy believed prepared, or present that it believed
+    /// absent: something outside the proxy (SQL it cannot see, such as dynamic SQL in a function) changed the
+    /// connection's statements. The connection must not be reused once its transaction ends. Reading clears it.
+    pub(crate) fn take_poisoned(&mut self) -> bool {
+        std::mem::take(&mut self.poisoned)
     }
 
     /// The proxy answered a `Sync` itself.
@@ -530,11 +630,28 @@ impl Replies {
         }
     }
 
+    /// The head slot failed: the server skips everything up to `Sync`. The changes made while planning are undone in
+    /// the reverse of the order they were made: first the skipped slots (latest first), then the failed one.
     fn fail_head(&mut self, client: &mut ClientStatements, server: &mut ServerStatements) {
-        if let Some(slot) = self.slots.pop_front() {
+        let head = self.slots.pop_front();
+        self.skip_until_sync(client, server);
+        if let Some(slot) = head {
             undo(slot.undo, client, server);
         }
         self.discarding = true;
+    }
+
+    /// Notes an error from the server that shows the proxy's record of the connection's statements is wrong.
+    fn check_error(&mut self, expect: Expect, shared: bool, payload: &[u8]) {
+        let code = sqlstate(payload);
+        let out_of_step = match expect {
+            Expect::Parse => code == Some(b"42P05"),
+            Expect::Bind | Expect::DescribeStatement => code == Some(b"26000"),
+            _ => false,
+        };
+        if shared && out_of_step {
+            self.poisoned = true;
+        }
     }
 
     /// Takes one server message: writes what the client should see to `out` and moves along the slots.
@@ -555,11 +672,17 @@ impl Replies {
             Swallow(Expect),
             Replace(Bytes),
         }
-        let head = match self.slots.front().map(|s| &s.kind) {
-            Some(Kind::Server(e)) => Head::Server(*e),
-            Some(Kind::Swallow(e)) => Head::Swallow(*e),
-            Some(Kind::Replace(err)) => Head::Replace(err.clone()),
-            _ => return Err(Violation),
+        let (head, shared) = match self.slots.front() {
+            Some(s) => (
+                match &s.kind {
+                    Kind::Server(e) => Head::Server(*e),
+                    Kind::Swallow(e) => Head::Swallow(*e),
+                    Kind::Replace(err) => Head::Replace(err.clone()),
+                    _ => return Err(Violation),
+                },
+                s.shared,
+            ),
+            None => return Err(Violation),
         };
         let event = match head {
             Head::Server(expect) => match classify(expect, msg.tag) {
@@ -584,6 +707,7 @@ impl Replies {
                 }
                 Step::Error => {
                     write_message(out, msg.tag, &msg.payload);
+                    self.check_error(expect, shared, &msg.payload);
                     self.fail_head(client, server);
                     Event::Relayed
                 }
@@ -596,6 +720,7 @@ impl Replies {
                 }
                 Step::Error => {
                     write_message(out, msg.tag, &msg.payload);
+                    self.check_error(expect, shared, &msg.payload);
                     self.fail_head(client, server);
                     Event::Relayed
                 }
@@ -637,7 +762,7 @@ impl Replies {
 mod tests {
     use super::*;
     use crate::protocol::{error_response, ready_for_query};
-    use crate::session::statements::{ClientStatements, ParseBody, ServerStatements};
+    use crate::session::statements::{ClientStatements, ParseBody, ServerStatements, StatementKey};
 
     fn m(tag: u8, payload: &[u8]) -> Message {
         Message {
@@ -678,7 +803,9 @@ mod tests {
     }
 
     fn body(sql: &str) -> ParseBody {
-        ParseBody::decode(&parse("x", sql).payload).unwrap().1
+        ParseBody::decode(&parse("x", sql).payload, &key())
+            .unwrap()
+            .1
     }
 
     fn err() -> Message {
@@ -743,7 +870,16 @@ mod tests {
         v.iter().map(|(t, _)| *t).collect()
     }
 
+    fn key() -> StatementKey {
+        StatementKey::from_bytes([3; 32])
+    }
+
+    fn decode_test(msg: Message) -> Result<Request, &'static str> {
+        decode(msg, &key())
+    }
+
     struct World {
+        failed_tx: bool,
         client: ClientStatements,
         server: ServerStatements,
         replies: Replies,
@@ -753,6 +889,7 @@ mod tests {
     impl World {
         fn new(capacity: usize) -> Self {
             Self {
+                failed_tx: false,
                 client: ClientStatements::new(),
                 server: ServerStatements::new(capacity),
                 replies: Replies::default(),
@@ -762,12 +899,12 @@ mod tests {
 
         /// Plans `msgs`, returns what goes to the server.
         fn send(&mut self, msgs: Vec<Message>) -> Vec<(char, String)> {
-            let reqs = msgs.into_iter().map(|m| decode(m).unwrap()).collect();
-            let plan = plan(reqs, &mut self.client, &mut self.server);
+            let reqs = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
+            let plan = plan(reqs, &mut self.client, &mut self.server, self.failed_tx);
             self.replies.push(plan.slots);
             self.replies
                 .advance(&mut self.out, &mut self.client, &mut self.server);
-            sent(&plan.out)
+            sent(&plan.out.parts().concat())
         }
 
         fn reply(&mut self, msgs: Vec<Message>) -> Vec<Event> {
@@ -812,14 +949,14 @@ mod tests {
         ]);
         assert_eq!(tags(&w.seen()), "2DCZ");
         assert!(w.replies.is_empty());
-        assert!(w.client.get("s1").is_some());
+        assert!(w.client.get(b"s1").is_some());
     }
 
     #[test]
     fn synthesised_replies_wait_for_earlier_server_replies() {
         let mut w = World::new(10);
         w.server.insert(body("select 1").id());
-        w.client.insert("old", body("select 9"));
+        w.client.insert(b"old", body("select 9"));
         w.send(vec![
             parse("", "select 2"),
             bind(""),
@@ -842,14 +979,14 @@ mod tests {
         );
         w.reply(vec![rfq()]);
         assert_eq!(tags(&w.seen()), "Z");
-        assert!(w.client.get("old").is_none());
+        assert!(w.client.get(b"old").is_none());
     }
 
     #[test]
     fn error_before_synthesised_reply_suppresses_it() {
         let mut w = World::new(10);
         w.server.insert(body("select 1").id());
-        w.client.insert("old", body("select 9"));
+        w.client.insert(b"old", body("select 9"));
         let to_server = w.send(vec![
             parse("", "select 2"),
             bind(""),
@@ -862,14 +999,14 @@ mod tests {
         w.reply(vec![ok(b'1'), ok(b'2'), err(), rfq()]);
         assert_eq!(tags(&w.seen()), "12EZ");
         // The skipped Parse left no name behind and the skipped Close removed nothing.
-        assert!(w.client.get("s1").is_none());
-        assert!(w.client.get("old").is_some());
+        assert!(w.client.get(b"s1").is_none());
+        assert!(w.client.get(b"old").is_some());
     }
 
     #[test]
     fn injected_parse_success_is_swallowed() {
         let mut w = World::new(10);
-        let id = w.client.insert("s1", body("select 1"));
+        let id = w.client.insert(b"s1", body("select 1"));
         let to_server = w.send(vec![bind("s1"), execute(), ok(b'S')]);
         let name = id.server_name();
         assert_eq!(
@@ -889,7 +1026,7 @@ mod tests {
     #[test]
     fn injected_parse_failure_takes_the_bind_position() {
         let mut w = World::new(10);
-        let id = w.client.insert("s1", body("select n from dropped"));
+        let id = w.client.insert(b"s1", body("select n from dropped"));
         w.send(vec![
             target(b'D', b'S', "s1"),
             bind("s1"),
@@ -902,14 +1039,17 @@ mod tests {
             vec![('E', "22012".to_string()), ('Z', String::new())]
         );
         assert!(!w.server.contains(id), "not recorded as present");
-        assert!(w.client.get("s1").is_some(), "the client's statement stays");
+        assert!(
+            w.client.get(b"s1").is_some(),
+            "the client's statement stays"
+        );
     }
 
     #[test]
     fn eviction_closes_in_the_same_batch() {
         let mut w = World::new(1);
-        let a = w.client.insert("a", body("select 1"));
-        let b = w.client.insert("b", body("select 2"));
+        let a = w.client.insert(b"a", body("select 1"));
+        let b = w.client.insert(b"b", body("select 2"));
         w.server.insert(a);
         let to_server = w.send(vec![bind("b"), execute(), ok(b'S')]);
         assert_eq!(
@@ -937,8 +1077,8 @@ mod tests {
     #[test]
     fn skipped_eviction_is_undone() {
         let mut w = World::new(1);
-        let a = w.client.insert("a", body("select 1"));
-        let b = w.client.insert("b", body("select 2"));
+        let a = w.client.insert(b"a", body("select 1"));
+        let b = w.client.insert(b"b", body("select 2"));
         w.server.insert(a);
         let to_server = w.send(vec![bind(""), execute(), bind("b"), execute(), ok(b'S')]);
         assert_eq!(tags(&to_server), "BECPBES");
@@ -948,6 +1088,44 @@ mod tests {
         assert!(!w.server.contains(b), "nor did the Parse");
     }
 
+    /// Batch `Parse(s1, bad)`, `Close(S, s1)`, `Parse(s1, good)`, `Sync`: the first Parse fails, the rest is
+    /// skipped, so PostgreSQL holds no `s1`.
+    #[test]
+    fn failed_head_is_undone_after_the_skipped_slots_client_map() {
+        let mut w = World::new(10);
+        w.send(vec![
+            parse("s1", "selec 1"),
+            target(b'C', b'S', "s1"),
+            parse("s1", "select 2"),
+            ok(b'S'),
+        ]);
+        w.reply(vec![err(), rfq()]);
+        assert_eq!(tags(&w.seen()), "EZ");
+        assert!(w.client.get(b"s1").is_none(), "PostgreSQL has no s1");
+        assert!(w.client.is_empty());
+    }
+
+    /// Cache of one holding `x`; `Parse(a)` evicts `x`, `Parse(b)` evicts `a`. The Close of `x` succeeds, `Parse(a)`
+    /// fails, the rest is skipped: the server holds none of them.
+    #[test]
+    fn failed_head_is_undone_after_the_skipped_slots_server_cache() {
+        let mut w = World::new(1);
+        let x = body("select 0").id();
+        w.server.insert(x);
+        let to_server = w.send(vec![
+            parse("a", "selec 1"),
+            parse("b", "select 2"),
+            ok(b'S'),
+        ]);
+        assert_eq!(tags(&to_server), "CPCPS");
+        w.reply(vec![ok(b'3'), err(), rfq()]);
+        assert_eq!(tags(&w.seen()), "EZ");
+        for q in ["select 0", "selec 1", "select 2"] {
+            assert!(!w.server.contains(body(q).id()), "{q} is not on the server");
+        }
+        assert!(w.client.is_empty());
+    }
+
     #[test]
     fn new_named_parse_failure_forgets_the_name() {
         let mut w = World::new(10);
@@ -955,7 +1133,7 @@ mod tests {
         assert_eq!(to_server[0], ('P', body("selec 1").id().server_name()));
         w.reply(vec![err(), rfq()]);
         assert_eq!(tags(&w.seen()), "EZ");
-        assert!(w.client.get("s1").is_none());
+        assert!(w.client.get(b"s1").is_none());
         assert!(!w.server.contains(body("selec 1").id()));
         // The name is free again.
         assert_eq!(tags(&w.send(vec![parse("s1", "select 1"), ok(b'S')])), "PS");
@@ -964,7 +1142,7 @@ mod tests {
     #[test]
     fn duplicate_and_unknown_statement_errors_are_synthesised_in_place() {
         let mut w = World::new(10);
-        w.client.insert("s1", body("select 1"));
+        w.client.insert(b"s1", body("select 1"));
         w.server.insert(body("select 1").id());
         // The proxy sends a message that certainly fails, so the server aborts at that position too.
         let to_server = w.send(vec![parse("s1", "select 2"), bind("s1"), ok(b'S')]);
@@ -1002,24 +1180,171 @@ mod tests {
     fn client_statement_cap_is_enforced() {
         let mut w = World::new(10);
         for i in 0..MAX_CLIENT_STATEMENTS {
-            w.client.insert(&format!("s{i}"), body("select 1"));
+            w.client
+                .insert(format!("s{i}").as_bytes(), body("select 1"));
         }
         let to_server = w.send(vec![parse("one_more", "select 1"), ok(b'S')]);
         assert_eq!(tags(&to_server), "ES");
         w.reply(vec![err(), rfq()]);
         assert_eq!(w.seen()[0], ('E', "53400".to_string()));
-        assert!(w.client.get("one_more").is_none());
+        assert!(w.client.get(b"one_more").is_none());
+    }
+
+    fn error_with(code: &str) -> Message {
+        let e = error_response("ERROR", code, "boom");
+        m(b'E', &e[5..])
+    }
+
+    fn rfq_with(status: u8) -> Message {
+        m(b'Z', &ready_for_query(status)[5..])
+    }
+
+    #[test]
+    fn parse_of_a_known_statement_in_a_failed_transaction_is_refused() {
+        let mut w = World::new(10);
+        w.failed_tx = true;
+        w.server.insert(body("select 1").id());
+        let to_server = w.send(vec![parse("s1", "select 1"), ok(b'S')]);
+        assert_eq!(
+            tags(&to_server),
+            "ES",
+            "probe instead of a synthesised ParseComplete"
+        );
+        assert_eq!(tags(&w.seen()), "");
+        w.reply(vec![err(), rfq_with(b'E')]);
+        assert_eq!(w.seen(), vec![('E', "25P02".into()), ('Z', String::new())]);
+        assert!(w.client.get(b"s1").is_none(), "the name is not recorded");
+        // A duplicate name gets the same error PostgreSQL gives first.
+        w.client.insert(b"dup", body("select 2"));
+        w.send(vec![parse("dup", "select 3"), ok(b'S')]);
+        w.reply(vec![err(), rfq_with(b'E')]);
+        assert_eq!(w.seen()[0], ('E', "25P02".into()));
+        // A statement the server lacks goes to the server, which refuses it.
+        let to_server = w.send(vec![parse("s2", "select 4"), ok(b'S')]);
+        assert_eq!(tags(&to_server), "PS");
+        w.reply(vec![error_with("25P02"), rfq_with(b'E')]);
+        assert!(w.client.get(b"s2").is_none());
+        assert!(!w.server.contains(body("select 4").id()));
+    }
+
+    #[test]
+    fn missing_shared_statement_poisons_the_connection() {
+        // Bind of a statement the proxy believes prepared, which the server no longer has.
+        let mut w = World::new(10);
+        w.client.insert(b"s1", body("select 1"));
+        w.server.insert(body("select 1").id());
+        w.send(vec![bind("s1"), execute(), ok(b'S')]);
+        w.reply(vec![error_with("26000"), rfq()]);
+        assert_eq!(
+            w.seen()[0],
+            ('E', "26000".into()),
+            "the client gets the error in place"
+        );
+        assert!(w.replies.take_poisoned());
+        assert!(!w.replies.take_poisoned(), "reading clears it");
+
+        // Describe as well.
+        w.send(vec![target(b'D', b'S', "s1"), ok(b'S')]);
+        w.reply(vec![error_with("26000"), rfq()]);
+        assert!(w.replies.take_poisoned());
+
+        // An injected Parse of a statement the server already has.
+        let mut w = World::new(10);
+        w.client.insert(b"s1", body("select 1"));
+        w.send(vec![bind("s1"), execute(), ok(b'S')]);
+        w.reply(vec![error_with("42P05"), rfq()]);
+        assert_eq!(w.seen()[0], ('E', "42P05".into()));
+        assert!(w.replies.take_poisoned());
+
+        // The client's own errors do not: the unnamed statement, an ordinary failure.
+        let mut w = World::new(10);
+        w.send(vec![bind(""), ok(b'S')]);
+        w.reply(vec![error_with("26000"), rfq()]);
+        w.client.insert(b"s1", body("select 1"));
+        w.server.insert(body("select 1").id());
+        w.send(vec![bind("s1"), execute(), ok(b'S')]);
+        w.reply(vec![ok(b'2'), error_with("22012"), rfq()]);
+        assert!(!w.replies.take_poisoned());
+    }
+
+    #[test]
+    fn sql_touching_shared_names_is_refused_in_place() {
+        let mut w = World::new(10);
+        let q = |sql: &str| {
+            let mut p = sql.as_bytes().to_vec();
+            p.push(0);
+            m(b'Q', &p)
+        };
+        let to_server = w.send(vec![
+            parse("", "select 1"),
+            q("DEALLOCATE \"ARCO_0123456789abcdef\""),
+        ]);
+        assert_eq!(
+            tags(&to_server),
+            "PES",
+            "probe and Sync in place of the query"
+        );
+        w.reply(vec![ok(b'1'), err(), rfq()]);
+        assert_eq!(
+            w.seen(),
+            vec![
+                ('1', String::new()),
+                ('E', "42939".into()),
+                ('Z', String::new())
+            ]
+        );
+        assert!(w.replies.is_empty());
+        // In a Parse, named or not.
+        for name in ["", "s9"] {
+            let to_server = w.send(vec![
+                parse(name, "PREPARE \"ARCO_0123456789abcdef\" AS select 1"),
+                ok(b'S'),
+            ]);
+            assert_eq!(tags(&to_server), "ES");
+            w.reply(vec![err(), rfq()]);
+            assert_eq!(w.seen()[0], ('E', "42939".into()));
+        }
+        assert!(w.client.is_empty());
+    }
+
+    #[test]
+    fn statement_names_are_compared_as_bytes() {
+        let mut w = World::new(10);
+        let named = |name: &[u8], sql: &str| {
+            let mut p = name.to_vec();
+            p.push(0);
+            cstr(&mut p, sql);
+            p.extend_from_slice(&0i16.to_be_bytes());
+            m(b'P', &p)
+        };
+        // Both would read "\u{FFFD}a" if decoded lossily.
+        w.send(vec![
+            named(&[0xff, b'a'], "select 1"),
+            named(&[0xfe, b'a'], "select 2"),
+            ok(b'S'),
+        ]);
+        w.reply(vec![ok(b'1'), ok(b'1'), rfq()]);
+        assert_eq!(tags(&w.seen()), "11Z");
+        assert_eq!(w.client.len(), 2);
+        assert_eq!(
+            w.client.get(&[0xff, b'a']).unwrap().0,
+            body("select 1").id()
+        );
+        assert_eq!(
+            w.client.get(&[0xfe, b'a']).unwrap().0,
+            body("select 2").id()
+        );
     }
 
     #[test]
     fn close_of_a_statement_is_answered_by_the_proxy() {
         let mut w = World::new(10);
-        w.client.insert("s1", body("select 1"));
+        w.client.insert(b"s1", body("select 1"));
         let to_server = w.send(vec![target(b'C', b'S', "s1"), ok(b'S')]);
         assert_eq!(tags(&to_server), "S");
         w.reply(vec![rfq()]);
         assert_eq!(tags(&w.seen()), "3Z");
-        assert!(w.client.get("s1").is_none());
+        assert!(w.client.get(b"s1").is_none());
         // Portals and the unnamed statement pass through.
         let to_server = w.send(vec![
             target(b'C', b'P', "p"),
@@ -1043,7 +1368,7 @@ mod tests {
     #[test]
     fn an_error_after_flush_discards_until_the_next_sync() {
         let mut w = World::new(10);
-        w.client.insert("old", body("select 9"));
+        w.client.insert(b"old", body("select 9"));
         let to_server = w.send(vec![bind(""), execute(), ok(b'H')]);
         assert_eq!(tags(&to_server), "BEH");
         assert!(w.replies.awaiting());
@@ -1062,8 +1387,8 @@ mod tests {
         w.reply(vec![rfq()]);
         assert_eq!(tags(&w.seen()), "Z");
         assert!(!w.replies.discarding());
-        assert!(w.client.get("s1").is_none());
-        assert!(w.client.get("old").is_some());
+        assert!(w.client.get(b"s1").is_none());
+        assert!(w.client.get(b"old").is_some());
         assert!(!w.server.contains(body("select 1").id()));
     }
 
@@ -1144,11 +1469,11 @@ mod tests {
 
     #[test]
     fn malformed_messages_are_rejected_before_planning() {
-        assert!(decode(m(b'P', b"s1\0select 1")).is_err());
-        assert!(decode(m(b'B', b"portal")).is_err());
-        assert!(decode(m(b'D', b"X\0")).is_err());
-        assert!(decode(m(b'C', b"S")).is_err());
-        assert!(decode(m(b'D', b"Sname\0")).is_ok());
-        assert!(decode(m(b'S', b"")).is_ok());
+        assert!(decode_test(m(b'P', b"s1\0select 1")).is_err());
+        assert!(decode_test(m(b'B', b"portal")).is_err());
+        assert!(decode_test(m(b'D', b"X\0")).is_err());
+        assert!(decode_test(m(b'C', b"S")).is_err());
+        assert!(decode_test(m(b'D', b"Sname\0")).is_ok());
+        assert!(decode_test(m(b'S', b"")).is_ok());
     }
 }

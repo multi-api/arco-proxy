@@ -32,6 +32,74 @@ use crate::config::{NodeConfig, PoolConfig, PoolKey, Upstream, UpstreamTls};
 use crate::protocol::{CodecError, MAX_MESSAGE_LEN, Message, read_message_limited, write_message};
 use crate::session::statements::ServerStatements;
 
+/// Payloads at least this large are sent by reference instead of being copied into the outgoing buffer.
+const BY_REFERENCE: usize = 8 * 1024;
+
+/// Frontend messages to send to a server, as a list of buffers: small messages are framed into a shared buffer,
+/// large payloads are kept by reference (a `Bytes` clone), so a batch is not copied a second time.
+#[derive(Default)]
+pub struct Outgoing {
+    parts: Vec<Bytes>,
+    cur: BytesMut,
+}
+
+impl Outgoing {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Frames and appends one message.
+    pub fn message(&mut self, tag: u8, payload: &Bytes) {
+        if payload.len() < BY_REFERENCE {
+            write_message(&mut self.cur, tag, payload);
+            return;
+        }
+        self.cur.extend_from_slice(&[tag]);
+        self.cur
+            .extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        self.bytes(payload.clone());
+    }
+
+    /// Appends already framed bytes.
+    pub fn bytes(&mut self, b: Bytes) {
+        if b.len() < BY_REFERENCE {
+            self.cur.extend_from_slice(&b);
+            return;
+        }
+        if !self.cur.is_empty() {
+            self.parts.push(self.cur.split().freeze());
+        }
+        self.parts.push(b);
+    }
+
+    /// Closes the buffer: everything appended is in [`Outgoing::parts`].
+    pub fn finish(mut self) -> Self {
+        if !self.cur.is_empty() {
+            self.parts.push(self.cur.split().freeze());
+        }
+        self
+    }
+
+    pub fn parts(&self) -> &[Bytes] {
+        &self.parts
+    }
+
+    pub fn len(&self) -> usize {
+        self.parts.iter().map(Bytes::len).sum::<usize>() + self.cur.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// How much of an [`Outgoing`] has been written.
+#[derive(Default, Debug)]
+pub struct WritePos {
+    part: usize,
+    offset: usize,
+}
+
 /// Amazon RDS / Aurora CA bundle, trusted next to the public roots. See `NOTICE` for its source.
 static RDS_CA_BUNDLE: &[u8] = include_bytes!("../certs/rds-global-bundle.pem");
 
@@ -226,21 +294,21 @@ impl ServerConn {
         }
     }
 
-    /// Writes `bytes[*written..]` and flushes, reading what the server sends meanwhile, so that a long batch cannot
-    /// deadlock against a server that has stopped reading because its own output is not being read. Returns a
-    /// message as soon as one is complete (call again to go on writing; `written` keeps the progress) and `None`
+    /// Writes what is left of `out` (from `pos`) and flushes, reading what the server sends meanwhile, so that a long
+    /// batch cannot deadlock against a server that has stopped reading because its own output is not being read.
+    /// Returns a message as soon as one is complete (call again to go on writing; `pos` keeps the progress) and `None`
     /// once everything is written and flushed. Not cancel-safe, like `send`.
     pub async fn send_or_recv(
         &mut self,
-        bytes: &[u8],
-        written: &mut usize,
+        out: &Outgoing,
+        pos: &mut WritePos,
     ) -> Result<Option<Message>, ServerError> {
         loop {
             if let Some(msg) = self.take_message()? {
                 return Ok(Some(msg));
             }
             let want = self.read_size();
-            if poll_fn(|cx| self.poll_write_or_read(cx, bytes, written, want)).await? {
+            if poll_fn(|cx| self.poll_write_or_read(cx, out.parts(), pos, want)).await? {
                 return Ok(None);
             }
         }
@@ -250,21 +318,25 @@ impl ServerConn {
     fn poll_write_or_read(
         &mut self,
         cx: &mut Context<'_>,
-        bytes: &[u8],
-        written: &mut usize,
+        parts: &[Bytes],
+        pos: &mut WritePos,
         want: usize,
     ) -> Poll<Result<bool, ServerError>> {
         loop {
-            let step = if *written < bytes.len() {
-                Pin::new(&mut self.stream).poll_write(cx, &bytes[*written..])
-            } else {
-                Pin::new(&mut self.stream).poll_flush(cx).map_ok(|()| 0)
+            while pos.part < parts.len() && pos.offset == parts[pos.part].len() {
+                pos.part += 1;
+                pos.offset = 0;
+            }
+            let pending = parts.get(pos.part).map(|p| &p[pos.offset..]);
+            let step = match pending {
+                Some(rest) => Pin::new(&mut self.stream).poll_write(cx, rest),
+                None => Pin::new(&mut self.stream).poll_flush(cx).map_ok(|()| 0),
             };
             match step {
-                Poll::Ready(Ok(0)) if *written < bytes.len() => {
+                Poll::Ready(Ok(0)) if pending.is_some() => {
                     return Poll::Ready(Err(ServerError::Connect(io::ErrorKind::WriteZero.into())));
                 }
-                Poll::Ready(Ok(n)) if *written < bytes.len() => *written += n,
+                Poll::Ready(Ok(n)) if pending.is_some() => pos.offset += n,
                 Poll::Ready(Ok(_)) => return Poll::Ready(Ok(true)),
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(ServerError::Connect(e))),
                 Poll::Pending => break,

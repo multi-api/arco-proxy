@@ -1,10 +1,10 @@
 //! Prepared statements in transaction pooling.
 //!
 //! A client's named statements live in its [`ClientStatements`] (client name -> statement). On the server the proxy
-//! prepares each distinct statement once per server connection under a name derived from its content,
-//! [`StatementId::server_name`], so clients of the same pool share them; [`ServerStatements`] records which ones a
-//! server connection has, bounded by `prepared_cache_size` with least-recently-used eviction. A server connection
-//! never leaves its pool, so statements are only ever shared between clients of one pool.
+//! prepares each distinct statement once per server connection under a name derived from its content and a
+//! per-process secret, [`StatementId::server_name`], so clients of the same pool share them; [`ServerStatements`]
+//! records which ones a server connection has, bounded by `prepared_cache_size` with least-recently-used eviction.
+//! A server connection never leaves its pool, so statements are only ever shared between clients of one pool.
 //!
 //! Nothing here logs or formats query text: `Debug` shows neither SQL nor statement names.
 
@@ -13,29 +13,61 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use sha2::{Digest, Sha256};
+use hmac::{Hmac, Mac};
+use rand::TryRngCore;
+use rand::rngs::OsRng;
+use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::protocol::{Message, write_message};
 
 /// Named statements one client may hold at once. A `Parse` beyond it fails with `53400`.
 pub const MAX_CLIENT_STATEMENTS: usize = 10_000;
+/// Bytes of named statements (name, query text and parameter types) one client may hold. A `Parse` beyond it
+/// fails with `53400`.
+pub const MAX_CLIENT_STATEMENT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Identifies a statement by its content: SHA-256 over the query text and the parameter type OIDs, truncated to
-/// 64 bits. A client cannot choose an id other than by sending that exact statement.
+/// The per-process secret that makes server-side statement names unpredictable. Not shown by `Debug`; zeroed on
+/// drop.
+pub struct StatementKey(Zeroizing<[u8; 32]>);
+
+impl StatementKey {
+    /// A fresh key from the operating system's random number generator.
+    pub fn random() -> Option<Self> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        OsRng.try_fill_bytes(&mut key[..]).ok()?;
+        Some(Self(key))
+    }
+
+    pub fn from_bytes(key: [u8; 32]) -> Self {
+        Self(Zeroizing::new(key))
+    }
+}
+
+impl fmt::Debug for StatementKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StatementKey(..)")
+    }
+}
+
+/// Identifies a statement by its content: HMAC-SHA-256 under the process's [`StatementKey`] over the query text and
+/// the parameter type OIDs, truncated to 64 bits. The same text gives the same id for every client of the process;
+/// without the key nobody can predict the id, or the server-side name, of a statement.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StatementId(u64);
 
 impl StatementId {
-    fn of(query: &[u8], param_types: &[u32]) -> Self {
-        let mut h = Sha256::new();
+    fn of(key: &StatementKey, query: &[u8], param_types: &[u32]) -> Self {
+        let mut h =
+            <Hmac<Sha256> as Mac>::new_from_slice(&key.0[..]).expect("HMAC takes any key length");
         // Length prefixes keep (text, types) pairs from colliding by concatenation.
-        h.update((query.len() as u64).to_be_bytes());
+        h.update(&(query.len() as u64).to_be_bytes());
         h.update(query);
-        h.update((param_types.len() as u64).to_be_bytes());
+        h.update(&(param_types.len() as u64).to_be_bytes());
         for t in param_types {
-            h.update(t.to_be_bytes());
+            h.update(&t.to_be_bytes());
         }
-        let d = h.finalize();
+        let d = h.finalize().into_bytes();
         Self(u64::from_be_bytes([
             d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
         ]))
@@ -62,9 +94,9 @@ pub struct ParseBody {
 }
 
 impl ParseBody {
-    /// Splits a `Parse` payload into the statement name and the body; `None` if it is malformed. A name that is
-    /// not UTF-8 is taken lossily.
-    pub fn decode(payload: &[u8]) -> Option<(String, ParseBody)> {
+    /// Splits a `Parse` payload into the statement name (raw bytes, as on the wire) and the body; `None` if it is
+    /// malformed.
+    pub fn decode(payload: &[u8], key: &StatementKey) -> Option<(Vec<u8>, ParseBody)> {
         let (name, rest) = split_cstr(payload)?;
         let (query, after) = split_cstr(rest)?;
         let count = i16::from_be_bytes([*after.first()?, *after.get(1)?]);
@@ -79,22 +111,43 @@ impl ParseBody {
             .map(|c| u32::from_be_bytes(*c))
             .collect();
         let body = ParseBody {
-            id: StatementId::of(query, &oids),
+            id: StatementId::of(key, query, &oids),
             tail: Bytes::copy_from_slice(rest),
         };
-        Some((String::from_utf8_lossy(name).into_owned(), body))
+        Some((name.to_vec(), body))
     }
 
     pub fn id(&self) -> StatementId {
         self.id
     }
 
+    /// The query text. Never to be logged or formatted.
+    pub fn query(&self) -> &[u8] {
+        split_cstr(&self.tail).map_or(&[][..], |(q, _)| q)
+    }
+
     /// A framed `Parse` that prepares this statement under `name`.
     pub fn message(&self, name: &str) -> Bytes {
-        let mut payload = BytesMut::with_capacity(name.len() + 1 + self.tail.len());
-        put_cstr(&mut payload, name);
-        payload.put_slice(&self.tail);
-        frame(b'P', &payload)
+        let [head, tail] = self.message_parts(name);
+        let mut out = BytesMut::with_capacity(head.len() + tail.len());
+        out.put_slice(&head);
+        out.put_slice(&tail);
+        out.freeze()
+    }
+
+    /// [`ParseBody::message`] in two parts, the second sharing the stored text instead of copying it.
+    pub(crate) fn message_parts(&self, name: &str) -> [Bytes; 2] {
+        let len = 4 + name.len() + 1 + self.tail.len();
+        let mut head = BytesMut::with_capacity(5 + name.len() + 1);
+        head.put_u8(b'P');
+        head.put_u32(len as u32);
+        put_cstr(&mut head, name.as_bytes());
+        [head.freeze(), self.tail.clone()]
+    }
+
+    /// Bytes this body costs a client's budget: text and parameter types.
+    fn cost(&self) -> usize {
+        self.tail.len()
     }
 }
 
@@ -107,11 +160,15 @@ impl fmt::Debug for ParseBody {
     }
 }
 
-/// One client's named statements: client name -> (id, body). Unbounded by itself; the session refuses a `Parse`
-/// once [`MAX_CLIENT_STATEMENTS`] names are in use.
+type Entry = (StatementId, Arc<ParseBody>);
+
+/// One client's named statements: client name (raw bytes) -> (id, body). Bounded by the session through
+/// [`ClientStatements::fits`]: at most [`MAX_CLIENT_STATEMENTS`] names and [`MAX_CLIENT_STATEMENT_BYTES`] bytes.
 #[derive(Default)]
 pub struct ClientStatements {
-    map: HashMap<String, (StatementId, Arc<ParseBody>)>,
+    map: HashMap<Vec<u8>, Entry>,
+    /// Sum of name and body bytes of the entries.
+    bytes: usize,
     /// Bumped by `clear`, so that undo records taken before it are ignored.
     generation: u64,
 }
@@ -120,6 +177,7 @@ impl fmt::Debug for ClientStatements {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientStatements")
             .field("len", &self.map.len())
+            .field("bytes", &self.bytes)
             .finish()
     }
 }
@@ -130,24 +188,28 @@ impl ClientStatements {
     }
 
     /// Records `parse` under `client_name`, replacing any entry of that name.
-    pub fn insert(&mut self, client_name: &str, parse: ParseBody) -> StatementId {
+    pub fn insert(&mut self, client_name: &[u8], parse: ParseBody) -> StatementId {
         let id = parse.id;
-        self.map
-            .insert(client_name.to_string(), (id, Arc::new(parse)));
+        self.restore(client_name.to_vec(), (id, Arc::new(parse)));
         id
     }
 
-    pub fn get(&self, client_name: &str) -> Option<(StatementId, Arc<ParseBody>)> {
+    pub fn get(&self, client_name: &[u8]) -> Option<Entry> {
         self.map.get(client_name).cloned()
     }
 
+    pub fn contains(&self, client_name: &[u8]) -> bool {
+        self.map.contains_key(client_name)
+    }
+
     /// Forgets `client_name`; whether it existed.
-    pub fn remove(&mut self, client_name: &str) -> bool {
-        self.map.remove(client_name).is_some()
+    pub fn remove(&mut self, client_name: &[u8]) -> bool {
+        self.take(client_name).is_some()
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.bytes = 0;
         self.generation += 1;
     }
 
@@ -159,12 +221,29 @@ impl ClientStatements {
         self.map.is_empty()
     }
 
-    pub(crate) fn take(&mut self, client_name: &str) -> Option<(StatementId, Arc<ParseBody>)> {
-        self.map.remove(client_name)
+    /// Bytes held: names, query texts and parameter types.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
-    pub(crate) fn restore(&mut self, client_name: String, entry: (StatementId, Arc<ParseBody>)) {
-        self.map.insert(client_name, entry);
+    /// Whether `parse` under the new name `client_name` stays within both limits.
+    pub fn fits(&self, client_name: &[u8], parse: &ParseBody) -> bool {
+        self.map.len() < MAX_CLIENT_STATEMENTS
+            && self.bytes + client_name.len() + parse.cost() <= MAX_CLIENT_STATEMENT_BYTES
+    }
+
+    pub(crate) fn take(&mut self, client_name: &[u8]) -> Option<Entry> {
+        let entry = self.map.remove(client_name)?;
+        self.bytes -= client_name.len() + entry.1.cost();
+        Some(entry)
+    }
+
+    pub(crate) fn restore(&mut self, client_name: Vec<u8>, entry: Entry) {
+        let name_len = client_name.len();
+        self.bytes += name_len + entry.1.cost();
+        if let Some(old) = self.map.insert(client_name, entry) {
+            self.bytes -= name_len + old.1.cost();
+        }
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -281,16 +360,29 @@ pub fn rewrite_parse(msg: &Message, name: &str) -> Bytes {
 /// `msg` (a `Bind`) with its statement name replaced by `name`, framed; the portal and everything after the
 /// statement name are kept. A malformed message comes back unchanged.
 pub fn rewrite_bind(msg: &Message, name: &str) -> Bytes {
-    let parts =
-        split_cstr(&msg.payload).and_then(|(portal, rest)| Some((portal, split_cstr(rest)?.1)));
-    match parts {
-        Some((portal, rest)) => {
-            let mut head = portal.to_vec();
-            head.push(0);
-            with_name(msg.tag, &head, name, rest)
-        }
-        None => frame(msg.tag, &msg.payload),
-    }
+    let [head, tail] = rewrite_bind_parts(msg, name);
+    let mut out = BytesMut::with_capacity(head.len() + tail.len());
+    out.put_slice(&head);
+    out.put_slice(&tail);
+    out.freeze()
+}
+
+/// [`rewrite_bind`] in two parts: the header with the new name, and the rest of the client's message by reference
+/// (parameter values can be large).
+pub fn rewrite_bind_parts(msg: &Message, name: &str) -> [Bytes; 2] {
+    let parts = split_cstr(&msg.payload)
+        .and_then(|(portal, rest)| Some((portal.len(), split_cstr(rest)?.0.len())));
+    let Some((portal, stmt)) = parts else {
+        return [frame(msg.tag, &msg.payload), Bytes::new()];
+    };
+    let rest = msg.payload.slice(portal + 1 + stmt + 1..);
+    let len = 4 + portal + 1 + name.len() + 1 + rest.len();
+    let mut head = BytesMut::with_capacity(5 + portal + name.len() + 2);
+    head.put_u8(msg.tag);
+    head.put_u32(len as u32);
+    put_cstr(&mut head, &msg.payload[..portal]);
+    put_cstr(&mut head, name.as_bytes());
+    [head.freeze(), rest]
 }
 
 /// `msg` (a `Describe`) with its target name replaced by `name`, framed. A malformed message comes back unchanged.
@@ -305,77 +397,272 @@ pub fn rewrite_describe(msg: &Message, name: &str) -> Bytes {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Deallocate {
     All,
-    Name(String),
+    /// The statement name as bytes: folded to lower case (ASCII only, as PostgreSQL does) unless quoted.
+    Name(Vec<u8>),
 }
 
-/// Recognises `DEALLOCATE [PREPARE] { name | ALL }` with optional trailing semicolons and whitespace, and nothing
-/// else (no comments, no second statement). Unquoted names fold to lower case as PostgreSQL does; quoted names keep
-/// their case, with `""` for a quote.
-pub fn parse_deallocate(sql: &str) -> Option<Deallocate> {
-    #[derive(PartialEq)]
-    enum Tok {
-        Word(String),
-        Quoted(String),
-        Semi,
-    }
-    let b = sql.as_bytes();
+/// A token of SQL text, as far as the proxy needs to tell statements apart.
+#[derive(Debug, PartialEq, Eq)]
+enum Tok {
+    /// An unquoted identifier or key word, ASCII letters folded to lower case.
+    Word(Vec<u8>),
+    /// A double-quoted identifier, `""` unescaped.
+    Quoted(Vec<u8>),
+    /// A `U&"..."` identifier: its body with the escapes decoded as far as the proxy can (see [`unicode_ident`]).
+    Unicode(Option<Vec<u8>>),
+    Semi,
+    Comment,
+    /// Anything else: literals, numbers, operators, punctuation, parameters.
+    Other,
+}
+
+fn is_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_' || c >= 0x80
+}
+
+fn is_ident_char(c: u8) -> bool {
+    is_ident_start(c) || c.is_ascii_digit() || c == b'$'
+}
+
+/// Splits `sql` into tokens the way PostgreSQL's scanner delimits them: comments (nested `/* */` and `--`), string
+/// literals (`'...'`, `E'...'`, dollar-quoted), quoted identifiers. `backslash_quotes`: a backslash escapes the next
+/// byte in every `'...'` literal (`standard_conforming_strings = off`); in `E'...'` it always does. `None` if a
+/// literal, identifier or comment is not terminated (the server rejects such text).
+fn lex(sql: &[u8], backslash_quotes: bool) -> Option<Vec<Tok>> {
     let mut toks = Vec::new();
     let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
+    while i < sql.len() {
+        let c = sql[i];
+        let next = sql.get(i + 1).copied();
         if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
             i += 1;
         } else if c == b';' {
             toks.push(Tok::Semi);
             i += 1;
-        } else if c == b'"' {
-            let mut name = String::new();
-            let mut j = i + 1;
-            loop {
-                let end = j + sql[j..].find('"')?;
-                name.push_str(&sql[j..end]);
-                if b.get(end + 1) == Some(&b'"') {
-                    name.push('"');
-                    j = end + 2;
-                } else {
-                    i = end + 1;
-                    break;
+        } else if c == b'-' && next == Some(b'-') {
+            i = sql[i..]
+                .iter()
+                .position(|&b| b == b'\n' || b == b'\r')
+                .map_or(sql.len(), |p| i + p);
+            toks.push(Tok::Comment);
+        } else if c == b'/' && next == Some(b'*') {
+            let mut depth = 1;
+            i += 2;
+            while depth > 0 {
+                match (sql.get(i)?, sql.get(i + 1)) {
+                    (b'/', Some(b'*')) => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    (b'*', Some(b'/')) => {
+                        depth -= 1;
+                        i += 2;
+                    }
+                    _ => i += 1,
                 }
             }
-            if name.is_empty() {
-                return None;
+            toks.push(Tok::Comment);
+        } else if c == b'\'' {
+            // E'...' (the E directly before the quote) always takes backslash escapes.
+            let prefixed_e = i > 0
+                && is_ident_char(sql[i - 1])
+                && matches!(toks.last(), Some(Tok::Word(w)) if w == b"e");
+            let escapes = backslash_quotes || prefixed_e;
+            i = skip_quoted(sql, i, b'\'', escapes)?;
+            toks.push(Tok::Other);
+        } else if c == b'"' {
+            let (body, end) = quoted_ident(sql, i)?;
+            i = end;
+            toks.push(Tok::Quoted(body));
+        } else if (c == b'u' || c == b'U') && next == Some(b'&') && sql.get(i + 2) == Some(&b'"') {
+            let (body, end) = quoted_ident(sql, i + 2)?;
+            i = end;
+            toks.push(Tok::Unicode(unicode_ident(&body)));
+        } else if (c == b'u' || c == b'U') && next == Some(b'&') && sql.get(i + 2) == Some(&b'\'') {
+            i = skip_quoted(sql, i + 2, b'\'', false)?;
+            toks.push(Tok::Other);
+        } else if c == b'$' {
+            // `$tag$...$tag$` or `$$...$$`; otherwise a parameter such as `$1`.
+            let tag_end = sql[i + 1..]
+                .iter()
+                .position(|&b| !is_ident_char(b) || b == b'$')
+                .map(|p| i + 1 + p);
+            let is_tag = tag_end
+                .is_some_and(|e| sql[e] == b'$' && (e == i + 1 || is_ident_start(sql[i + 1])));
+            if let (true, Some(e)) = (is_tag, tag_end) {
+                let tag = &sql[i..=e];
+                let body = e + 1;
+                let close = sql[body..].windows(tag.len()).position(|w| w == tag)?;
+                i = body + close + tag.len();
+            } else {
+                i += 1;
+                while i < sql.len() && sql[i].is_ascii_digit() {
+                    i += 1;
+                }
             }
-            toks.push(Tok::Quoted(name));
-        } else if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
+            toks.push(Tok::Other);
+        } else if is_ident_start(c) {
             let start = i;
-            while i < b.len()
-                && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 0x80)
-            {
+            while i < sql.len() && is_ident_char(sql[i]) {
                 i += 1;
             }
             toks.push(Tok::Word(sql[start..i].to_ascii_lowercase()));
+        } else if c.is_ascii_digit() {
+            while i < sql.len()
+                && (sql[i].is_ascii_alphanumeric() || sql[i] == b'.' || sql[i] == b'_')
+            {
+                i += 1;
+            }
+            toks.push(Tok::Other);
         } else {
-            return None;
+            i += 1;
+            toks.push(Tok::Other);
         }
     }
+    Some(toks)
+}
+
+/// The index after the literal quoted by `q` that starts at `start`; `''` (doubled) continues it.
+fn skip_quoted(sql: &[u8], start: usize, q: u8, escapes: bool) -> Option<usize> {
+    let mut i = start + 1;
+    loop {
+        let c = *sql.get(i)?;
+        if escapes && c == b'\\' {
+            i += 2;
+        } else if c == q {
+            if sql.get(i + 1) == Some(&q) {
+                i += 2;
+            } else {
+                return Some(i + 1);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The body of the `"..."` identifier at `start`, unescaped, and the index after it.
+fn quoted_ident(sql: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    let end = skip_quoted(sql, start, b'"', false)?;
+    let mut out = Vec::new();
+    let mut j = start + 1;
+    while j < end - 1 {
+        out.push(sql[j]);
+        j += if sql[j] == b'"' { 2 } else { 1 };
+    }
+    Some((out, end))
+}
+
+/// The body of a `U&"..."` identifier with `\XXXX`, `\+XXXXXX` and `\\` decoded to UTF-8. `None` when the proxy
+/// cannot tell what it names: an invalid escape, or (decided by the caller) a `UESCAPE` clause changing the escape
+/// character.
+fn unicode_ident(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] != b'\\' {
+            out.push(body[i]);
+            i += 1;
+            continue;
+        }
+        let (digits, skip) = match body.get(i + 1) {
+            Some(b'\\') => {
+                out.push(b'\\');
+                i += 2;
+                continue;
+            }
+            Some(b'+') => (body.get(i + 2..i + 8)?, 8),
+            _ => (body.get(i + 1..i + 5)?, 5),
+        };
+        let code = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+        let ch = char::from_u32(code)?;
+        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        i += skip;
+    }
+    Some(out)
+}
+
+/// Recognises `DEALLOCATE [PREPARE] { name | ALL }` with optional trailing semicolons and whitespace, and nothing
+/// else (no comments, no second statement). Unquoted names fold to lower case as PostgreSQL does; quoted names keep
+/// their case, with `""` for a quote.
+pub fn parse_deallocate(sql: &[u8]) -> Option<Deallocate> {
+    let mut toks = lex(sql, false)?;
     while toks.last() == Some(&Tok::Semi) {
         toks.pop();
     }
     let rest = match toks.split_first()? {
-        (Tok::Word(w), rest) if w == "deallocate" => rest,
+        (Tok::Word(w), rest) if w == b"deallocate" => rest,
         _ => return None,
     };
     let target = match rest {
-        [Tok::Word(p), t] if p == "prepare" => t,
+        [Tok::Word(p), t] if p == b"prepare" => t,
         [t] => t,
         _ => return None,
     };
     match target {
-        Tok::Word(w) if w == "all" => Some(Deallocate::All),
-        Tok::Word(w) if w != "prepare" => Some(Deallocate::Name(w.clone())),
-        Tok::Quoted(q) => Some(Deallocate::Name(q.clone())),
+        Tok::Word(w) if w == b"all" => Some(Deallocate::All),
+        Tok::Word(w) if w != b"prepare" => Some(Deallocate::Name(w.clone())),
+        Tok::Quoted(q) if !q.is_empty() => Some(Deallocate::Name(q.clone())),
         _ => None,
     }
+}
+
+/// Whether `name` has the shape of a statement name the proxy uses on the server, [`StatementId::server_name`].
+pub fn is_server_name(name: &[u8]) -> bool {
+    name.len() == 21
+        && name.starts_with(b"ARCO_")
+        && name[5..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+/// Whether SQL text `PREPARE`s or `DEALLOCATE`s a statement under a name of the proxy's server-side shape
+/// ([`is_server_name`]), anywhere outside literals and comments: such text could replace or drop a statement other
+/// clients share. Unquoted names fold to lower case, so only a quoted (or `U&"..."`) name can match.
+///
+/// The text is checked both with and without backslash escapes in ordinary literals, since the server's
+/// `standard_conforming_strings` is not known here, and a `U&"..."` name whose escapes the proxy cannot decode
+/// counts as a match. Text that does not lex (an unterminated literal) is rejected by the server anyway.
+///
+/// Residual gap: SQL the server builds and runs itself — `EXECUTE` in PL/pgSQL (`DO` blocks, functions), and
+/// statements a function runs through SPI — is not visible here. A statement dropped that way makes the proxy's
+/// cache disagree with the server; the connection is then discarded at the end of its transaction (see
+/// `Replies::poisoned`), and the shared names are unpredictable (keyed by a per-process secret).
+pub fn touches_server_names(sql: &[u8]) -> bool {
+    // Cheap filter: a matching name contains `ARCO_` literally, unless spelled with U& escapes.
+    let plausible = sql.windows(5).any(|w| w.eq_ignore_ascii_case(b"arco_")) || sql.contains(&b'&');
+    plausible && (scan_server_names(sql, false) || scan_server_names(sql, true))
+}
+
+fn scan_server_names(sql: &[u8], backslash_quotes: bool) -> bool {
+    let Some(toks) = lex(sql, backslash_quotes) else {
+        return false;
+    };
+    let uescape = toks
+        .iter()
+        .any(|t| matches!(t, Tok::Word(w) if w == b"uescape"));
+    let toks: Vec<&Tok> = toks.iter().filter(|t| **t != Tok::Comment).collect();
+    let reserved = |t: &Tok| match t {
+        Tok::Quoted(q) => is_server_name(q),
+        Tok::Unicode(Some(q)) => uescape || is_server_name(q),
+        Tok::Unicode(None) => true,
+        _ => false,
+    };
+    toks.iter().enumerate().any(|(i, t)| {
+        let Tok::Word(w) = t else {
+            return false;
+        };
+        if w != b"prepare" && w != b"deallocate" {
+            return false;
+        }
+        match toks.get(i + 1) {
+            Some(Tok::Word(p)) if w == b"deallocate" && p == b"prepare" => {
+                toks.get(i + 2).is_some_and(|t| reserved(t))
+            }
+            Some(t) => reserved(t),
+            None => false,
+        }
+    })
 }
 
 /// The C string at the start of `b` and what follows its NUL.
@@ -384,8 +671,8 @@ pub(crate) fn split_cstr(b: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&b[..end], &b[end + 1..]))
 }
 
-fn put_cstr(out: &mut BytesMut, s: &str) {
-    out.put_slice(s.as_bytes());
+fn put_cstr(out: &mut BytesMut, s: &[u8]) {
+    out.put_slice(s);
     out.put_u8(0);
 }
 
@@ -398,7 +685,7 @@ fn frame(tag: u8, payload: &[u8]) -> Bytes {
 fn with_name(tag: u8, head: &[u8], name: &str, rest: &[u8]) -> Bytes {
     let mut payload = BytesMut::with_capacity(head.len() + name.len() + 1 + rest.len());
     payload.put_slice(head);
-    put_cstr(&mut payload, name);
+    put_cstr(&mut payload, name.as_bytes());
     payload.put_slice(rest);
     frame(tag, &payload)
 }
@@ -427,8 +714,12 @@ mod tests {
         p
     }
 
+    fn key() -> StatementKey {
+        StatementKey::from_bytes([7; 32])
+    }
+
     fn body(sql: &str, types: &[u32]) -> ParseBody {
-        ParseBody::decode(&parse_payload("any", sql, types))
+        ParseBody::decode(&parse_payload("any", sql, types), &key())
             .expect("well-formed")
             .1
     }
@@ -443,24 +734,27 @@ mod tests {
     fn same_text_same_id_across_clients() {
         let mut a = ClientStatements::new();
         let mut b = ClientStatements::new();
-        let ia = a.insert("s1", body("select $1", &[23]));
-        let ib = b.insert("pdo_stmt_00000001", body("select $1", &[23]));
+        let ia = a.insert(b"s1", body("select $1", &[23]));
+        let ib = b.insert(b"pdo_stmt_00000001", body("select $1", &[23]));
         assert_eq!(ia, ib);
         let name = ia.server_name();
         assert_eq!(name, ib.server_name());
         assert!(name.starts_with("ARCO_") && name.len() == 21, "{name}");
         assert!(name[5..].bytes().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(ia, a.insert("s2", body("select $2", &[23])));
-        assert_eq!(a.get("s1").map(|(id, _)| id), Some(ia));
-        assert_eq!(a.get("s1").unwrap().1.id(), ia);
+        assert_ne!(ia, a.insert(b"s2", body("select $2", &[23])));
+        assert_eq!(a.get(b"s1").map(|(id, _)| id), Some(ia));
+        assert_eq!(a.get(b"s1").unwrap().1.id(), ia);
         assert_eq!(a.len(), 2);
-        assert!(a.remove("s1"));
-        assert!(!a.remove("s1"));
-        assert!(a.get("s1").is_none());
+        assert!(a.remove(b"s1"));
+        assert!(!a.remove(b"s1"));
+        assert!(a.get(b"s1").is_none());
         a.clear();
-        assert!(a.get("s2").is_none());
+        assert!(a.get(b"s2").is_none());
         assert!(a.is_empty());
-        assert!(b.get("pdo_stmt_00000001").is_some(), "clients are separate");
+        assert!(
+            b.get(b"pdo_stmt_00000001").is_some(),
+            "clients are separate"
+        );
     }
 
     #[test]
@@ -503,23 +797,26 @@ mod tests {
     #[test]
     fn parse_deallocate_forms() {
         use Deallocate::{All, Name};
-        let name = |s: &str| Some(Name(s.to_string()));
-        assert_eq!(parse_deallocate("DEALLOCATE x"), name("x"));
-        assert_eq!(parse_deallocate("deallocate prepare \"x\""), name("x"));
-        assert_eq!(parse_deallocate("DEALLOCATE ALL;"), Some(All));
-        assert_eq!(parse_deallocate("DEALLOCATE PREPARE all"), Some(All));
-        assert_eq!(parse_deallocate("  deallocate  x ;  \n\t"), name("x"));
+        let name = |s: &[u8]| Some(Name(s.to_vec()));
+        let p = |s: &str| parse_deallocate(s.as_bytes());
+        assert_eq!(p("DEALLOCATE x"), name(b"x"));
+        assert_eq!(p("deallocate prepare \"x\""), name(b"x"));
+        assert_eq!(p("DEALLOCATE ALL;"), Some(All));
+        assert_eq!(p("DEALLOCATE PREPARE all"), Some(All));
+        assert_eq!(p("  deallocate  x ;  \n\t"), name(b"x"));
         assert_eq!(
-            parse_deallocate("DEALLOCATE pdo_stmt_0000000a"),
-            name("pdo_stmt_0000000a")
+            p("DEALLOCATE pdo_stmt_0000000a"),
+            name(b"pdo_stmt_0000000a")
         );
         // Unquoted names fold to lower case, quoted ones keep case and doubled quotes.
-        assert_eq!(parse_deallocate("DEALLOCATE Pdo_Stmt"), name("pdo_stmt"));
+        assert_eq!(p("DEALLOCATE Pdo_Stmt"), name(b"pdo_stmt"));
+        assert_eq!(p("DEALLOCATE \"My \"\"S\"\"\""), name(b"My \"S\""));
+        assert_eq!(p("DEALLOCATE \"ALL\""), name(b"ALL"));
+        // Names are bytes: text in another client encoding is not UTF-8.
         assert_eq!(
-            parse_deallocate("DEALLOCATE \"My \"\"S\"\"\""),
-            name("My \"S\"")
+            parse_deallocate(b"DEALLOCATE \"caf\xe9\""),
+            name(b"caf\xe9")
         );
-        assert_eq!(parse_deallocate("DEALLOCATE \"ALL\""), name("ALL"));
         for not in [
             "select 'deallocate x'",
             "DEALLOCATE",
@@ -533,7 +830,97 @@ mod tests {
             "DEALLOCATE x -- comment",
             "DISCARD ALL",
         ] {
-            assert_eq!(parse_deallocate(not), None, "{not}");
+            assert_eq!(p(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn statement_ids_depend_on_the_process_key() {
+        let payload = parse_payload("s", "select $1", &[23]);
+        let id = |k: [u8; 32]| {
+            ParseBody::decode(&payload, &StatementKey::from_bytes(k))
+                .unwrap()
+                .1
+                .id()
+        };
+        assert_eq!(id([1; 32]), id([1; 32]), "same key, same name");
+        assert_ne!(id([1; 32]), id([2; 32]), "another key, another name");
+        assert_ne!(id([1; 32]).server_name(), id([2; 32]).server_name());
+        let random = StatementKey::random().expect("OS RNG");
+        assert!(!format!("{random:?}").contains(|c: char| c.is_ascii_digit()));
+        assert!(is_server_name(id([1; 32]).server_name().as_bytes()));
+    }
+
+    #[test]
+    fn client_statement_bytes_are_bounded() {
+        let mut c = ClientStatements::new();
+        let big = "x".repeat(20 * 1024 * 1024);
+        for i in 0..3 {
+            let b = body(&format!("select '{big}' -- {i}"), &[]);
+            assert!(c.fits(b"n", &b));
+            c.insert(format!("n{i}").as_bytes(), b);
+        }
+        let fourth = body(&format!("select '{big}' -- 3"), &[]);
+        assert!(!c.fits(b"n3", &fourth), "beyond 64 MiB");
+        let used = c.bytes();
+        assert!(used > 60 * 1024 * 1024 && used <= MAX_CLIENT_STATEMENT_BYTES);
+        // Replacing an entry returns the old one's bytes; removing returns its own.
+        c.insert(b"n0", body("select 1", &[]));
+        assert!(c.bytes() < 41 * 1024 * 1024);
+        assert!(c.fits(b"n3", &fourth));
+        assert!(c.remove(b"n1"));
+        assert!(c.remove(b"n2"));
+        assert_eq!(c.bytes(), 2 + body("select 1", &[]).tail.len());
+        let taken = c.take(b"n0").unwrap();
+        assert_eq!(c.bytes(), 0);
+        c.restore(b"n0".to_vec(), taken);
+        assert_eq!(c.bytes(), 2 + body("select 1", &[]).tail.len());
+        c.clear();
+        assert_eq!(c.bytes(), 0);
+        // The count limit holds as well.
+        for i in 0..MAX_CLIENT_STATEMENTS {
+            c.insert(format!("s{i}").as_bytes(), body("select 1", &[]));
+        }
+        assert!(!c.fits(b"one_more", &body("select 1", &[])));
+    }
+
+    #[test]
+    fn sql_touching_server_names_is_recognised() {
+        let name = "\"ARCO_0123456789abcdef\"";
+        for sql in [
+            format!("PREPARE {name} AS select 1"),
+            format!("prepare {name}(int) as select $1"),
+            format!("DEALLOCATE {name}"),
+            format!("deallocate prepare {name};"),
+            format!("select 1; DEALLOCATE {name}"),
+            format!("/* x */ DEALLOCATE /* y */ {name}"),
+            format!("select 'a''b'; DEALLOCATE {name}"),
+            format!("select $q$x$q$; DEALLOCATE {name}"),
+            "DEALLOCATE U&\"\\0041RCO_0123456789abcdef\"".to_string(),
+            "DEALLOCATE U&\"!0041RCO_0123456789abcdef\" UESCAPE '!'".to_string(),
+            // Visible with standard_conforming_strings on (off, the literal never ends).
+            format!("select 'a\\'; DEALLOCATE {name}; select 1"),
+            // Hidden in a literal with it on, visible with it off.
+            format!("select 'a\\''; DEALLOCATE {name}; select 1 --'"),
+        ] {
+            assert!(touches_server_names(sql.as_bytes()), "{sql}");
+        }
+        for sql in [
+            format!("select 'DEALLOCATE {name}'"),
+            format!("select E'\\' DEALLOCATE {name}'"),
+            format!("select $$PREPARE {name} AS select 1$$"),
+            format!("select $tag$ DEALLOCATE {name} $tag$"),
+            format!("select 1 -- DEALLOCATE {name}"),
+            format!("select 1 /* PREPARE {name} /* nested */ AS select 1 */"),
+            "PREPARE arco_users AS select 1".to_string(),
+            "PREPARE ARCO_0123456789abcdef AS select 1".to_string(),
+            "DEALLOCATE \"ARCO_0123456789ABCDEF\"".to_string(),
+            "DEALLOCATE \"ARCO_users\"".to_string(),
+            format!("select {name} from t"),
+            "PREPARE TRANSACTION 'ARCO_0123456789abcdef'".to_string(),
+            "select * from arco_0123456789abcdef".to_string(),
+        ] {
+            assert!(!touches_server_names(sql.as_bytes()), "{sql}");
         }
     }
 
@@ -567,18 +954,18 @@ mod tests {
     #[test]
     fn decode_rejects_malformed_parse() {
         let good = parse_payload("s", "select 1", &[23, 25]);
-        assert!(ParseBody::decode(&good).is_some());
+        assert!(ParseBody::decode(&good, &key()).is_some());
         for bad in [
             &good[..good.len() - 1],         // truncated type list
             &good[..3],                      // no query terminator
             &[b's', 0, b'q', 0, 0xff, 0xff], // negative count
             &[b's', 0, b'q', 0, 0],          // short count
         ] {
-            assert!(ParseBody::decode(bad).is_none(), "{bad:?}");
+            assert!(ParseBody::decode(bad, &key()).is_none(), "{bad:?}");
         }
         let mut trailing = good.clone();
         trailing.push(0);
-        assert!(ParseBody::decode(&trailing).is_none());
+        assert!(ParseBody::decode(&trailing, &key()).is_none());
     }
 
     #[test]
@@ -586,7 +973,7 @@ mod tests {
         let b = body("select secret_column", &[]);
         assert!(!format!("{b:?}").contains("secret"));
         let mut c = ClientStatements::new();
-        c.insert("hidden_name", b);
+        c.insert(b"hidden_name", b);
         assert!(!format!("{c:?}").contains("hidden"));
         assert!(!format!("{c:?}").contains("secret"));
     }

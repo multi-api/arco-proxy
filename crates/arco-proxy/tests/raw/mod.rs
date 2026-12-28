@@ -243,6 +243,11 @@ impl RawClient {
         self.until_ready().await
     }
 
+    /// The next message, or `None` once the peer has closed the connection.
+    pub async fn try_recv(&mut self) -> Option<Message> {
+        read_message(&mut self.stream, &mut self.buf).await.ok()
+    }
+
     /// Sends a simple Query.
     pub async fn send_query(&mut self, sql: &str) {
         let mut p = sql.as_bytes().to_vec();

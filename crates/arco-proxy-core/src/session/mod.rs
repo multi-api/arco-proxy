@@ -57,9 +57,12 @@ use crate::protocol::{
     CodecError, MAX_MESSAGE_LEN, Message, backend_key_data, command_complete, error_response,
     parameter_status, ready_for_query, write_message,
 };
+use crate::server::WritePos;
 use crate::server::{ServerConn, ServerError};
-use extended::{Event, Replies, Request};
-use statements::{ClientStatements, Deallocate, parse_deallocate};
+use extended::{Event, IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Replies, Request};
+use statements::{
+    ClientStatements, Deallocate, StatementKey, parse_deallocate, touches_server_names,
+};
 use stream::{ClientStream, FrontendReader};
 
 /// Startup, TLS and authentication must finish within this time, so a stalled client holds only a socket.
@@ -73,6 +76,9 @@ const FLUSH_AT: usize = 64 * 1024;
 /// Bound on the extended-protocol messages buffered until `Sync` or `Flush`: one message of the largest size the
 /// codec accepts plus room for the small messages around it.
 const MAX_BATCH_BYTES: usize = MAX_MESSAGE_LEN + 64 * 1024;
+/// What each buffered message costs the batch budget beyond its wire size: the proxy's own bookkeeping, so that a
+/// flood of empty messages is bounded as well.
+const MESSAGE_OVERHEAD: usize = 64;
 
 const UPSTREAM_UNAVAILABLE: &str = "could not open a server connection";
 const SERVER_LOST: &str = "the server connection was lost";
@@ -80,6 +86,9 @@ const NO_CONNECTION: &str = "no server connection available";
 const SHUTTING_DOWN: &str = "terminating connection because the proxy is shutting down";
 const BATCH_TOO_LARGE: &str = "extended query batch exceeds 64 MiB before Sync or Flush";
 const COPY_BOTH_UNSUPPORTED: &str = "COPY BOTH mode (replication) is not supported";
+const FUNCTION_CALL_UNSUPPORTED: &str = "function call protocol is not supported";
+const FUNCTION_CALL_IN_BATCH: &str =
+    "function call protocol is not supported inside an extended query batch";
 
 /// Why a session ended abnormally. Messages are fixed text: never a password, query or server-provided string.
 #[derive(Debug)]
@@ -148,6 +157,8 @@ pub struct Shared<C: Connector> {
     verifiers: HashMap<PoolKey, ScramVerifier>,
     /// Key for the salts shown to unknown (database, user) pairs; random per process, from the OS RNG.
     unknown_secret: Zeroizing<[u8; 32]>,
+    /// Key of the server-side statement names; random per process, from the OS RNG.
+    statement_key: StatementKey,
     tls: Option<TlsAcceptor>,
     server_params: Mutex<HashMap<PoolKey, ServerParams>>,
     clients: AtomicUsize,
@@ -169,6 +180,9 @@ impl<C: Connector> Shared<C> {
         OsRng.try_fill_bytes(&mut unknown_secret[..]).map_err(|_| {
             ConfigError::Parse("the operating system's random number generator failed".into())
         })?;
+        let statement_key = StatementKey::random().ok_or_else(|| {
+            ConfigError::Parse("the operating system's random number generator failed".into())
+        })?;
         let cfg = config.clone();
         // Each verifier is derived once, so a pool's salt is stable for the life of the process.
         let verifiers = tokio::task::spawn_blocking(move || {
@@ -186,6 +200,7 @@ impl<C: Connector> Shared<C> {
             auth_limiter: AuthLimiter::new(),
             verifiers,
             unknown_secret,
+            statement_key,
             tls,
             server_params: Mutex::new(HashMap::new()),
             clients: AtomicUsize::new(0),
@@ -338,6 +353,7 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         batch_bytes: 0,
         replies: Replies::default(),
         unsynced: false,
+        poisoned: false,
     };
     let params = match shared.client_params(&session.pool).await {
         Ok(p) => p,
@@ -386,6 +402,9 @@ struct Session<S, C: Connector> {
     replies: Replies,
     /// Extended-protocol messages reached the server after its last ReadyForQuery.
     unsynced: bool,
+    /// The held connection's prepared statements are not what the proxy recorded: discard it instead of releasing
+    /// it when its transaction ends.
+    poisoned: bool,
 }
 
 enum Next {
@@ -442,11 +461,18 @@ where
                 }
                 // Inside a batch they go along: a COPY in it may read them.
                 b'd' | b'c' | b'f' if !self.extended_idle() => self.buffer(msg).await?,
+                // A ReadyForQuery now would tell the client its batch was answered: close the session instead.
+                b'F' if !self.extended_idle() => {
+                    self.farewell("0A000", FUNCTION_CALL_IN_BATCH).await;
+                    return Err(SessionError::Protocol(
+                        "function call inside an extended query batch",
+                    ));
+                }
                 b'F' => {
                     self.out.extend_from_slice(&error_response(
                         "ERROR",
                         "0A000",
-                        "function call protocol is not supported",
+                        FUNCTION_CALL_UNSUPPORTED,
                     ));
                     let status = self.tx_status();
                     self.out.extend_from_slice(&ready_for_query(status));
@@ -521,10 +547,14 @@ where
     }
 
     /// A simple Query: check out a connection if none is held, forward, relay the reply. A query that is exactly a
-    /// `DEALLOCATE` of the client's own statements is answered here.
+    /// `DEALLOCATE` is answered here, and SQL that would touch the proxy's shared statement names is refused.
     async fn query(&mut self, msg: &Message) -> Result<(), SessionError> {
-        if self.deallocate(msg) {
-            return self.flush().await;
+        let sql = extended::query_text(msg);
+        if touches_server_names(sql) {
+            return self.refuse("42939", RESERVED_NAME).await;
+        }
+        if let Some(d) = parse_deallocate(sql) {
+            return self.deallocate(d).await;
         }
         let in_transaction = self.checkout.is_some();
         if self.checkout.is_none() && !self.checkout().await? {
@@ -540,33 +570,45 @@ where
         self.relay(in_transaction).await
     }
 
-    /// Answers `DEALLOCATE name` for a statement of the client's and `DEALLOCATE ALL` without a server, as
-    /// PostgreSQL would (prepared statements are not transactional). Returns false, changing nothing, for anything
-    /// else: other queries, names the client did not prepare through the protocol (left to the server, which
-    /// knows SQL-level `PREPARE`s), and a failed transaction (the server reports the error).
-    fn deallocate(&mut self, msg: &Message) -> bool {
-        let Some(sql) = msg
-            .payload
-            .strip_suffix(&[0])
-            .and_then(|b| std::str::from_utf8(b).ok())
-        else {
-            return false;
-        };
+    /// Answers `DEALLOCATE name` and `DEALLOCATE ALL` without forwarding them, as PostgreSQL would: the client's
+    /// statements are all the proxy's (prepared statements are not transactional). An unknown name is an error, and
+    /// in a failed transaction every `DEALLOCATE` is.
+    async fn deallocate(&mut self, d: Deallocate) -> Result<(), SessionError> {
         let status = self.tx_status();
         if status == b'E' {
-            return false;
+            return self.refuse("25P02", IN_FAILED_TRANSACTION).await;
         }
-        let tag = match parse_deallocate(sql) {
-            Some(Deallocate::All) => {
+        let tag = match d {
+            Deallocate::All => {
                 self.statements.clear();
                 "DEALLOCATE ALL"
             }
-            Some(Deallocate::Name(name)) if self.statements.remove(&name) => "DEALLOCATE",
-            _ => return false,
+            Deallocate::Name(name) if self.statements.remove(&name) => "DEALLOCATE",
+            Deallocate::Name(name) => {
+                let message = format!(
+                    "prepared statement \"{}\" does not exist",
+                    String::from_utf8_lossy(&name)
+                );
+                return self.refuse("26000", &message).await;
+            }
         };
         self.out.extend_from_slice(&command_complete(tag));
         self.out.extend_from_slice(&ready_for_query(status));
-        true
+        self.flush().await
+    }
+
+    /// Fails a simple Query with `ERROR sqlstate message` without running it. Outside a transaction that is answered
+    /// here; inside one the server must fail too (the transaction is aborted, as for any error), so a probe is sent
+    /// in its place.
+    async fn refuse(&mut self, sqlstate: &str, message: &str) -> Result<(), SessionError> {
+        if self.checkout.is_none() {
+            self.out
+                .extend_from_slice(&error_response("ERROR", sqlstate, message));
+            self.out.extend_from_slice(&ready_for_query(b'I'));
+            return self.flush().await;
+        }
+        let plan = extended::refuse_query(sqlstate, message);
+        self.send_plan(plan).await
     }
 
     /// Relays server messages to the client up to ReadyForQuery. Releases the connection there if the server is
@@ -593,7 +635,7 @@ where
             match msg.tag {
                 b'Z' => {
                     if conn.tx_status() == b'I' {
-                        self.checkout.take().expect("held").release();
+                        self.release();
                     }
                     return self.flush_or_drop().await;
                 }
@@ -610,7 +652,7 @@ where
 
     /// Adds an extended-protocol message to the batch.
     async fn buffer(&mut self, msg: Message) -> Result<(), SessionError> {
-        self.batch_bytes += 5 + msg.payload.len();
+        self.batch_bytes += batch_cost(&msg);
         if self.batch_bytes > MAX_BATCH_BYTES {
             self.batch = Vec::new();
             // A transaction the client believes intact cannot go on without these messages: close the session.
@@ -626,7 +668,7 @@ where
         self.batch_bytes = 0;
         let mut reqs = Vec::with_capacity(self.batch.len());
         for msg in std::mem::take(&mut self.batch) {
-            match extended::decode(msg) {
+            match extended::decode(msg, &self.shared.statement_key) {
                 Ok(r) => reqs.push(r),
                 Err(_) => {
                     self.farewell("08P01", "invalid message from the client")
@@ -658,7 +700,14 @@ where
             }
         }
         let conn = self.checkout.as_mut().expect("checked out above");
-        let plan = extended::plan(reqs, &mut self.statements, conn.statements_mut());
+        let failed_tx = conn.tx_status() == b'E';
+        let plan = extended::plan(reqs, &mut self.statements, conn.statements_mut(), failed_tx);
+        self.send_plan(plan).await
+    }
+
+    /// Sends a planned batch on the held connection and relays the replies.
+    async fn send_plan(&mut self, plan: Plan) -> Result<(), SessionError> {
+        let conn = self.checkout.as_mut().expect("a plan needs a connection");
         self.unsynced = true;
         self.replies.push(plan.slots);
         self.replies
@@ -667,12 +716,12 @@ where
     }
 
     /// Writes `batch` to the server while relaying its replies, then relays the rest of them.
-    async fn exchange(&mut self, batch: &[u8]) -> Result<(), SessionError> {
-        let mut written = 0;
+    async fn exchange(&mut self, batch: &crate::server::Outgoing) -> Result<(), SessionError> {
+        let mut pos = WritePos::default();
         let mut client_copy = false;
         // A ReadyForQuery that releases the connection can only follow the last byte, but stop if it did.
         while let Some(conn) = self.checkout.as_mut() {
-            match conn.send_or_recv(batch, &mut written).await {
+            match conn.send_or_recv(batch, &mut pos).await {
                 Ok(Some(msg)) => client_copy |= self.on_server(msg).await?,
                 Ok(None) => break,
                 Err(_) => return self.server_lost().await,
@@ -714,6 +763,9 @@ where
             &mut self.statements,
             conn.statements_mut(),
         );
+        if self.replies.take_poisoned() {
+            self.poisoned = true;
+        }
         match event {
             Err(_) => self.desync().await.map(|()| false),
             Ok(Event::Relayed) => {
@@ -742,7 +794,7 @@ where
                     return self.desync().await.map(|()| false);
                 }
                 if conn.tx_status() == b'I' {
-                    self.checkout.take().expect("held").release();
+                    self.release();
                 }
                 self.flush_or_drop().await?;
                 Ok(false)
@@ -842,8 +894,23 @@ where
     }
 
     fn drop_connection(&mut self) {
+        self.poisoned = false;
         if let Some(c) = self.checkout.take() {
             c.discard();
+        }
+    }
+
+    /// Returns the held connection to its pool at the end of a transaction, or closes it if its prepared statements
+    /// are out of step with the proxy's record.
+    fn release(&mut self) {
+        let Some(conn) = self.checkout.take() else {
+            return;
+        };
+        if std::mem::take(&mut self.poisoned) {
+            log_poisoned(self.pool.key());
+            conn.discard();
+        } else {
+            conn.release();
         }
     }
 
@@ -859,6 +926,11 @@ where
         let Some(mut conn) = self.checkout.take() else {
             return;
         };
+        if std::mem::take(&mut self.poisoned) {
+            log_poisoned(self.pool.key());
+            conn.discard();
+            return;
+        }
         if self.unsynced {
             // Extended-protocol messages ran without a Sync: their implicit transaction is still open (a Sync now
             // would commit it). ROLLBACK aborts it; after an error the server only listens for Sync, which then
@@ -886,6 +958,19 @@ where
             _ => conn.discard(),
         }
     }
+}
+
+fn log_poisoned(key: &PoolKey) {
+    eprintln!(
+        "arco-proxy: pool {}/{}: a server connection's prepared statements changed outside the proxy; connection closed",
+        key.database, key.user
+    );
+}
+
+/// What a buffered extended-protocol message counts against [`MAX_BATCH_BYTES`]: its size on the wire plus
+/// [`MESSAGE_OVERHEAD`].
+fn batch_cost(msg: &Message) -> usize {
+    5 + msg.payload.len() + MESSAGE_OVERHEAD
 }
 
 /// Sends Sync and reads up to ReadyForQuery.
@@ -1102,6 +1187,25 @@ mod tests {
         .expect("the session must not hang on CopyBothResponse");
         let _ = session.await.unwrap();
         assert_eq!(pool.stats().active + pool.stats().idle, 0);
+    }
+
+    #[test]
+    fn empty_messages_count_against_the_batch_budget() {
+        let empty = Message {
+            tag: b'H',
+            payload: bytes::Bytes::new(),
+        };
+        assert_eq!(batch_cost(&empty), 5 + MESSAGE_OVERHEAD);
+        // About a million empty messages fill the budget; each would otherwise cost only 5 bytes.
+        let fit = MAX_BATCH_BYTES / batch_cost(&empty);
+        assert!(fit * batch_cost(&empty) <= MAX_BATCH_BYTES);
+        assert!((fit + 1) * batch_cost(&empty) > MAX_BATCH_BYTES);
+        assert!(fit < MAX_BATCH_BYTES / 60);
+        let big = Message {
+            tag: b'B',
+            payload: bytes::Bytes::from(vec![0; 1000]),
+        };
+        assert_eq!(batch_cost(&big), 1005 + MESSAGE_OVERHEAD);
     }
 
     #[test]
