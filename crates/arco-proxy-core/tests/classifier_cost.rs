@@ -342,9 +342,11 @@ fn what_a_transaction_keeps_of_its_sets_is_bounded() {
 }
 
 /// Batches of messages that take far more than their bytes.
-const BATCHES: [&str; 16] = [
+const BATCHES: [&str; 18] = [
     "Executes",
     "statements",
+    "SET statements",
+    "long SET statements",
     "unnamed statements",
     "Closes",
     "Closes of statements",
@@ -405,6 +407,13 @@ fn one_batch_of(kind: &str) -> Vec<Message> {
     match kind {
         "Executes" => each(&|_| execute()),
         "statements" => each(&|i| parse_named(&format!("s{i}"), &i.to_string())),
+        "SET statements" => each(&|i| parse_named(&format!("s{i}"), &format!("set a.b = {i}"))),
+        "long SET statements" => {
+            // Kept as `a, a, ..`: less than a page, or the meter would round it up.
+            let many = "a,".repeat(1000);
+            let set = |i| parse_named(&format!("s{i}"), &format!("set a.b = {many}{i}"));
+            each(&set)
+        }
         "unnamed statements" => each(&|i| parse_named("", &i.to_string())),
         "Closes" => each(&|i| message(b'C', format!("Ss{i}\0").into_bytes())),
         "Closes of statements" => each(&|i| message(b'C', format!("Sbig{i}\0").into_bytes())),
@@ -538,6 +547,38 @@ fn a_batch_takes_no_more_than_is_counted() {
         }
     }
     assert!(wrong.is_empty(), "not covered: {wrong:?}");
+}
+
+/// What a batch costs in time does not depend on what its messages refer to: planning it does not yield, and the thread
+/// serves the clients of other pools as well.
+#[test]
+fn a_batch_reads_what_is_stored_once() {
+    const TIMES: usize = 1000;
+    let time = |t: &mut Transaction, batch: Vec<Message>| {
+        let start = Instant::now();
+        t.batch(batch);
+        start.elapsed()
+    };
+    let binds = |sql: &str| {
+        let mut t = Transaction::new();
+        t.batch(vec![parse_named("s", sql)]);
+        time(&mut t, (0..TIMES).map(|_| bind_named("s")).collect())
+    };
+    let comment = "x".repeat(1024 * 1024);
+    let short = binds("select 1");
+    for start in ["select 1", "set a.b = 1", "begin"] {
+        let took = binds(&format!("/*{comment}*/{start}"));
+        println!("{TIMES} Binds of {start}: {took:?}, of a short one {short:?}");
+        assert!(took < 5 * short + Duration::from_millis(50), "{took:?}");
+    }
+    let parses = |mut t: Transaction| {
+        let parse = |i| parse_named(&format!("s{i}"), "select 1");
+        time(&mut t, (0..TIMES).map(parse).collect())
+    };
+    let short = parses(Transaction::new());
+    let took = parses(Transaction::with_search_path(60_000));
+    println!("{TIMES} Parses with a long search_path: {took:?}, without {short:?}");
+    assert!(took < 5 * short + Duration::from_millis(50), "{took:?}");
 }
 
 /// Not a check: what the classifiers add to an ordinary simple query.

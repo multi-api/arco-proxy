@@ -213,7 +213,8 @@ sets the level of the log.
   `prepared_cache_size` statements a server connection keeps, for each message that uses one. What the proxy keeps of a
   batch to put its replies in order stays counted until it is answered, however long its statements run: about 100 bytes for
   each message, 350 for a `Parse` or one that the proxy answers with an error, and the statements it named
-- **stored prepared statements**: name, text and parameter types, and 400 bytes each, until they are closed
+- **stored prepared statements**: name, text and parameter types, and 400 bytes each, until they are closed. A `SET` counts
+  about twice: the proxy keeps what it read of it, so as not to read it again each time it is bound
 
 A message or batch that does not fit is refused with `53200`: its body is read and thrown away, a transaction is aborted as
 by any error, and the session goes on. The data of a `COPY ... FROM STDIN` is passed on in pieces of 64 KiB as it arrives and

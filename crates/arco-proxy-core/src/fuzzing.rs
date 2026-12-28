@@ -57,6 +57,11 @@ impl Transaction {
         Self(session::Transaction::new())
     }
 
+    /// Of a client that has set a `search_path` of that many bytes.
+    pub fn with_search_path(len: usize) -> Self {
+        Self(session::Transaction::with_search_path(len))
+    }
+
     /// What a batch would count against `memory_limit`.
     pub fn counted(&self, messages: Vec<Message>) -> usize {
         self.0.counted(messages)

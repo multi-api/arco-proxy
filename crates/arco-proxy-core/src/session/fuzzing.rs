@@ -104,6 +104,8 @@ pub(crate) struct Transaction {
     server: ServerSession,
     client: ClientStatements,
     prepared: ServerStatements,
+    /// The client's `search_path`.
+    path: Option<String>,
 }
 
 impl Transaction {
@@ -113,24 +115,36 @@ impl Transaction {
             server: ServerSession::default(),
             client: ClientStatements::new(),
             prepared: ServerStatements::new(200),
+            path: None,
         }
     }
 
-    fn decode(messages: Vec<Message>) -> Vec<Request> {
+    /// The client has set a `search_path` of that many bytes.
+    pub(crate) fn with_search_path(len: usize) -> Self {
+        Self {
+            path: Some("p".repeat(len)),
+            ..Self::new()
+        }
+    }
+
+    fn decode(&self, messages: Vec<Message>) -> Vec<Request> {
         let key = StatementKey::from_bytes([7; 32]);
-        let decode = |m| extended::decode(m, &key, None).expect("a valid message");
+        let path = self.path.as_deref().map(|p| key.path(p));
+        let decode = |m| extended::decode(m, &key, path.as_deref()).expect("a valid message");
         messages.into_iter().map(decode).collect()
     }
 
     /// What a batch would count against `memory_limit`.
     pub(crate) fn counted(&self, messages: Vec<Message>) -> usize {
         let held: usize = messages.iter().map(extended::memory_cost).sum();
-        held + extended::repreparing_cost(&Self::decode(messages), &self.client, 200).all
+        let reqs = self.decode(messages);
+        held + reqs.iter().map(Request::effect_cost).sum::<usize>()
+            + extended::repreparing_cost(&reqs, &self.client, 200).all
     }
 
     /// The part of [`Self::counted`] that stays until the batch is answered.
     pub(crate) fn counted_unanswered(&self, messages: Vec<Message>) -> usize {
-        let reqs = Self::decode(messages);
+        let reqs = self.decode(messages);
         // Those that are stored have their own reservation.
         let mut stored = 0;
         let mut names = HashMap::new();
@@ -139,8 +153,7 @@ impl Transaction {
                 Request::Parse { name, body, .. } if !name.is_empty() => {
                     let used = names.entry(name).or_insert(self.client.contains(name));
                     if !std::mem::replace(used, true) {
-                        stored +=
-                            statements::stored_cost(name, body) + statements::STATEMENT_OVERHEAD;
+                        stored += statements::kept_cost(name, body);
                     }
                 }
                 Request::Close { name, .. } => drop(names.insert(name, false)),
@@ -165,7 +178,7 @@ impl Transaction {
     }
 
     fn plan(&mut self, messages: Vec<Message>) -> Plan {
-        let reqs = Self::decode(messages);
+        let reqs = self.decode(messages);
         let sets = self.params.tag_batch(&reqs, &self.client);
         let mut plan = extended::plan(&reqs, &mut self.client, &mut self.prepared, false, false);
         plan.tag_executes(&sets);

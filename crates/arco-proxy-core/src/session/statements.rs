@@ -8,6 +8,7 @@
 //!
 //! Nothing here logs or formats query text: `Debug` shows neither SQL nor statement names.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::Deref;
@@ -20,6 +21,7 @@ use rand::rngs::OsRng;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use super::params::Effect;
 use crate::memory::Reservation;
 use crate::protocol::{Message, write_message};
 use crate::server::BY_REFERENCE;
@@ -44,6 +46,21 @@ impl StatementKey {
 
     pub fn from_bytes(key: [u8; 32]) -> Self {
         Self(Zeroizing::new(key))
+    }
+
+    /// What stands for the `search_path` of a client in the ids of its statements: a long one is read once for a batch, not
+    /// for each `Parse`. The digest is longer than any path that stands for itself.
+    pub(crate) fn path<'a>(&self, search_path: &'a str) -> Cow<'a, str> {
+        if search_path.len() <= 64 {
+            return Cow::Borrowed(search_path);
+        }
+        let mut h = Hmac::<Sha256>::new_from_slice(&self.0[..]).expect("HMAC takes any key length");
+        h.update(search_path.as_bytes());
+        let mut out = String::from("digest");
+        for b in h.finalize().into_bytes() {
+            out.push_str(&format!("{b:02x}"));
+        }
+        Cow::Owned(out)
     }
 }
 
@@ -110,6 +127,8 @@ pub struct ParseBody {
     id: StatementId,
     /// The payload after the name: query, NUL, parameter count, OIDs.
     tail: Bytes,
+    /// Of a named statement, which is bound again and again.
+    effect: Option<Effect>,
 }
 
 impl ParseBody {
@@ -138,6 +157,7 @@ impl ParseBody {
         let body = ParseBody {
             id: StatementId::of(key, query, &oids, search_path),
             tail: payload.slice_ref(rest),
+            effect: (!name.is_empty()).then(|| Effect::of(query)),
         };
         Some((payload.slice_ref(name), body))
     }
@@ -146,7 +166,12 @@ impl ParseBody {
         self.id
     }
 
-    /// The query text. Never to be logged or formatted.
+    /// What a named statement does to session parameters.
+    pub(crate) fn effect(&self) -> Option<&Effect> {
+        self.effect.as_ref()
+    }
+
+    /// The query text, which is looked through for its end. Never to be logged or formatted.
     pub fn query(&self) -> &[u8] {
         split_cstr(&self.tail).map_or(&[][..], |(q, _)| q)
     }
@@ -257,6 +282,11 @@ impl ClientStatements {
         self.map.get(client_name).map(|(id, _)| *id)
     }
 
+    /// [`ParseBody::effect`] of the statement `client_name` stands for.
+    pub(crate) fn effect(&self, client_name: &[u8]) -> Option<&Effect> {
+        self.map.get(client_name)?.1.effect()
+    }
+
     pub fn contains(&self, client_name: &[u8]) -> bool {
         self.map.contains_key(client_name)
     }
@@ -317,6 +347,11 @@ pub(crate) const STATEMENT_OVERHEAD: usize = 400;
 /// Bytes a named statement costs: its client name, query text and parameter types.
 pub(crate) fn stored_cost(client_name: &[u8], parse: &ParseBody) -> usize {
     client_name.len() + parse.cost()
+}
+
+/// What a stored statement takes of the node's budget.
+pub(crate) fn kept_cost(client_name: &[u8], parse: &ParseBody) -> usize {
+    stored_cost(client_name, parse) + STATEMENT_OVERHEAD + parse.effect().map_or(0, Effect::cost)
 }
 
 /// The statements one server connection has prepared, least recently used first out. It lives on the server

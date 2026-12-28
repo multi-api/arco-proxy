@@ -1348,11 +1348,22 @@ where
         let mut statements = Vec::new();
         let mut reqs = Vec::with_capacity(self.batch.len());
         let last = self.batch.last().expect("not empty").tag;
-        let search_path = self.params.search_path().map(str::to_owned);
+        let key = &self.shared.statement_key;
+        let search_path = self.params.search_path();
+        let search_path = search_path.map(|p| key.path(p).into_owned());
+        let mut refused = false;
         for msg in std::mem::take(&mut self.batch) {
             match extended::decode(msg, &self.shared.statement_key, search_path.as_deref()) {
                 Ok(mut r) => {
                     if let Some(batch) = &mut memory {
+                        let more = r.effect_cost();
+                        if more > 0 {
+                            let Some(more) = self.shared.reserve(self.pool.counters(), more) else {
+                                refused = true;
+                                break;
+                            };
+                            batch.absorb(more);
+                        }
                         statements.extend(r.take_memory(batch));
                     }
                     reqs.push(r);
@@ -1363,6 +1374,10 @@ where
                     return Err(SessionError::Protocol("malformed extended query message"));
                 }
             }
+        }
+        if refused {
+            drop((reqs, statements, memory));
+            return self.refuse_for_memory(last).await;
         }
         let mut unanswered = extended::unanswered_cost(&reqs);
         if reqs.len() > LONG_BATCH {

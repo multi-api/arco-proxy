@@ -680,6 +680,34 @@ async fn a_batch_that_waits_for_its_first_statement_stays_counted() {
     assert_eq!(told(&reply), format!("EZ {:?}", [("26000", error)]));
 }
 
+/// What the proxy keeps of a named `SET` counts besides its text: a batch whose messages fit may not fit with it.
+#[tokio::test]
+async fn what_is_kept_of_a_set_counts() {
+    let http = free_port();
+    let node = format!("memory_limit = \"64MiB\"\n[http]\nlisten = \"127.0.0.1:{http}\"");
+    let Some(env) = setup("keptsets", &node, false).await else {
+        return;
+    };
+    // Kept as `a, a, ..`, 60,000 bytes.
+    let list = "a,".repeat(20_000);
+    let batch = |start: &str| {
+        let sql = format!("{start} a.b = {list}a");
+        let mut frames: Vec<_> = (0..400)
+            .map(|i| parse(&format!("s{i}"), &sql, &[]))
+            .collect();
+        frames.push(sync());
+        frames
+    };
+    let mut c = env.client().await;
+    // As long, but no SET: it fits, and the server finds the error in it.
+    let reply = c.exchange(&batch("sat")).await;
+    assert_eq!(error_fields(&reply[0]).0, "42601");
+    let reply = c.exchange(&batch("set")).await;
+    assert_eq!(tags(&reply), "EZ");
+    refusal(&reply[0]);
+    assert_eq!(memory_used(http).await, 0);
+}
+
 /// COPY data goes on to the server as it comes, however long the client's messages are.
 #[tokio::test]
 async fn copy_data_is_not_held() {

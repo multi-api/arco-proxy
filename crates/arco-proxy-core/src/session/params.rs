@@ -167,6 +167,32 @@ impl fmt::Debug for SetStmt {
     }
 }
 
+/// What a statement does to the session's parameters: read once, and kept with the text of a stored one.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Effect {
+    /// If it is a `SET` or `RESET`.
+    set: Option<Arc<SetStmt>>,
+    /// Preparing or binding it may run a function.
+    mixes: bool,
+}
+
+impl Effect {
+    pub(crate) fn of(sql: &[u8]) -> Self {
+        let set = classify_bytes(sql);
+        Self {
+            mixes: !tracks(set.as_ref()) && !is_begin(sql),
+            set: set.map(Arc::new),
+        }
+    }
+
+    /// Bytes it takes beyond its own size.
+    pub(crate) fn cost(&self) -> usize {
+        // The shared record and up to two strings, with what the allocator adds.
+        let set = |s: &Arc<SetStmt>| size_of::<SetStmt>() + 3 * 32 + s.len();
+        self.set.as_ref().map_or(0, set)
+    }
+}
+
 /// Classifies one statement. `None`: not a `SET`/`RESET` statement.
 pub fn classify(sql: &str) -> Option<SetStmt> {
     classify_bytes(sql.as_bytes())
@@ -839,53 +865,48 @@ impl SessionParams {
     /// else in the batch can run a function: preparing a statement evaluates its constants, and binding it plans it and
     /// checks the values, with no CommandComplete to tell. (What is executed has one.)
     ///
-    /// The `Execute`s of one portal share what is known of it. What a batch has more than [`MAX_PARAM_BYTES`] of, a
+    /// The `Execute`s of one portal share what is known of it. A named statement was read when it was decoded, and is not
+    /// read again however often it is bound. What the unnamed ones of a batch have more than [`MAX_PARAM_BYTES`] of, a
     /// transaction could not hold: beyond them its `SET`s are `Unreadable`.
     pub(crate) fn tag_batch(
         &mut self,
         reqs: &[Request],
         statements: &ClientStatements,
     ) -> Vec<Option<Arc<SetStmt>>> {
-        let mut parsed: HashMap<&[u8], Option<Arc<SetStmt>>> = HashMap::new();
+        let mut parsed: HashMap<&[u8], &Effect> = HashMap::new();
         let mut executes = Vec::new();
         // The unnamed statement is a BEGIN of this batch.
         let mut begins = false;
         let mut bytes = 0;
-        // What a statement does, and whether preparing it may run a function.
-        let mut classify = |sql: &[u8]| {
-            let stmt = classify_bytes(sql);
-            let mixes = !runs_no_function(sql, stmt.as_ref());
-            let shared = stmt.map(|stmt| {
-                bytes += stmt.len();
-                let fits = bytes <= MAX_PARAM_BYTES;
-                Arc::new(if fits { stmt } else { SetStmt::Unreadable })
-            });
-            (shared, mixes)
-        };
         for r in reqs {
             match r {
                 Request::Parse { name, body, .. } => {
-                    let (s, mixes) = classify(body.query());
-                    self.mixed |= mixes;
-                    if name.is_empty() {
-                        begins = is_begin(body.query());
-                        self.unnamed = s;
-                    } else {
-                        parsed.insert(name, s);
+                    if let Some(effect) = body.effect() {
+                        self.mixed |= effect.mixes;
+                        parsed.insert(name, effect);
+                        continue;
                     }
+                    let Effect { mut set, mixes } = Effect::of(body.query());
+                    self.mixed |= mixes;
+                    begins = !mixes && set.is_none();
+                    if let Some(set) = &mut set {
+                        bytes += set.len();
+                        if bytes > MAX_PARAM_BYTES {
+                            *set = Arc::new(SetStmt::Unreadable);
+                        }
+                    }
+                    self.unnamed = set;
                 }
                 Request::Bind { stmt, msg } => {
                     let s = if stmt.is_empty() {
                         self.mixed |= !tracks(self.unnamed.as_deref()) && !begins;
                         self.unnamed.clone()
-                    } else if let Some(s) = parsed.get(&stmt[..]) {
-                        s.clone()
                     } else {
-                        let stored = statements.get(stmt);
-                        let sql = stored.as_ref().map_or(&[][..], |(_, body)| body.query());
-                        let (s, mixes) = classify(sql);
-                        self.mixed |= mixes;
-                        s
+                        let effect = parsed.get(&stmt[..]).copied();
+                        let effect = effect.or_else(|| statements.effect(stmt));
+                        // The `Bind` of none is an error.
+                        self.mixed |= effect.is_none_or(|e| e.mixes);
+                        effect.and_then(|e| e.set.clone())
                     };
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
                     self.remember_portal(portal, s);
@@ -1160,11 +1181,6 @@ fn is_begin(sql: &[u8]) -> bool {
 /// A `SET` or `RESET` the proxy can read: preparing and binding it runs nothing.
 fn tracks(stmt: Option<&SetStmt>) -> bool {
     stmt.is_some_and(|s| *s != SetStmt::Unreadable)
-}
-
-/// Whether preparing and binding `sql`, classified as `stmt`, certainly runs no function.
-fn runs_no_function(sql: &[u8], stmt: Option<&SetStmt>) -> bool {
-    tracks(stmt) || is_begin(sql)
 }
 
 fn command_tag(msg: &Message) -> &[u8] {

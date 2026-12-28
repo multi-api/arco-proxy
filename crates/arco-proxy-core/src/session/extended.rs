@@ -43,12 +43,12 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 
-use super::params::SetStmt;
+use super::params::{Effect, SetStmt};
 use super::startup::{MAX_SHOWN_NAME, truncate};
 use super::statements::{
     ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, STATEMENT_OVERHEAD, ServerStatements,
-    StatementId, StatementKey, Stored, is_transaction_exit, rewrite_bind_parts, rewrite_describe,
-    split_cstr, stored_cost, touches_server_names,
+    StatementId, StatementKey, Stored, is_transaction_exit, kept_cost, rewrite_bind_parts,
+    rewrite_describe, split_cstr, touches_server_names,
 };
 use crate::memory::Reservation;
 use crate::protocol::{
@@ -106,15 +106,23 @@ impl Request {
         matches!(self, Request::Sync(_))
     }
 
+    /// What a named `SET` keeps beyond its text, which its [`memory_cost`] does not have: it is known when it is decoded.
+    pub(crate) fn effect_cost(&self) -> usize {
+        match self {
+            Request::Parse { body, .. } => body.effect().map_or(0, Effect::cost),
+            _ => 0,
+        }
+    }
+
     /// Hands the bytes of a named statement over from `batch`, the reservation of the messages it came with. A `Parse`
-    /// costs its batch more than the statement costs the store ([`memory_cost`]), so this always suffices.
+    /// costs its batch more than the statement costs the store ([`memory_cost`]), so with [`Self::effect_cost`] this always
+    /// suffices.
     pub(crate) fn take_memory(&mut self, batch: &mut Reservation) -> Option<Arc<Reservation>> {
         match self {
             Request::Parse {
                 name, body, memory, ..
             } if !name.is_empty() => {
-                let cost = stored_cost(name, body) + STATEMENT_OVERHEAD;
-                *memory = Some(Arc::new(batch.split(cost)));
+                *memory = Some(Arc::new(batch.split(kept_cost(name, body))));
                 memory.clone()
             }
             _ => None,
@@ -1042,7 +1050,8 @@ impl Replies {
     /// Some reply is outstanding that the server will send without hearing from the client again: a `Sync`,
     /// `Flush` or simple `Query` is still ahead of it.
     pub(crate) fn awaiting(&self) -> bool {
-        self.slots.iter().any(|s| {
+        // It ends the batch, so the last one tells, however many come before it.
+        self.slots.iter().rev().any(|s| {
             matches!(
                 s.kind,
                 Kind::Server(Expect::Sync | Expect::Query) | Kind::Flush
@@ -1443,6 +1452,20 @@ mod tests {
             self.out.clear();
             v
         }
+    }
+
+    /// It is asked at each reply, so it must not take longer the more replies are still to come.
+    #[test]
+    fn awaiting_is_known_at_once() {
+        const MANY: usize = 20_000;
+        let mut w = World::new(10);
+        let mut msgs: Vec<Message> = (0..MANY).map(|_| execute()).collect();
+        msgs.push(ok(b'S'));
+        w.send(msgs);
+        let start = std::time::Instant::now();
+        assert!((0..MANY).all(|_| w.replies.awaiting()));
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
     }
 
     /// A shown name is no longer than 63 bytes and than the name, whatever its bytes, and ends with a whole character.
