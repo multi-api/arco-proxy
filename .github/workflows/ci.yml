@@ -41,6 +41,37 @@ jobs:
       - name: All tests
         run: scripts/dev cargo test --locked --workspace
 
+  # The oldest Rust that Cargo.toml says is enough (`rust-version`): it only has to build.
+  minimum-rust:
+    name: build with Rust 1.95
+    runs-on: ubuntu-latest
+    env:
+      ARCO_RUST_IMAGE: rust:1.95-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check
+        run: scripts/dev cargo check --locked --workspace --all-targets
+
+  # The same suites and gate with the proxy connected to PostgreSQL over TLS, verifying the certificate, as to RDS.
+  upstream-tls:
+    name: suites and isolation gate over TLS, PostgreSQL ${{ matrix.pg }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["16", "18"]
+    env:
+      ARCO_TEST_UPSTREAM_TLS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL ${{ matrix.pg }}
+        run: PG_VERSION=${{ matrix.pg }} scripts/test-pg.sh up
+      - name: All tests
+        run: scripts/dev cargo test --locked --workspace
+      - name: Isolation gate (prints its seed; rerun with ARCO_ISOLATION_SEED)
+        run: scripts/dev cargo test --locked -p arco-proxy --test isolation -- --ignored --nocapture
+
   isolation:
     name: tenant isolation gate, PostgreSQL ${{ matrix.pg }}
     runs-on: ubuntu-latest

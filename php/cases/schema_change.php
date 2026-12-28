@@ -19,7 +19,7 @@ $old->closeCursor();
 $setup->exec('alter table schema_change_t add column b int default 7');
 
 // The proxy hides the change; PostgreSQL itself refuses the stale statement.
-$want = env('ARCO_HOST') === 'arco-test-pg' ? '0A000' : 'no error';
+$want = in_array(env('ARCO_HOST'), ['arco-test-pg', 'arco-test-pg-tls'], true) ? '0A000' : 'no error';
 $got = sqlstate(function () use ($old) {
     $old->execute([1]);
     check(count($old->fetchAll()) === 1, 'the stale statement returns its row');

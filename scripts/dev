@@ -2,6 +2,7 @@
 # Run a command (usually cargo) inside the Rust toolchain image, on the test network, so no local Rust install is
 # needed. Usage: scripts/dev cargo test --workspace
 # Integration tests reach the throwaway PostgreSQL started by scripts/test-pg.sh as arco-test-pg:5432.
+# With ARCO_TEST_UPSTREAM_TLS=1 the proxy under test connects over TLS instead, to arco-test-pg-tls:5432.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 image="${ARCO_RUST_IMAGE:-arco-proxy-dev}"
@@ -17,5 +18,5 @@ exec docker run --rm --network arco-test \
   -v "$root":/work -w /work \
   -v arco-proxy-cargo-registry:/usr/local/cargo/registry \
   -v arco-proxy-target:/work/target \
-  -e CARGO_TERM_COLOR=never ${pg_env[@]+"${pg_env[@]}"} ${ARCO_DEV_ENV:+-e "$ARCO_DEV_ENV"} \
+  -e CARGO_TERM_COLOR=never -e ARCO_TEST_UPSTREAM_TLS ${pg_env[@]+"${pg_env[@]}"} ${ARCO_DEV_ENV:+-e "$ARCO_DEV_ENV"} \
   "$image" "$@"

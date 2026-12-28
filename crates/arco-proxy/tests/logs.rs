@@ -10,8 +10,8 @@ use tokio_postgres::NoTls;
 
 use test_support::raw::RawClient;
 use test_support::{
-    TempDir, TestPg, TestProxy, admin_client, create_tenant, parse_log_line, spawn_proxy,
-    spawn_proxy_with_env, test_pg,
+    TempDir, TestPg, TestProxy, admin_client, assert_upstream_encryption, create_tenant,
+    parse_log_line, skipped, spawn_proxy, spawn_proxy_with_env, test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -23,10 +23,7 @@ fn pool(name: &str, password: &str) -> String {
 }
 
 fn config(pg: &TestPg, pools: &[(&str, &str)]) -> String {
-    let mut s = format!(
-        "[node]\n\n[upstreams.main]\nhost = \"{}\"\nport = {}\nupstream_max = 4\ntls = \"disable\"\n",
-        pg.host, pg.port
-    );
+    let mut s = format!("[node]\n{}", pg.upstream("main", 4));
     for (name, password) in pools {
         s += &pool(name, password);
     }
@@ -76,10 +73,25 @@ fn events<'a>(log: &'a [Vec<(String, String)>], name: &str) -> Vec<&'a Vec<(Stri
     log.iter().filter(|l| field(l, "event") == name).collect()
 }
 
+/// The other tests of this file prove something about TLS, or about its absence, only if this holds.
+#[tokio::test]
+async fn the_upstream_is_encrypted_if_it_should_be() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let name = "t13_encrypted_logs";
+    let pw = create_tenant(&pg, name).await;
+    let proxy = spawn_proxy(Path::new(BIN), &config(&pg, &[(name, &pw)])).await;
+    let c = connect(proxy.port, name, &pw).await.expect("login");
+    c.simple_query("select 1").await.unwrap();
+    assert_upstream_encryption(&pg, name).await;
+}
+
 #[tokio::test]
 async fn no_secret_or_sql_in_logs() {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let (good, bad) = ("t7_log_a", "t7_log_b");
@@ -193,7 +205,7 @@ async fn no_secret_or_sql_in_logs() {
 #[tokio::test]
 async fn nothing_per_connection_or_query_at_info() {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let name = "t7_quiet";
@@ -217,7 +229,7 @@ async fn nothing_per_connection_or_query_at_info() {
 #[tokio::test]
 async fn closures_and_refusals_are_logged() {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let name = "t7_closed";
@@ -277,11 +289,11 @@ async fn closures_and_refusals_are_logged() {
 
 /// A configuration whose server is never reached: for what happens before a login.
 fn unreached(node: &str) -> String {
-    let pg = TestPg {
-        host: "127.0.0.1".into(),
-        port: 1,
-    };
-    config(&pg, &[("app", "app_pw")]).replacen("[node]\n", &format!("[node]\n{node}"), 1)
+    config(&TestPg::nowhere(), &[("app", "app_pw")]).replacen(
+        "[node]\n",
+        &format!("[node]\n{node}"),
+        1,
+    )
 }
 
 #[tokio::test]
@@ -357,7 +369,7 @@ async fn a_limited_login_is_logged() {
 #[tokio::test]
 async fn shutdown_writes_the_end_of_every_session() {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let name = "t7_shutdown";

@@ -27,10 +27,11 @@ case "${1:-}" in
       openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 30 -extfile ext.cnf 2>/dev/null
       rm -f ca.key server.csr ext.cnf ca.srl; chmod 644 ca.crt server.crt server.key'
     docker run -d --name arco-test-pg-tls --network arco-test -v "$certs":/certs:ro \
-      -e POSTGRES_PASSWORD=adminpw --entrypoint sh "$img" -c '
+      -e POSTGRES_PASSWORD=adminpw -e POSTGRES_HOST_AUTH_METHOD=md5 --entrypoint sh "$img" -c '
       install -m 600 -o postgres -g postgres /certs/server.key /tmp/server.key
       install -m 644 -o postgres -g postgres /certs/server.crt /tmp/server.crt
-      exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key' >/dev/null
+      exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key \
+        -c max_connections=60' >/dev/null
 
     for c in arco-test-pg arco-test-pg-tls; do
       ok=0

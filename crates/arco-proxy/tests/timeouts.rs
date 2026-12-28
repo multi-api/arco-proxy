@@ -11,7 +11,8 @@ use tokio_postgres::Client;
 
 use test_support::raw::{RawClient, bind, error_fields, execute, flush, parse, sync, tags, values};
 use test_support::{
-    FrozenClient, TestPg, TestProxy, admin_client, create_tenant, spawn_proxy, test_pg,
+    FrozenClient, TestProxy, admin_client, assert_upstream_encryption, create_tenant, skipped,
+    spawn_proxy, test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -76,16 +77,16 @@ impl Env {
 /// Creates tenant `to_<test>` and starts a proxy with the `[node]` settings `node` and one pool of size 1 for it.
 async fn setup(test: &str, node: &str) -> Option<Env> {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return None;
     };
     let permit = GATE.acquire().await.unwrap();
     let name = format!("to_{test}");
     let pw = create_tenant(&pg, &name).await;
     let admin = admin_client(&pg, "postgres").await;
-    let TestPg { host, port } = &pg;
+    let upstream = pg.upstream("main", 10);
     let toml = format!(
-        "[node]\n{node}\n\n[upstreams.main]\nhost = \"{host}\"\nport = {port}\nupstream_max = 10\ntls = \"disable\"\n\n\
+        "[node]\n{node}\n{upstream}\n\
          [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
          pool_size = 1\n"
     );
@@ -160,6 +161,17 @@ async fn non_reading_client_is_cut(env: Env, sql: &str, expected: u8) {
             .all(|m| m.tag == expected || m.tag == b'T'),
         "nothing but the start of the reply"
     );
+}
+
+/// The other tests of this file prove something about TLS, or about its absence, only if this holds.
+#[tokio::test]
+async fn the_upstream_is_encrypted_if_it_should_be() {
+    let Some(env) = setup("encrypted", "").await else {
+        return;
+    };
+    env.raw().await.query("select 1").await;
+    let pg = test_pg().expect("set up");
+    assert_upstream_encryption(&pg, &env.name).await;
 }
 
 #[tokio::test]

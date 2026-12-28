@@ -6,6 +6,7 @@
 # pdo_pgsql, and runs every php/cases/*.php twice: through the proxy and directly against PostgreSQL. A case passes
 # when both runs exit 0 and print the same output. Prints one PASS/FAIL line per case, then which message this
 # pdo_pgsql build uses to free a prepared statement, and exits non-zero if any case failed.
+# With ARCO_TEST_UPSTREAM_TLS=1 the server is the one with TLS, and the proxy verifies its certificate.
 # Removes the containers it started (the proxy, and PostgreSQL if it started it) and its temporary files.
 set -euo pipefail
 
@@ -28,7 +29,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! docker ps --format '{{.Names}}' | grep -qx arco-test-pg; then
+pg=arco-test-pg
+upstream_tls='tls = "disable"'
+case "${ARCO_TEST_UPSTREAM_TLS:-0}" in
+  0) ;;
+  1)
+    pg=arco-test-pg-tls
+    upstream_tls='tls = "verify-full"
+ca_file = "/certs/ca.crt"' ;;
+  *) echo "ARCO_TEST_UPSTREAM_TLS must be 0 or 1" >&2; exit 2 ;;
+esac
+
+if ! docker ps --format '{{.Names}}' | grep -qx "$pg"; then
   echo "starting the test PostgreSQL (PG_VERSION=${PG_VERSION:-16})"
   "$root/scripts/test-pg.sh" up
   started_pg=1
@@ -43,7 +55,7 @@ echo "building the proxy"
 
 # Two tenants, each a role and a database of the same name, with table t(id, who, n) of 1000 rows as in the Rust
 # integration tests. Passwords are random per run and never leave $work and the containers' environment.
-psql_admin() { docker exec -i arco-test-pg psql -q -v ON_ERROR_STOP=1 -U postgres "$@" >/dev/null; }
+psql_admin() { docker exec -i "$pg" psql -q -v ON_ERROR_STOP=1 -U postgres "$@" >/dev/null; }
 random_password() { LC_ALL=C tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 24 || true; }
 pw_a="$(random_password)"
 pw_b="$(random_password)"
@@ -71,10 +83,10 @@ cat >"$work/arco-proxy.toml" <<TOML
 listen = "0.0.0.0:6432"
 
 [upstreams.test]
-host = "arco-test-pg"
+host = "$pg"
 port = 5432
 upstream_max = 6
-tls = "disable"
+$upstream_tls
 
 [[pools]]
 upstream = "test"
@@ -94,7 +106,7 @@ chmod 644 "$work/arco-proxy.toml"
 
 # The binary is built in the dev image, so it runs there, from the target volume.
 docker run -d --name "$proxy" --network arco-test \
-  -v arco-proxy-target:/target:ro -v "$work":/cfg:ro \
+  -v arco-proxy-target:/target:ro -v "$work":/cfg:ro -v "$root/.test-certs":/certs:ro \
   "$dev_image" /target/debug/arco-proxy --config /cfg/arco-proxy.toml >/dev/null
 listening=0
 for _ in $(seq 1 100); do
@@ -113,7 +125,7 @@ env_file() { # target host port
     "$1" "$2" "$pw_a" "$pw_b" >"$work/$3.env"
 }
 env_file "$proxy" 6432 proxy
-env_file arco-test-pg 5432 direct
+env_file "$pg" 5432 direct
 
 run_case() { # target case
   docker run --rm --network arco-test --env-file "$work/$1.env" \
@@ -158,7 +170,7 @@ probe="$(docker run --rm --network arco-test --env-file "$work/direct.env" -v "$
       one($pdo, "select count(*) from pg_prepared_statements where name = '"'"'pdo_stmt_00000001'"'"'");')"
 psql_admin -d postgres -c 'ALTER ROLE php_a RESET log_statement'
 read -r php_full libpq left <<<"$probe"
-log="$(docker logs --since "$since" arco-test-pg 2>&1)"
+log="$(docker logs --since "$since" "$pg" 2>&1)"
 if ! grep -q 'execute pdo_stmt_00000001' <<<"$log"; then
   how="an unknown message (the probe's statements did not show in the server log)"
 elif grep -q 'statement: DEALLOCATE pdo_stmt_00000001' <<<"$log"; then

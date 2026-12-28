@@ -12,7 +12,10 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use arco_proxy_core::protocol::Message;
 use test_support::raw::{RawClient, bind, execute, parse, sync, tags, values};
-use test_support::{TestPg, TestProxy, admin_client, create_tenant, spawn_proxy, test_pg};
+use test_support::{
+    TestPg, TestProxy, admin_client, assert_upstream_encryption, create_tenant, skipped,
+    spawn_proxy, test_pg,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
 const PROTOCOL_3_0: u32 = 196_608;
@@ -62,17 +65,17 @@ impl Env {
 /// Creates tenant `t8_<test>` and starts a proxy with one pool of size 1 for it.
 async fn setup(test: &str) -> Option<Env> {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return None;
     };
     let permit = GATE.acquire().await.unwrap();
     let name = format!("t8_{test}");
     let pw = create_tenant(&pg, &name).await;
     let toml = format!(
-        "[node]\n\n[upstreams.main]\nhost = \"{}\"\nport = {}\nupstream_max = 10\ntls = \"disable\"\n\n\
+        "[node]\n{}\n\
          [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
          pool_size = 1\n",
-        pg.host, pg.port
+        pg.upstream("main", 10)
     );
     let proxy = spawn_proxy(Path::new(BIN), &toml).await;
     Some(Env {
@@ -99,6 +102,17 @@ async fn show(c: &mut RawClient, name: &str) -> String {
     let r = c.query(&format!("show {name}")).await;
     assert_eq!(tags(&r), "TDCZ", "only the replies of the client's query");
     values(&r).remove(0)
+}
+
+/// The other tests of this file prove something about TLS, or about its absence, only if this holds.
+#[tokio::test]
+async fn the_upstream_is_encrypted_if_it_should_be() {
+    let Some(env) = setup("encrypted").await else {
+        return;
+    };
+    let c = env.client().await;
+    first(&c, "select 1").await;
+    assert_upstream_encryption(&env.pg, &env.name).await;
 }
 
 #[tokio::test]
@@ -462,9 +476,9 @@ async fn equal_state_costs_no_round_trip() {
     if version < 150_000 {
         // The measure needs pg_stat_force_next_flush(); before 15 the statistics reach pg_stat_database late and
         // in batches. What is tested does not depend on the server version.
-        println!(
-            "skipped: this measure needs PostgreSQL 15 or later (server_version_num {version})"
-        );
+        skipped(&format!(
+            "this measure needs PostgreSQL 15 or later (server_version_num {version})"
+        ));
         return;
     }
     let a = env.client().await;

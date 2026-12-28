@@ -14,7 +14,8 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use test_support::raw::{RawClient, error_fields};
 use test_support::{
-    TempDir, TestPg, TestProxy, admin_client, create_tenant, spawn_proxy, test_pg, test_pg_tls,
+    TempDir, TestPg, TestProxy, UpstreamTls, admin_client, assert_upstream_encryption,
+    create_tenant, plain_pg, relay::Relay, skipped, spawn_proxy, test_pg, test_pg_tls,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -82,7 +83,6 @@ impl Env {
 
 struct Setup<'a> {
     pg: Option<TestPg>,
-    upstream_tls: &'a str,
     node: &'a str,
     permits: u32,
     dir: Option<TempDir>,
@@ -92,7 +92,6 @@ impl Default for Setup<'_> {
     fn default() -> Self {
         Self {
             pg: test_pg(),
-            upstream_tls: "tls = \"disable\"",
             node: "",
             permits: 1,
             dir: None,
@@ -103,17 +102,17 @@ impl Default for Setup<'_> {
 /// Creates tenant `t9_<test>` and starts a proxy with one pool of size 1 for it, so all its clients share one backend.
 async fn setup_with(test: &str, s: Setup<'_>) -> Option<Env> {
     let Some(pg) = s.pg else {
-        println!("skipped: the test PostgreSQL is not set");
+        skipped("the test PostgreSQL is not set");
         return None;
     };
     let permit = GATE.acquire_many(s.permits).await.unwrap();
     let name = format!("t9_{test}");
     let pw = create_tenant(&pg, &name).await;
     let toml = format!(
-        "[node]\n{}\n\n[upstreams.main]\nhost = \"{}\"\nport = {}\nupstream_max = 10\n{}\n\n\
-         [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
-         pool_size = 1\n",
-        s.node, pg.host, pg.port, s.upstream_tls
+        "[node]\n{}\n{}{}",
+        s.node,
+        pg.upstream("main", 10),
+        pool(&name, &pw)
     );
     let proxy = spawn_proxy(Path::new(BIN), &toml).await;
     Some(Env {
@@ -124,6 +123,13 @@ async fn setup_with(test: &str, s: Setup<'_>) -> Option<Env> {
         _permit: permit,
         _dir: s.dir,
     })
+}
+
+/// A pool of one connection for the role and database `name`.
+fn pool(name: &str, pw: &str) -> String {
+    format!(
+        "\n[[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\npool_size = 1\n"
+    )
 }
 
 async fn setup(test: &str) -> Option<Env> {
@@ -169,6 +175,17 @@ async fn send_and_wait_close<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, packet
 async fn raw_cancel(port: u16, pid: i32, key: &[u8]) {
     let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     send_and_wait_close(tcp, &cancel_packet(pid, key)).await;
+}
+
+/// The other tests of this file prove something about TLS, or about its absence, only if this holds.
+#[tokio::test]
+async fn the_upstream_is_encrypted_if_it_should_be() {
+    let Some(env) = setup("encrypted").await else {
+        return;
+    };
+    let c = env.client().await;
+    first(&c, "select 1").await;
+    assert_upstream_encryption(&env.pg, &env.name).await;
 }
 
 #[tokio::test]
@@ -415,7 +432,7 @@ async fn cancel_after_ssl_request() {
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
     if test_pg().is_none() {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     }
     let dir = TempDir::new("arco-proxy-tls");
@@ -478,16 +495,13 @@ async fn cancel_after_ssl_request() {
 #[tokio::test]
 async fn cancel_reaches_a_tls_upstream() {
     let Some(pg) = test_pg_tls() else {
-        println!("skipped: ARCO_TEST_PG_TLS is not set");
+        skipped("ARCO_TEST_PG_TLS is not set");
         return;
     };
-    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.test-certs/ca.crt");
-    let upstream_tls = format!("tls = \"verify-full\"\nca_file = \"{ca}\"");
     let Some(env) = setup_with(
         "tls_up",
         Setup {
             pg: Some(pg),
-            upstream_tls: &upstream_tls,
             ..Setup::default()
         },
     )
@@ -505,6 +519,50 @@ async fn cancel_reaches_a_tls_upstream() {
         .expect("the query must end within 2 s of the cancel")
         .unwrap();
     assert_eq!(code(&r.expect_err("cancelled")), "57014");
+}
+
+/// The connection of a cancel is encrypted if the one it is for is: the key it carries is a secret.
+#[tokio::test]
+async fn a_cancel_is_encrypted_as_its_connection() {
+    for pg in [plain_pg(), test_pg_tls()] {
+        let Some(pg) = pg else {
+            skipped("ARCO_TEST_PG or ARCO_TEST_PG_TLS is not set");
+            continue;
+        };
+        let relay = Relay::start(&pg).await;
+        let permit = GATE.acquire().await.unwrap();
+        let name = "t13_cancel_relay";
+        let pw = create_tenant(&pg, name).await;
+        let toml = relay.pg().upstream("main", 1) + &pool(name, &pw);
+        let env = Env {
+            proxy: spawn_proxy(Path::new(BIN), &toml).await,
+            pg,
+            name: name.into(),
+            pw,
+            _permit: permit,
+            _dir: None,
+        };
+        let mut c = RawClient::connect(env.proxy.port, name, name, &env.pw)
+            .await
+            .unwrap();
+        c.send_query("select pg_sleep(30)").await;
+        env.wait_sleeping().await;
+        assert_eq!(relay.starts().len(), 1);
+        let (pid, key) = c.backend_key.clone();
+        raw_cancel(env.proxy.port, pid, &key).await;
+        let replies = tokio::time::timeout(Duration::from_secs(5), c.until_ready()).await;
+        let replies = replies.expect("cancelled");
+        let error = replies.iter().find(|m| m.tag == b'E').expect("an error");
+        assert_eq!(error_fields(error).0, "57014");
+
+        let starts = relay.starts();
+        assert_eq!(starts.len(), 2, "the query and its cancel");
+        for start in &starts {
+            // The request for TLS, and then a TLS handshake record.
+            let encrypted = start[..8] == SSL_REQUEST && start[8] == 0x16;
+            assert_eq!(encrypted, env.pg.tls != UpstreamTls::Disable, "{start:?}");
+        }
+    }
 }
 
 /// A scripted PostgreSQL for the release-ordering tests: trust login; `BEGIN`, `ROLLBACK` and any other query answer
@@ -664,8 +722,8 @@ mod fake {
 async fn fake_setup() -> (TestProxy, fake::Events) {
     let (port, events) = fake::start().await;
     let toml = format!(
-        "[upstreams.main]\nhost = \"127.0.0.1\"\nport = {port}\nupstream_max = 2\ntls = \"disable\"\n\n\
-         [[pools]]\nupstream = \"main\"\ndatabase = \"d\"\nuser = \"u\"\npassword = {{ value = \"pw\" }}\npool_size = 1\n"
+        "{}\n[[pools]]\nupstream = \"main\"\ndatabase = \"d\"\nuser = \"u\"\npassword = {{ value = \"pw\" }}\npool_size = 1\n",
+        TestPg::new("127.0.0.1", port, UpstreamTls::Disable).upstream("main", 2)
     );
     (spawn_proxy(Path::new(BIN), &toml).await, events)
 }

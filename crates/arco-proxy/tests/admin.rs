@@ -14,8 +14,8 @@ use test_support::raw::{
     values,
 };
 use test_support::{
-    TempDir, TestPg, TestProxy, create_tenant, free_port, launch_proxy, spawn_proxy,
-    spawn_proxy_with_env, test_pg,
+    TempDir, TestPg, TestProxy, assert_upstream_encryption, create_tenant, free_port, launch_proxy,
+    skipped, spawn_proxy, spawn_proxy_with_env, test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -87,10 +87,7 @@ fn pool(name: &str, password: &str) -> String {
 }
 
 fn config(pg: &TestPg, node: &str, pools: &[(&str, &str)]) -> String {
-    let mut s = format!(
-        "[node]\n{node}\n[upstreams.main]\nhost = \"{}\"\nport = {}\nupstream_max = 4\ntls = \"disable\"\n",
-        pg.host, pg.port
-    );
+    let mut s = format!("[node]\n{node}\n{}", pg.upstream("main", 4));
     for (name, password) in pools {
         s += &pool(name, password);
     }
@@ -99,11 +96,11 @@ fn config(pg: &TestPg, node: &str, pools: &[(&str, &str)]) -> String {
 
 /// A configuration whose server is never reached, with the pools `shop` and `blog`.
 fn unreached(node: &str) -> String {
-    let pg = TestPg {
-        host: "127.0.0.1".into(),
-        port: 1,
-    };
-    config(&pg, node, &[("shop", "shop_pw"), ("blog", "blog_pw")])
+    config(
+        &TestPg::nowhere(),
+        node,
+        &[("shop", "shop_pw"), ("blog", "blog_pw")],
+    )
 }
 
 async fn start(toml: &str) -> TestProxy {
@@ -159,9 +156,20 @@ async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
 fn skip() -> Option<TestPg> {
     let pg = test_pg();
     if pg.is_none() {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
     }
     pg
+}
+
+/// The other tests of this file prove something about TLS, or about its absence, only if this holds.
+#[tokio::test]
+async fn the_upstream_is_encrypted_if_it_should_be() {
+    let Some(pg) = skip() else { return };
+    let name = "t13_encrypted_admin";
+    let pw = create_tenant(&pg, name).await;
+    let proxy = start(&config(&pg, "", &[(name, &pw)])).await;
+    login(&proxy, name, &pw).await.query("select 1").await;
+    assert_upstream_encryption(&pg, name).await;
 }
 
 #[tokio::test]

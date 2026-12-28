@@ -456,15 +456,23 @@ scripts/test-pg.sh down
 `scripts/dev` runs any command in a Rust toolchain container on the `arco-test` Docker network, e.g.
 `scripts/dev cargo clippy --workspace --all-targets -- -D warnings`.
 
+With `ARCO_TEST_UPSTREAM_TLS=1` in the environment, all of these run with the proxy connected to PostgreSQL over TLS
+(`verify-full`, with a CA of the tests' own); without it the connection is plain. A test that cannot run where it is
+prints a line `skipped: <test>: <reason>`.
+
 The **isolation gate** runs 400 clients of 4 tenants (100 each) on one PostgreSQL through pools of 3 server
 connections under an `upstream_max` of 8, 200 iterations each: prepared selects (with the same text in every tenant,
 and with a text that names the tenant), a transaction with an insert and a rollback, a plain query, a statement
 prepared and closed on the spot, and, on a second raw-protocol session, a statement of the same client-side name in
 every tenant with a tenant-specific text; plus, with 5 % probability each, an abrupt disconnect (idle inside a
 transaction, while a statement runs, or between a Parse and its Sync), a cancel of a `pg_sleep`, and a
-`SET application_name` of the client's own. Every row is checked for `current_user`, `current_database()`, the
+`SET application_name` of the client's own. With 2 % probability a further connection of the client freezes while it
+holds a server connection: it stops reading a large result, or goes silent inside a transaction. The time limits for
+both are 1 s here; the proxy must cut that connection, and the tenant's other clients must go on completing iterations
+meanwhile. Every row is checked for `current_user`, `current_database()`, the
 tenant's own `who` column or literal, and the client's own `application_name`. The first mismatch, a hang or any
-error fails it, except a `57014` on the client's own cancelled `pg_sleep`. Afterwards no row of a rolled-back
+error fails it, except a `57014` on the client's own cancelled `pg_sleep` and, on a connection that froze, the cut
+itself. Afterwards no row of a rolled-back
 transaction may remain. It also fails if PostgreSQL ever shows more than 8 tenant backends, or if fewer than 95 % of
 the iterations succeed. It prints its seed; set
 `ARCO_ISOLATION_SEED` to repeat the clients' decisions.

@@ -11,8 +11,8 @@ use tokio_postgres::Client;
 
 use test_support::raw::{Frame, RawClient, error_fields, query, tags, values};
 use test_support::{
-    TempDir, TestPg, TestProxy, admin_client, create_tenant, launch_proxy, spawn_proxy, test_pg,
-    test_pg_tls,
+    TEST_CA, TempDir, TestPg, TestProxy, admin_client, assert_upstream_encryption, create_tenant,
+    launch_proxy, other_pg, skipped, spawn_proxy, test_pg, test_pg_tls,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -54,7 +54,7 @@ struct Env {
 
 async fn env() -> Option<Env> {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return None;
     };
     let permit = GATE.acquire().await.unwrap();
@@ -64,13 +64,6 @@ async fn env() -> Option<Env> {
         admin,
         _permit: permit,
     })
-}
-
-fn upstream(name: &str, pg: &TestPg) -> String {
-    let TestPg { host, port } = pg;
-    format!(
-        "\n[upstreams.{name}]\nhost = \"{host}\"\nport = {port}\nupstream_max = 10\ntls = \"disable\"\n"
-    )
 }
 
 fn pools(tenants: &[&Tenant]) -> String {
@@ -99,7 +92,7 @@ impl Env {
     fn toml(&self, node: &str, tenants: &[&Tenant]) -> String {
         format!(
             "[node]\n{node}\n{}{}",
-            upstream("main", &self.pg),
+            self.pg.upstream("main", 10),
             pools(tenants)
         )
     }
@@ -217,6 +210,21 @@ async fn busy_client(proxy: &TestProxy, t: &Tenant) -> impl AsyncFnOnce() -> u32
         stop.store(true, Ordering::SeqCst);
         task.await.expect("no error")
     }
+}
+
+/// The other tests of this file prove something about TLS, or about its absence, only if this holds.
+#[tokio::test]
+async fn the_upstream_is_encrypted_if_it_should_be() {
+    let Some(env) = env().await else { return };
+    let a = env.tenant("encrypted").await;
+    let proxy = env.proxy("", &[&a]).await;
+    ask(&mut login(&proxy, &a).await, "select 1").await;
+    assert_upstream_encryption(&env.pg, &a.name).await;
+    // Written anew by a reload it is the same.
+    let line = reload(&proxy, &env.toml("", &[&a.sized(1)])).await;
+    loaded(&line, 2);
+    ask(&mut login(&proxy, &a).await, "select 1").await;
+    assert_upstream_encryption(&env.pg, &a.name).await;
 }
 
 #[tokio::test]
@@ -375,30 +383,24 @@ async fn half_written_file_changes_nothing() {
 /// The CA is only used when a connection is opened, so nothing but the check at the reload keeps a bad one out.
 #[tokio::test]
 async fn broken_ca_file_changes_nothing() {
-    let Some(env) = env().await else { return };
-    let Some(tls) = test_pg_tls() else {
-        println!("skipped: ARCO_TEST_PG_TLS is not set");
+    // Always the server with TLS, whatever ARCO_TEST_UPSTREAM_TLS says.
+    let Some(pg) = test_pg_tls() else {
+        skipped("ARCO_TEST_PG_TLS is not set");
         return;
     };
+    let _permit = GATE.acquire().await.unwrap();
     let name = "rl_ca";
     let a = Tenant {
         name: name.into(),
-        pw: create_tenant(&tls, name).await,
+        pw: create_tenant(&pg, name).await,
         size: 2,
         upstream: "main",
     };
-    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.test-certs/ca.crt");
-    let whole = std::fs::read(ca).expect("scripts/test-pg.sh up makes it");
+    let whole = std::fs::read(TEST_CA).expect("scripts/test-pg.sh up makes it");
     let dir = TempDir::new("arco-proxy-ca");
     let file = dir.path().join("ca.crt");
     std::fs::write(&file, &whole).unwrap();
-    let toml = env
-        .toml("", &[&a])
-        .replace(&env.pg.host, &tls.host)
-        .replace(
-            "tls = \"disable\"",
-            &format!("ca_file = \"{}\"", file.display()),
-        );
+    let toml = pg.upstream_with_ca("main", 10, &file) + &pools(&[&a]);
     let proxy = spawn_proxy(Path::new(BIN), &toml).await;
     let mut c = login(&proxy, &a).await;
     let pid = ask(&mut c, "select pg_backend_pid()").await;
@@ -636,8 +638,8 @@ async fn listen_change_is_reported_not_applied() {
 #[tokio::test]
 async fn retarget_moves_new_transactions_to_the_new_upstream() {
     let Some(env) = env().await else { return };
-    let Some(second) = test_pg_tls() else {
-        println!("skipped: ARCO_TEST_PG_TLS is not set");
+    let Some(second) = other_pg() else {
+        skipped("only one of ARCO_TEST_PG and ARCO_TEST_PG_TLS is set");
         return;
     };
     let a = env.tenant("retarget").await;
@@ -653,7 +655,7 @@ async fn retarget_moves_new_transactions_to_the_new_upstream() {
             upstream: on,
             ..a.clone()
         };
-        let (one, two) = (upstream("main", &env.pg), upstream("second", &second));
+        let (one, two) = (env.pg.upstream("main", 10), second.upstream("second", 10));
         format!("[node]\n{one}{two}{}", pools(&[&t]))
     };
     const WHERE: &str = "select who from t where n = 1";
@@ -971,15 +973,15 @@ async fn sigterm_during_a_reload_drops_it() {
         .collect();
     let mut tenants = vec![&a];
     tenants.extend(&many);
-    for new in [
-        format!("{}{from_pipe}", env.toml("", &[&a])),
-        env.toml("", &tenants),
+    for (new, reads_pipe) in [
+        (format!("{}{from_pipe}", env.toml("", &[&a])), true),
+        (env.toml("", &tenants), false),
     ] {
         let proxy = env.proxy("", &[&a]).await;
         let mut idle = login(&proxy, &a).await;
         proxy.rewrite_config(&new);
         proxy.signal("HUP");
-        let _file = if new.contains("file =") {
+        let _file = if reads_pipe {
             Some(pipe.being_read().await)
         } else {
             tokio::time::sleep(Duration::from_millis(50)).await;

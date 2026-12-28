@@ -11,7 +11,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use arco_proxy_core::protocol::Message;
 use test_support::raw::{Frame, RawClient, close, error_fields, parse, sync, tags};
-use test_support::{TempDir, TestPg, TestProxy, create_tenant, spawn_proxy, test_pg};
+use test_support::{
+    TempDir, TestProxy, assert_upstream_encryption, create_tenant, skipped, spawn_proxy, test_pg,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
 /// How late after its bound a socket may be closed.
@@ -60,7 +62,7 @@ impl Env {
 /// `client_tls`, and one pool of size 1 for it.
 async fn setup(test: &str, node: &str, client_tls: bool) -> Option<Env> {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return None;
     };
     let permit = GATE.acquire().await.unwrap();
@@ -72,9 +74,9 @@ async fn setup(test: &str, node: &str, client_tls: bool) -> Option<Env> {
     } else {
         String::new()
     };
-    let TestPg { host, port } = &pg;
+    let upstream = pg.upstream("main", 10);
     let toml = format!(
-        "[node]\n{node}\n{tls}\n[upstreams.main]\nhost = \"{host}\"\nport = {port}\nupstream_max = 10\ntls = \"disable\"\n\n\
+        "[node]\n{node}\n{tls}\n{upstream}\n\
          [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
          pool_size = 1\n"
     );
@@ -115,6 +117,17 @@ async fn assert_closed_unanswered(s: &mut TcpStream, limit: Duration) {
 fn assert_held(s: &TcpStream) {
     let e = s.try_read(&mut [0u8; 1]).expect_err("closed or answered");
     assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+/// The other tests of this file prove something about TLS, or about its absence, only if this holds.
+#[tokio::test]
+async fn the_upstream_is_encrypted_if_it_should_be() {
+    let Some(env) = setup("encrypted", "", false).await else {
+        return;
+    };
+    env.client().await.query("select 1").await;
+    let pg = test_pg().expect("set up");
+    assert_upstream_encryption(&pg, &env.name).await;
 }
 
 #[tokio::test]

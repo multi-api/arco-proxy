@@ -4,6 +4,7 @@
 
 pub mod http;
 pub mod raw;
+pub mod relay;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,30 +20,164 @@ pub use raw::FrozenClient;
 const SUPERUSER: &str = "postgres";
 const SUPERUSER_PASSWORD: &str = "adminpw";
 
-/// Address of the throwaway PostgreSQL started by `scripts/test-pg.sh`.
+/// How the proxy connects to a [`TestPg`]: the setting `tls` of an upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamTls {
+    Disable,
+    /// Encrypted, without a look at the certificate.
+    Require,
+    /// `verify-full`, with [`TEST_CA`] as `ca_file`.
+    VerifyFull,
+}
+
+/// The certificate of the CA that `scripts/test-pg.sh up` makes for the server with TLS.
+pub const TEST_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.test-certs/ca.crt");
+
+/// A PostgreSQL, throwaway (`scripts/test-pg.sh`) or not there at all, and how the proxy is to connect to it. The tests'
+/// own connections to it are never encrypted.
 #[derive(Debug, Clone)]
 pub struct TestPg {
     pub host: String,
     pub port: u16,
+    pub tls: UpstreamTls,
+    /// See [`other_pg`].
+    aside: bool,
 }
 
-fn from_env(var: &str) -> Option<TestPg> {
+impl TestPg {
+    pub fn new(host: &str, port: u16, tls: UpstreamTls) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            tls,
+            aside: false,
+        }
+    }
+
+    /// An address where nothing listens.
+    pub fn nowhere() -> Self {
+        Self::new("127.0.0.1", 1, UpstreamTls::Disable)
+    }
+
+    /// The section `[upstreams.<name>]` of a proxy configuration. Every suite takes it from here: that is what
+    /// `ARCO_TEST_UPSTREAM_TLS` relies on.
+    pub fn upstream(&self, name: &str, upstream_max: usize) -> String {
+        self.upstream_with_ca(name, upstream_max, Path::new(TEST_CA))
+    }
+
+    /// [`Self::upstream`] with another `ca_file`, which only `verify-full` has.
+    pub fn upstream_with_ca(&self, name: &str, upstream_max: usize, ca: &Path) -> String {
+        let tls = match self.tls {
+            UpstreamTls::Disable => "tls = \"disable\"".to_string(),
+            UpstreamTls::Require => "tls = \"require\"".to_string(),
+            UpstreamTls::VerifyFull => {
+                format!("tls = \"verify-full\"\nca_file = \"{}\"", ca.display())
+            }
+        };
+        let aside = if self.aside { ASIDE } else { "" };
+        format!(
+            "\n[upstreams.{name}]\n{aside}host = \"{}\"\nport = {}\nupstream_max = {upstream_max}\n{tls}\n",
+            self.host, self.port
+        )
+    }
+}
+
+/// Marks the section of an upstream that is deliberately not the one [`test_pg`] chose.
+const ASIDE: &str = "# on purpose not the server of ARCO_TEST_UPSTREAM_TLS\n";
+
+fn from_env(var: &str, tls: UpstreamTls) -> Option<TestPg> {
     let value = std::env::var(var).ok()?;
     let (host, port) = value.rsplit_once(':')?;
-    Some(TestPg {
-        host: host.to_string(),
-        port: port.parse().ok()?,
-    })
+    Some(TestPg::new(host, port.parse().ok()?, tls))
 }
 
-/// The plain (no TLS) test PostgreSQL, from `ARCO_TEST_PG` (`host:port`). `None` when unset.
+/// Whether `ARCO_TEST_UPSTREAM_TLS` is `1`: the suites are to run with the proxy connected over TLS.
+pub fn upstream_tls_wanted() -> bool {
+    match std::env::var("ARCO_TEST_UPSTREAM_TLS").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("" | "0") => false,
+        Ok("1") => true,
+        _ => panic!("ARCO_TEST_UPSTREAM_TLS must be 0 or 1"),
+    }
+}
+
+/// The PostgreSQL for the proxy under test: [`test_pg_tls`] if [`upstream_tls_wanted`], which must be there then, else
+/// [`plain_pg`]. `None`: there is none, and the test is to be [`skipped`].
 pub fn test_pg() -> Option<TestPg> {
-    from_env("ARCO_TEST_PG")
+    if upstream_tls_wanted() {
+        let pg = test_pg_tls();
+        return Some(pg.expect("ARCO_TEST_UPSTREAM_TLS=1 needs ARCO_TEST_PG_TLS"));
+    }
+    plain_pg()
+}
+
+/// The test PostgreSQL without TLS, from `ARCO_TEST_PG` (`host:port`), whatever `ARCO_TEST_UPSTREAM_TLS` says.
+pub fn plain_pg() -> Option<TestPg> {
+    from_env("ARCO_TEST_PG", UpstreamTls::Disable)
 }
 
 /// The test PostgreSQL that has TLS enabled with a private CA, from `ARCO_TEST_PG_TLS` (`host:port`).
 pub fn test_pg_tls() -> Option<TestPg> {
-    from_env("ARCO_TEST_PG_TLS")
+    from_env("ARCO_TEST_PG_TLS", UpstreamTls::VerifyFull)
+}
+
+/// The one that [`test_pg`] is not, for tests that need two servers.
+pub fn other_pg() -> Option<TestPg> {
+    let other = if upstream_tls_wanted() {
+        plain_pg()
+    } else {
+        test_pg_tls()
+    };
+    other.map(|pg| TestPg { aside: true, ..pg })
+}
+
+/// Fails if `toml` goes past `ARCO_TEST_UPSTREAM_TLS=1`: a suite that kept its own way of writing an upstream would
+/// pass without having tested TLS.
+fn check_upstreams(toml: &str) {
+    if !upstream_tls_wanted() {
+        return;
+    }
+    let is_at = |section: &str, pg: Option<TestPg>| {
+        pg.is_some_and(|pg| section.contains(&format!("host = \"{}\"", pg.host)))
+    };
+    let sections = toml.split("\n[").map(|s| s.trim_start_matches('['));
+    for section in sections.filter(|s| s.starts_with("upstreams.")) {
+        assert!(
+            !is_at(section, plain_pg()) || section.contains(ASIDE),
+            "ARCO_TEST_UPSTREAM_TLS=1, but an upstream is the server without TLS:\n[{section}"
+        );
+        assert!(
+            !is_at(section, test_pg_tls()) || !section.contains("tls = \"disable\""),
+            "ARCO_TEST_UPSTREAM_TLS=1, but an upstream has TLS disabled:\n[{section}"
+        );
+    }
+}
+
+/// Checks on the server that the connections of `role`, of which there must be one, are encrypted if
+/// `ARCO_TEST_UPSTREAM_TLS` is 1 and are not if it is not. `role` is to have none but the proxy's.
+pub async fn assert_upstream_encryption(pg: &TestPg, role: &str) {
+    let sql =
+        "select s.ssl from pg_stat_ssl s join pg_stat_activity a using (pid) where a.usename = $1";
+    let rows = admin(pg, "postgres").await.query(sql, &[&role]).await;
+    let encrypted: Vec<bool> = rows
+        .expect("pg_stat_ssl")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(!encrypted.is_empty(), "{role} has no connection");
+    assert!(
+        encrypted.iter().all(|&ssl| ssl == upstream_tls_wanted()),
+        "encrypted: {encrypted:?}, ARCO_TEST_UPSTREAM_TLS: {}",
+        upstream_tls_wanted()
+    );
+}
+
+/// Says that the running test skips itself, and why, in the output of the test run even though the test passes: the
+/// harness shows what a test writes with `println!` only if it fails.
+pub fn skipped(why: &str) {
+    use std::io::Write;
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("a test");
+    let _ = writeln!(std::io::stderr(), "skipped: {test}: {why}");
 }
 
 /// Superuser password of the test PostgreSQL servers.
@@ -313,6 +448,7 @@ fn config_path(dir: &TempDir) -> PathBuf {
 
 /// `toml` with `node.listen` set to `port` of 127.0.0.1.
 fn with_listen(toml: &str, port: u16) -> String {
+    check_upstreams(toml);
     let listen = format!("listen = \"127.0.0.1:{port}\"\n");
     if toml.contains("[node]\n") {
         toml.replacen("[node]\n", &format!("[node]\n{listen}"), 1)

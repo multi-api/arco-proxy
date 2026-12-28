@@ -6,7 +6,8 @@ use arco_proxy_core::Secret;
 use arco_proxy_core::config::{PoolConfig, PoolKey, Upstream, UpstreamTls};
 use arco_proxy_core::server::{ServerConn, ServerError};
 use test_support::{
-    TestPg, create_tenant, create_tenant_md5, superuser_password, test_pg, test_pg_tls,
+    TEST_CA, TestPg, create_tenant, create_tenant_md5, plain_pg, skipped, superuser_password,
+    test_pg, test_pg_tls,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -18,6 +19,18 @@ fn upstream(pg: &TestPg, tls: UpstreamTls) -> Upstream {
         upstream_max: 10,
         tls,
     }
+}
+
+/// How [`test_pg`] is to be connected to.
+fn chosen(pg: &TestPg) -> Upstream {
+    let tls = match pg.tls {
+        test_support::UpstreamTls::Disable => UpstreamTls::Disable,
+        test_support::UpstreamTls::Require => UpstreamTls::Require,
+        test_support::UpstreamTls::VerifyFull => UpstreamTls::VerifyFull {
+            extra_ca_pem: Some(ca_pem()),
+        },
+    };
+    upstream(pg, tls)
 }
 
 fn pool(user: &str, database: &str, password: &str) -> PoolConfig {
@@ -34,20 +47,19 @@ fn pool(user: &str, database: &str, password: &str) -> PoolConfig {
 }
 
 fn ca_pem() -> Vec<u8> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.test-certs/ca.crt");
-    std::fs::read(path).expect("read .test-certs/ca.crt (run scripts/test-pg.sh up)")
+    std::fs::read(TEST_CA).expect("read .test-certs/ca.crt (run scripts/test-pg.sh up)")
 }
 
 #[tokio::test]
 async fn connects_with_scram() {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let pw = create_tenant(&pg, "t4_scram").await;
     let params = [("application_name".to_string(), "arco-test".to_string())];
     let mut conn = ServerConn::connect(
-        &upstream(&pg, UpstreamTls::Disable),
+        &chosen(&pg),
         &pool("t4_scram", "t4_scram", &pw),
         &params,
         TIMEOUT,
@@ -66,31 +78,26 @@ async fn connects_with_scram() {
 #[tokio::test]
 async fn connects_with_md5() {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let pw = create_tenant_md5(&pg, "t4_md5").await;
-    let mut conn = ServerConn::connect(
-        &upstream(&pg, UpstreamTls::Disable),
-        &pool("t4_md5", "t4_md5", &pw),
-        &[],
-        TIMEOUT,
-    )
-    .await
-    .expect("connect");
+    let mut conn = ServerConn::connect(&chosen(&pg), &pool("t4_md5", "t4_md5", &pw), &[], TIMEOUT)
+        .await
+        .expect("connect");
     conn.simple("select 1").await.expect("select 1");
 }
 
 #[tokio::test]
 async fn wrong_password_is_auth_error() {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     create_tenant(&pg, "t4_wrongpw").await;
     let bad = "definitely-not-the-password";
     let err = ServerConn::connect(
-        &upstream(&pg, UpstreamTls::Disable),
+        &chosen(&pg),
         &pool("t4_wrongpw", "t4_wrongpw", bad),
         &[],
         TIMEOUT,
@@ -104,13 +111,13 @@ async fn wrong_password_is_auth_error() {
 #[tokio::test]
 async fn unknown_database_is_fatal_with_sqlstate() {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let pw = create_tenant(&pg, "t4_nodb").await;
     let mut p = pool("t4_nodb", "t4_nodb", &pw);
     p.upstream_database = "t4_does_not_exist".into();
-    let err = ServerConn::connect(&upstream(&pg, UpstreamTls::Disable), &p, &[], TIMEOUT)
+    let err = ServerConn::connect(&chosen(&pg), &p, &[], TIMEOUT)
         .await
         .expect_err("must fail");
     assert!(
@@ -122,18 +129,14 @@ async fn unknown_database_is_fatal_with_sqlstate() {
 #[tokio::test]
 async fn query_error_leaves_the_connection_usable() {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let pw = create_tenant(&pg, "t4_qerr").await;
-    let mut conn = ServerConn::connect(
-        &upstream(&pg, UpstreamTls::Disable),
-        &pool("t4_qerr", "t4_qerr", &pw),
-        &[],
-        TIMEOUT,
-    )
-    .await
-    .expect("connect");
+    let mut conn =
+        ServerConn::connect(&chosen(&pg), &pool("t4_qerr", "t4_qerr", &pw), &[], TIMEOUT)
+            .await
+            .expect("connect");
     let err = conn
         .simple("select 1/0")
         .await
@@ -151,8 +154,8 @@ async fn query_error_leaves_the_connection_usable() {
 
 #[tokio::test]
 async fn require_against_a_server_without_tls_is_a_tls_error() {
-    let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+    let Some(pg) = plain_pg() else {
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let err = ServerConn::connect(
@@ -169,7 +172,7 @@ async fn require_against_a_server_without_tls_is_a_tls_error() {
 #[tokio::test]
 async fn verify_full_rejects_unknown_ca() {
     let Some(pg) = test_pg_tls() else {
-        println!("skipped: ARCO_TEST_PG_TLS is not set");
+        skipped("ARCO_TEST_PG_TLS is not set");
         return;
     };
     let p = pool("postgres", "postgres", superuser_password());
@@ -201,7 +204,7 @@ async fn verify_full_rejects_unknown_ca() {
 #[tokio::test]
 async fn verify_full_checks_the_host_name() {
     let Some(pg) = test_pg_tls() else {
-        println!("skipped: ARCO_TEST_PG_TLS is not set");
+        skipped("ARCO_TEST_PG_TLS is not set");
         return;
     };
     let p = pool("postgres", "postgres", superuser_password());
@@ -254,7 +257,7 @@ async fn connect_timeout_fires() {
 #[tokio::test]
 async fn is_usable_over_tls() {
     let Some(pg) = test_pg_tls() else {
-        println!("skipped: ARCO_TEST_PG_TLS is not set");
+        skipped("ARCO_TEST_PG_TLS is not set");
         return;
     };
     let p = pool("postgres", "postgres", superuser_password());

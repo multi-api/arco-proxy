@@ -1,7 +1,8 @@
 //! The tenant-isolation gate: many clients of several tenants on one upstream, through pools far smaller than the
-//! client count, with random disconnects, cancels and `SET`s. No client may ever see a row, a user, a database, a
-//! statement text or a session parameter that is not its own, and no client may get an error the gate did not
-//! provoke itself. Ignored by default; run it with
+//! client count, with random disconnects, cancels, `SET`s and clients that freeze while they hold a server connection. No
+//! client may ever see a row, a user, a database, a statement text or a session parameter that is not its own, and no
+//! client may get an error the gate did not provoke itself. A client that freezes must be cut, and the others of its
+//! tenant must go on. Ignored by default; run it with
 //! `cargo test -p arco-proxy --test isolation -- --ignored --nocapture` against the throwaway PostgreSQL
 //! (`scripts/test-pg.sh up`).
 //!
@@ -11,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arco_proxy_core::protocol::Message;
@@ -21,8 +22,12 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, Row, SimpleQueryMessage, Statement};
 
-use test_support::raw::{RawClient, bind, error_fields, execute, flush, parse, sync, tags};
-use test_support::{admin_client, create_tenant, spawn_proxy, test_pg};
+use test_support::raw::{
+    FrozenClient, RawClient, bind, error_fields, execute, flush, parse, sync, tags,
+};
+use test_support::{
+    admin_client, create_tenant, skipped, spawn_proxy, test_pg, upstream_tls_wanted,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
 const TENANTS: usize = 4;
@@ -32,6 +37,15 @@ const POOL_SIZE: usize = 3;
 const UPSTREAM_MAX: usize = 8;
 /// Probability of each extra per iteration: an abrupt disconnect, a cancel, a `SET application_name`.
 const P_EXTRA: f64 = 0.05;
+/// Probability per iteration that a client freezes, on a connection of its own.
+const P_FREEZE: f64 = 0.02;
+/// The bound on a client that does not read, and on one that says nothing inside a transaction: the smallest there is.
+const FREEZE_TIMEOUT: &str = "1s";
+/// How long a client freezes: its bound, with room for a busy machine.
+const FROZEN: Duration = Duration::from_secs(4);
+/// While at least this many other clients of its tenant are at work, some of them must complete an iteration during a
+/// freeze. The last few could all be frozen at the same time.
+const OTHERS: usize = 20;
 /// Small, so that statements are evicted from server connections all the time.
 const PREPARED_CACHE_SIZE: usize = 4;
 /// Any single step taking longer than this is a hang.
@@ -45,10 +59,15 @@ const RAW_STATEMENT: &str = "tenant_stmt";
 const COLUMNS: &str =
     "who, current_user::text, current_database()::text, current_setting('application_name')";
 
-/// The only outcome other than success that the gate accepts, with why it can happen. Everything else fails the
-/// gate at once.
+// The only outcomes other than success that the gate accepts, with why they can happen. Everything else fails the gate at
+// once. The last two are looked for on the frozen connection only, where they are not just accepted but required.
 const CANCELLED_SLEEP: &str =
     "57014 on the client's own pg_sleep: the gate sent a cancel for exactly that statement";
+
+const CUT_WHILE_NOT_READING: &str =
+    "closed in the middle of a result: the gate had stopped reading exactly this one";
+const CUT_WHILE_SILENT: &str =
+    "25P03 and closed: the gate had gone silent inside exactly this transaction";
 
 type Step<T> = Result<T, String>;
 
@@ -59,7 +78,7 @@ struct Tally {
     disconnects: BTreeMap<&'static str, usize>,
     cancels: usize,
     sets: usize,
-    /// Outcomes from the allowed list (see [`CANCELLED_SLEEP`]), by kind.
+    /// Outcomes from the allowed list, by kind.
     allowed: BTreeMap<&'static str, usize>,
 }
 
@@ -144,7 +163,16 @@ fn columns(m: &Message) -> Vec<Option<String>> {
     out
 }
 
+/// What the clients of one tenant have done so far.
+#[derive(Default)]
+struct Progress {
+    iterations: AtomicUsize,
+    /// Clients that have not finished.
+    at_work: AtomicUsize,
+}
+
 struct Worker {
+    progress: Arc<Progress>,
     port: u16,
     tenant: String,
     password: String,
@@ -406,6 +434,9 @@ impl Worker {
                 _ => self.disconnect_before_sync().await?,
             }
         }
+        if self.rng.random_bool(P_FREEZE) {
+            self.freeze().await?;
+        }
         Ok(())
     }
 
@@ -561,6 +592,90 @@ impl Worker {
         self.connect_raw().await
     }
 
+    /// A connection of its own takes a server connection and freezes: it stops reading a result far larger than all
+    /// buffers, or goes silent inside a transaction. It must be cut, have seen nothing but its own rows, and not have
+    /// kept the other clients of the tenant from completing iterations.
+    async fn freeze(&mut self) -> Step<()> {
+        let ctx = self.ctx();
+        let connect = RawClient::connect(self.port, &self.tenant, &self.tenant, &self.password);
+        let mut c = tokio::time::timeout(STEP_TIMEOUT, connect)
+            .await
+            .map_err(|_| format!("{ctx}: connect before a freeze hung for 60 s"))?
+            .map_err(|(code, m)| {
+                format!("{ctx}: connect before a freeze failed with SQLSTATE {code}: {m}")
+            })?;
+        let mid_result = self.rng.random_bool(0.5);
+        let mut rows = Vec::new();
+        if mid_result {
+            c.send_query(&format!(
+                "select '{}'::text, current_user::text, current_database()::text, \
+                 current_setting('application_name'), repeat('x', 1000) from generate_series(1, 100000)",
+                self.tenant
+            ))
+            .await;
+            // With the first row it has a server connection. Until then it may have to queue, which is no freeze.
+            while rows.is_empty() {
+                let m = tokio::time::timeout(STEP_TIMEOUT, c.recv())
+                    .await
+                    .map_err(|_| format!("{ctx}: the result to freeze in hung for 60 s"))?;
+                match m.tag {
+                    b'T' => {}
+                    b'D' => rows.push(m),
+                    b'E' => {
+                        let (code, message) = error_fields(&m);
+                        return Err(format!(
+                            "{ctx}: the result to freeze in failed with SQLSTATE {code}: {message}"
+                        ));
+                    }
+                    _ => return Err(format!("{ctx}: the result to freeze in began with {m:?}")),
+                }
+            }
+        } else {
+            c.send_query("BEGIN").await;
+            raw_until_ready(&mut c, "BEGIN before a freeze", &ctx).await?;
+            let insert = format!("INSERT INTO t (who, n) VALUES ('{}', -1)", self.tenant);
+            c.send_query(&insert).await;
+            raw_until_ready(&mut c, "INSERT before a freeze", &ctx).await?;
+        }
+
+        let done = self.progress.iterations.load(Ordering::SeqCst);
+        let thawed = FrozenClient::new(c).freeze(FROZEN).await;
+        let done_after = self.progress.iterations.load(Ordering::SeqCst);
+        if !thawed.closed {
+            return Err(format!("{ctx}: a client frozen for {FROZEN:?} was not cut"));
+        }
+        if self.progress.at_work.load(Ordering::SeqCst) > OTHERS && done_after == done {
+            return Err(format!(
+                "{ctx}: no client of the tenant completed an iteration during a freeze"
+            ));
+        }
+        let outcome = if mid_result {
+            rows.extend(thawed.received);
+            for m in &rows {
+                if m.tag != b'D' {
+                    return Err(format!("{ctx}: a result cut short went on with {m:?}"));
+                }
+                let got = columns(m);
+                let t = Some(self.tenant.clone());
+                if got.len() != 5 || got[..4] != [t.clone(), t.clone(), t, Some(String::new())] {
+                    return Err(format!(
+                        "{ctx}: a frozen client received a row of {:?}",
+                        &got[..got.len().min(4)]
+                    ));
+                }
+            }
+            CUT_WHILE_NOT_READING
+        } else {
+            let got = &thawed.received[..];
+            if got.len() != 1 || got[0].tag != b'E' || error_fields(&got[0]).0 != "25P03" {
+                return Err(format!("{ctx}: a silent client was cut with {got:?}"));
+            }
+            CUT_WHILE_SILENT
+        };
+        *self.tally.allowed.entry(outcome).or_default() += 1;
+        Ok(())
+    }
+
     async fn run(mut self, stop: Arc<AtomicBool>) -> Result<Tally, String> {
         for i in 0..ITERATIONS {
             if stop.load(Ordering::Relaxed) {
@@ -570,7 +685,9 @@ impl Worker {
             self.tally.attempted += 1;
             self.iteration().await?;
             self.tally.succeeded += 1;
+            self.progress.iterations.fetch_add(1, Ordering::SeqCst);
         }
+        self.progress.at_work.fetch_sub(1, Ordering::SeqCst);
         self.kill();
         self.raw = None;
         Ok(self.tally)
@@ -582,6 +699,8 @@ impl Worker {
 struct Peaks {
     total: i64,
     per_tenant: BTreeMap<String, i64>,
+    /// Those that were encrypted and should not be, or the other way round.
+    wrongly_encrypted: i64,
     samples: usize,
 }
 
@@ -589,7 +708,7 @@ struct Peaks {
 #[ignore = "the isolation gate takes minutes: run it with --ignored"]
 async fn tenants_never_cross() {
     let Some(pg) = test_pg() else {
-        println!("skipped: the test PostgreSQL is not set");
+        skipped("the test PostgreSQL is not set");
         return;
     };
     let seed: u64 = match std::env::var("ARCO_ISOLATION_SEED") {
@@ -604,9 +723,9 @@ async fn tenants_never_cross() {
 
     let names: Vec<String> = (0..TENANTS).map(tenant_name).collect();
     let mut toml = format!(
-        "[node]\nprepared_cache_size = {PREPARED_CACHE_SIZE}\n\n\
-         [upstreams.main]\nhost = \"{}\"\nport = {}\nupstream_max = {UPSTREAM_MAX}\ntls = \"disable\"\n",
-        pg.host, pg.port
+        "[node]\nprepared_cache_size = {PREPARED_CACHE_SIZE}\nclient_write_timeout = \"{FREEZE_TIMEOUT}\"\n\
+         idle_in_transaction_timeout = \"{FREEZE_TIMEOUT}\"\n{}",
+        pg.upstream("main", UPSTREAM_MAX)
     );
     let mut passwords = Vec::new();
     for name in &names {
@@ -630,9 +749,10 @@ async fn tenants_never_cross() {
             while !stop.load(Ordering::Relaxed) {
                 let rows = admin
                     .query(
-                        "select usename::text, count(*) from pg_stat_activity \
+                        "select usename::text, count(*), count(*) filter (where s.ssl <> $2) \
+                         from pg_stat_activity a join pg_stat_ssl s using (pid) \
                          where backend_type = 'client backend' and usename::text = any($1) group by 1",
-                        &[&names],
+                        &[&names, &upstream_tls_wanted()],
                     )
                     .await
                     .expect("sample pg_stat_activity");
@@ -640,6 +760,7 @@ async fn tenants_never_cross() {
                 for r in rows {
                     let (user, n): (String, i64) = (r.get(0), r.get(1));
                     total += n;
+                    peaks.wrongly_encrypted += r.get::<_, i64>(2);
                     let peak = peaks.per_tenant.entry(user).or_default();
                     *peak = (*peak).max(n);
                 }
@@ -651,14 +772,15 @@ async fn tenants_never_cross() {
         })
     };
 
-    let started = Instant::now();
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut clients = JoinSet::new();
+    let mut logins = JoinSet::new();
     for t in 0..TENANTS {
+        let progress = Arc::new(Progress::default());
+        progress.at_work.store(CLIENTS_PER_TENANT, Ordering::SeqCst);
         for c in 0..CLIENTS_PER_TENANT {
             let id = t * CLIENTS_PER_TENANT + c;
             let tenant = names[t].clone();
-            let worker = Worker {
+            let mut worker = Worker {
+                progress: progress.clone(),
                 port: proxy.port,
                 app: format!("{tenant}_c{id}_g0"),
                 tenant,
@@ -675,8 +797,28 @@ async fn tenants_never_cross() {
                 iteration: 0,
                 tally: Tally::default(),
             };
-            clients.spawn(worker.run(stop.clone()));
+            logins.spawn(async move {
+                worker.connect().await?;
+                worker.connect_raw().await?;
+                Ok::<_, String>(worker)
+            });
         }
+    }
+    // Everyone logs in before anyone starts. The key derivations of 800 logins at once keep this process busy for
+    // seconds, and a client of it that is in a transaction then would be silent for longer than FREEZE_TIMEOUT.
+    let mut workers = Vec::new();
+    while let Some(worker) = logins.join_next().await {
+        match worker.expect("a client logs in") {
+            Ok(worker) => workers.push(worker),
+            Err(m) => panic!("isolation gate failed: {m}"),
+        }
+    }
+
+    let started = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut clients = JoinSet::new();
+    for worker in workers {
+        clients.spawn(worker.run(stop.clone()));
     }
     let mut tally = Tally::default();
     let mut fatal = None;
@@ -720,8 +862,9 @@ async fn tenants_never_cross() {
     drop(proxy);
 
     println!(
-        "isolation gate: seed {seed}, {:.1} s, {} of {} iterations succeeded, disconnects {:?}, {} cancels, {} SETs, \
+        "isolation gate: seed {seed}, upstream TLS {}, {:.1} s, {} of {} iterations succeeded, disconnects {:?}, {} cancels, {} SETs, \
          allowed outcomes {:?}, peak {} tenant backends (per tenant {:?}), {} samples",
+        upstream_tls_wanted(),
         elapsed.as_secs_f64(),
         tally.succeeded,
         tally.attempted,
@@ -740,6 +883,15 @@ async fn tenants_never_cross() {
         peaks.samples,
         elapsed.as_secs_f64()
     );
+    assert_eq!(
+        peaks.wrongly_encrypted,
+        0,
+        "ARCO_TEST_UPSTREAM_TLS is {}",
+        upstream_tls_wanted()
+    );
+    for cut in [CUT_WHILE_NOT_READING, CUT_WHILE_SILENT] {
+        assert!(tally.allowed.contains_key(cut), "none was {cut}");
+    }
     assert!(
         peaks.total <= UPSTREAM_MAX as i64,
         "{} tenant backends at once, upstream_max is {UPSTREAM_MAX}",

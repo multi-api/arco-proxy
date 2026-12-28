@@ -18,7 +18,10 @@ use test_support::raw::{
     Frame, RawClient, bind, close, describe, error_fields, execute, flush, parse, query, sync,
     tags, values,
 };
-use test_support::{TestPg, TestProxy, admin_client, create_tenant, spawn_proxy, test_pg};
+use test_support::{
+    TestPg, TestProxy, admin_client, assert_upstream_encryption, create_tenant, skipped,
+    spawn_proxy, test_pg,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
 
@@ -78,17 +81,17 @@ async fn setup(test: &str, node: &str) -> Option<Env> {
 /// [`setup`] with a pool of `pool_size` connections.
 async fn setup_sized(test: &str, node: &str, pool_size: usize) -> Option<Env> {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return None;
     };
     let permit = GATE.acquire().await.unwrap();
     let name = format!("t7_{test}");
     let pw = create_tenant(&pg, &name).await;
     let toml = format!(
-        "[node]\n{node}\n\n[upstreams.main]\nhost = \"{}\"\nport = {}\nupstream_max = 10\ntls = \"disable\"\n\n\
+        "[node]\n{node}\n{}\n\
          [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
          pool_size = {pool_size}\n",
-        pg.host, pg.port
+        pg.upstream("main", 10)
     );
     let proxy = spawn_proxy(Path::new(BIN), &toml).await;
     Some(Env {
@@ -151,6 +154,17 @@ fn churn(c: Client, stop: Arc<AtomicBool>) -> JoinHandle<()> {
 
 fn bind_exec(stmt: &str, params: &[&str]) -> Vec<Frame> {
     vec![bind("", stmt, params), execute("", 0), sync()]
+}
+
+/// The other tests of this file prove something about TLS, or about its absence, only if this holds.
+#[tokio::test]
+async fn the_upstream_is_encrypted_if_it_should_be() {
+    let Some(env) = setup("encrypted", "").await else {
+        return;
+    };
+    let c = env.client().await;
+    first(&c, "select 1").await;
+    assert_upstream_encryption(&env.pg, &env.name).await;
 }
 
 #[tokio::test]

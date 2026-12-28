@@ -299,6 +299,11 @@ impl FrozenClient {
         let raw = RawClient::connect(port, user, database, password)
             .await
             .expect("log in");
+        Self::new(raw)
+    }
+
+    /// One that has logged in, and may have sent something, already.
+    pub fn new(raw: RawClient) -> Self {
         Self { raw }
     }
 
@@ -310,7 +315,8 @@ impl FrozenClient {
     /// Reads nothing for `time`, then reads whatever arrived, up to the end of the stream if the peer closed it.
     pub async fn freeze(mut self, time: Duration) -> Thawed {
         tokio::time::sleep(time).await;
-        let mut bytes = BytesMut::new();
+        // What was read ahead of the last message comes first.
+        let mut bytes = std::mem::take(&mut self.raw.buf);
         let closed = loop {
             match tokio::time::timeout(Self::QUIET, self.raw.stream.read_buf(&mut bytes)).await {
                 Ok(Ok(0) | Err(_)) => break true,

@@ -14,7 +14,10 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use test_support::raw::{RawClient, error_fields};
-use test_support::{TempDir, TestPg, TestProxy, admin_client, create_tenant, spawn_proxy, test_pg};
+use test_support::{
+    TempDir, TestPg, TestProxy, admin_client, assert_upstream_encryption, create_tenant, skipped,
+    spawn_proxy, test_pg,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
 
@@ -46,10 +49,7 @@ impl Env {
 }
 
 fn config(pg: &TestPg, node: &str, tenants: &[(String, String)], pool_size: usize) -> String {
-    let mut s = format!(
-        "[node]\n{node}\n\n[upstreams.main]\nhost = \"{}\"\nport = {}\nupstream_max = 10\ntls = \"disable\"\n",
-        pg.host, pg.port
-    );
+    let mut s = format!("[node]\n{node}\n\n{}", pg.upstream("main", 10));
     for (name, pw) in tenants {
         s += &format!(
             "\n[[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\npool_size = {pool_size}\n"
@@ -66,7 +66,7 @@ async fn setup(test: &str, count: usize, node: &str) -> Option<Env> {
 
 async fn setup_with(test: &str, count: usize, node: &str, dir: Option<TempDir>) -> Option<Env> {
     let Some(pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return None;
     };
     let permit = GATE.acquire().await.unwrap();
@@ -157,6 +157,16 @@ async fn backend_states(admin: &Client, user: &str) -> Vec<String> {
         .iter()
         .map(|r| r.get(0))
         .collect()
+}
+
+/// The other tests of this file prove something about TLS, or about its absence, only if this holds.
+#[tokio::test]
+async fn the_upstream_is_encrypted_if_it_should_be() {
+    let Some(env) = setup("encrypted", 1, "").await else {
+        return;
+    };
+    row(&env.client(0).await, "select 1").await;
+    assert_upstream_encryption(&env.pg, env.name(0)).await;
 }
 
 #[tokio::test]
@@ -439,6 +449,62 @@ async fn copy_in_and_out() {
     assert_eq!(count, 0, "no row from the failed COPY");
 }
 
+/// Tens of megabytes in each direction are, byte for byte, what they are on a direct connection.
+#[tokio::test]
+async fn large_results_and_copies_arrive_unchanged() {
+    let Some(env) = setup("large", 1, "").await else {
+        return;
+    };
+    let (a, pw) = (env.name(0), env.pw(0));
+    let mut c = RawClient::connect(env.proxy.port, a, a, pw).await.unwrap();
+    let direct = RawClient::connect_host(&env.pg.host, env.pg.port, a, a, pw).await;
+    let mut direct = direct.unwrap();
+    let wire = |reply: Vec<arco_proxy_core::protocol::Message>| -> Vec<_> {
+        reply.into_iter().map(|m| (m.tag, m.payload)).collect()
+    };
+    let rows = "select g, md5(g::text) a, repeat(md5((g * 7)::text), 1 + g % 40) b from generate_series(1, 50000) g";
+    let copy = format!("copy ({rows}) to stdout");
+    // Many rows, one value of 19 MB, and a COPY.
+    let one = "select string_agg(md5(g::text), '') from generate_series(1, 600000) g";
+    let mut copied = Vec::new();
+    for sql in [rows, one, &copy] {
+        let (got, want) = (wire(c.query(sql).await), wire(direct.query(sql).await));
+        let size: usize = want.iter().map(|(_, p)| p.len()).sum();
+        assert!(size > 15_000_000, "{size}");
+        // Not `assert_eq`, which would print them.
+        assert!(got == want, "{sql}: another reply than from the server");
+        copied = want;
+    }
+
+    let data: Vec<u8> = copied
+        .iter()
+        .filter(|(tag, _)| *tag == b'd')
+        .flat_map(|(_, p)| p.to_vec())
+        .collect();
+    c.query("create table big (g int, a text, b text)").await;
+    c.send_query("copy big from stdin").await;
+    assert_eq!(c.recv().await.tag, b'G');
+    // In messages of many sizes, which end anywhere in a line.
+    let (mut rest, mut size) = (&data[..], 1);
+    while !rest.is_empty() {
+        let (now, later) = rest.split_at(size.min(rest.len()));
+        c.send(b'd', now).await;
+        (rest, size) = (later, size * 7 % 400_009 + 1);
+    }
+    c.send(b'c', b"").await;
+    let reply = c.until_ready().await;
+    assert_eq!(&reply[0].payload[..], b"COPY 50000\0", "{reply:?}");
+    let stored = direct
+        .query("copy (select * from big order by g) to stdout")
+        .await;
+    let stored: Vec<u8> = stored
+        .iter()
+        .filter(|m| m.tag == b'd')
+        .flat_map(|m| m.payload.to_vec())
+        .collect();
+    assert!(stored == data, "the table has other data than was sent");
+}
+
 #[tokio::test]
 async fn startup_reports_server_parameters_and_a_proxy_key() {
     let Some(env) = setup("startup", 1, "").await else {
@@ -547,7 +613,7 @@ async fn tls_client_connects() {
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
     let Some((env, ca)) = setup_tls("tls").await else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let mut roots = RootCertStore::empty();
@@ -584,7 +650,7 @@ async fn tls_client_connects() {
 #[tokio::test]
 async fn plaintext_refused_when_required() {
     let Some((env, _)) = setup_tls("plain").await else {
-        println!("skipped: ARCO_TEST_PG is not set");
+        skipped("ARCO_TEST_PG is not set");
         return;
     };
     let a = env.name(0);
