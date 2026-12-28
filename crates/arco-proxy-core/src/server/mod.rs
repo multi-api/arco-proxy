@@ -1005,6 +1005,25 @@ mod tests {
     /// The most room the receive buffer may have, however long the messages.
     const MOST: usize = 128 * 1024;
 
+    /// The buffer of `conn` has no more room than [`MOST`], and none that `capacity` leaves out because it was split off:
+    /// nothing else may hold a part of it here.
+    #[track_caller]
+    fn holds_little(conn: &mut ServerConn) {
+        let room = conn.buf.capacity();
+        assert!(room <= MOST, "{room}");
+        let more = MOST + 1 - conn.buf.len();
+        assert!(!conn.buf.try_reclaim(more), "a longer one is kept");
+    }
+
+    /// Leaves in the buffer of `conn` what a long message that the relay has read leaves.
+    async fn grown(conn: &mut ServerConn, server: &mut DuplexStream) {
+        let row = framed(b'D', &pattern(1 << 20));
+        let (msg, sent) = tokio::join!(conn.recv(), server.write_all(&row));
+        sent.unwrap();
+        assert_eq!(msg.unwrap().payload.len(), 1 << 20);
+        assert!(conn.buf.try_reclaim(MOST + 1), "nothing to give back");
+    }
+
     /// A logged-in connection, from here on over a pipe that holds `size` bytes, and the server's end of it.
     async fn piped(size: usize) -> (ServerConn, DuplexStream) {
         let (mut conn, _) = connected().await;
@@ -1037,11 +1056,13 @@ mod tests {
     /// The body of a large message, its parts put together.
     async fn body(conn: &mut ServerConn, large: LargeReply) -> Vec<u8> {
         let mut all = large.first.to_vec();
+        drop(large);
         assert!(all.len() <= READ_CHUNK);
         while let Some(part) = conn.next_part().await.unwrap() {
             assert!((1..=READ_CHUNK).contains(&part.len()), "{}", part.len());
-            assert!(conn.buf.capacity() <= MOST, "{}", conn.buf.capacity());
             all.extend_from_slice(&part);
+            drop(part);
+            holds_little(conn);
         }
         all
     }
@@ -1052,6 +1073,7 @@ mod tests {
         // The server's bytes come in little pieces, in chunks, or more at a time than is read at once.
         for size in [1000, READ_CHUNK, 1 << 20] {
             let (mut conn, mut server) = piped(size).await;
+            grown(&mut conn, &mut server).await;
             let sent = [framed(b'D', &row), framed(b'D', &row), framed(b'Z', b"T")].concat();
             let writer = tokio::spawn(async move {
                 server.write_all(&sent).await.unwrap();
@@ -1086,7 +1108,8 @@ mod tests {
         let first = large(&mut conn).await;
         assert_eq!(first.len, READ_CHUNK + 1);
         assert!(body(&mut conn, first).await == row);
-        assert!(conn.buf.capacity() <= MOST);
+        drop(msg);
+        holds_little(&mut conn);
     }
 
     #[tokio::test]
@@ -1160,10 +1183,11 @@ mod tests {
         assert_eq!(whole(&mut conn).await.tag, b'S');
         assert!(conn.params["app.long"] == value);
         // The room it took is given back.
-        assert!(conn.buf.capacity() <= MOST, "{}", conn.buf.capacity());
+        holds_little(&mut conn);
         assert_eq!(whole(&mut conn).await.tag, b'C');
         assert_eq!(whole(&mut conn).await.tag, b'Z');
-        assert!(conn.buf.is_empty() && conn.buf.capacity() <= MOST);
+        assert!(conn.buf.is_empty());
+        holds_little(&mut conn);
     }
 
     #[tokio::test]
@@ -1177,7 +1201,7 @@ mod tests {
             server.write_all(&header).await.unwrap();
             let refused = tokio::time::timeout(Duration::from_secs(5), conn.receive()).await;
             assert!(matches!(refused, Ok(Err(ServerError::ReplyTooLarge))));
-            assert!(conn.buf.capacity() <= MOST);
+            holds_little(&mut conn);
         }
     }
 
@@ -1217,10 +1241,12 @@ mod tests {
         let null = (-1i32).to_be_bytes();
         let row = framed(b'D', &[&columns[..], &value, &null].concat());
 
+        grown(&mut conn, &mut server).await;
         let reply = [row.clone(), end.clone()].concat();
         let answered = tokio::spawn(answers(server, reply));
         conn.simple("select").await.unwrap();
-        assert!(conn.buf.is_empty() && conn.buf.capacity() <= MOST);
+        assert!(conn.buf.is_empty());
+        holds_little(&mut conn);
         server = answered.await.unwrap();
 
         // Rows are refused rather than returned without it, however much is allowed.
@@ -1228,6 +1254,7 @@ mod tests {
             b'D',
             &[&1u16.to_be_bytes()[..], &1i32.to_be_bytes(), b"1"].concat(),
         );
+        grown(&mut conn, &mut server).await;
         let reply = [small.clone(), row, small.clone(), end.clone()].concat();
         let answered = tokio::spawn(answers(server, reply));
         let refused = conn.rows("select", usize::MAX).await;
@@ -1240,7 +1267,8 @@ mod tests {
             ),
             "{refused:?}"
         );
-        assert!(conn.buf.is_empty() && conn.buf.capacity() <= MOST);
+        assert!(conn.buf.is_empty());
+        holds_little(&mut conn);
         server = answered.await.unwrap();
 
         // Of an error the code is all that is told; a notice changes nothing.
@@ -1254,7 +1282,8 @@ mod tests {
         let answered = tokio::spawn(answers(answered.await.unwrap(), reply));
         let failed = conn.simple("select").await;
         assert!(matches!(failed, Err(ServerError::Fatal { sqlstate }) if sqlstate == "22012"));
-        assert!(conn.is_usable() && conn.buf.capacity() <= MOST);
+        assert!(conn.is_usable());
+        holds_little(&mut conn);
         answered.await.unwrap();
     }
 

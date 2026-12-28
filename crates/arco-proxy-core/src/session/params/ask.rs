@@ -77,7 +77,10 @@ impl fmt::Display for Unanswered {
 ///
 /// The third column is the length of the value, and one whose row would be longer than [`READ_CHUNK`] is not sent: the
 /// proxy holds no such row, and would have no answer for the other names either. Neither is one whose row would be longer
-/// than `max_message`, the longest message the proxy takes from the server: that would cost the connection.
+/// than `max_message`, the longest message the proxy takes from the server: that would cost the connection. What counts is
+/// the length in UTF-8, as it travels; `é` takes one byte in a LATIN1 database and two on its way. The length in the
+/// database is looked at first, so that a huge value is not converted: what is too long there is taken to be too long,
+/// although a few encodings of Asia take more bytes than UTF-8 does. A value that cannot be converted fails the question.
 ///
 /// The last four are what it takes to recognise a value of the client's in the server's spelling ([`Said::is`]) and the
 /// one that `RESET` gives. After a `SET LOCAL` the server calls that one a value of the session.
@@ -94,11 +97,13 @@ pub(crate) fn question(names: &BTreeSet<String>, max_message: usize) -> Option<S
         .map(|(i, name)| format!("({i}, '{name}')"))
         .collect();
     const VALUE: &str = "pg_catalog.current_setting(v.n, true)";
+    const SENT: &str = "pg_catalog.convert_to(pg_catalog.current_setting(v.n, true), 'UTF8')";
     let longest = max_message.min(READ_CHUNK).saturating_sub(ROW_REST) / 2;
     Some(format!(
         "SELECT v.i, s.source, pg_catalog.octet_length({VALUE}), \
          CASE WHEN pg_catalog.octet_length({VALUE}) OPERATOR(pg_catalog.>) {longest} THEN NULL \
-         ELSE pg_catalog.encode(pg_catalog.convert_to({VALUE}, 'UTF8'), 'hex') END, \
+         WHEN pg_catalog.octet_length({SENT}) OPERATOR(pg_catalog.>) {longest} THEN NULL \
+         ELSE pg_catalog.encode({SENT}, 'hex') END, \
          s.vartype, s.unit, \
          CASE WHEN s.vartype OPERATOR(pg_catalog.=) 'integer' OR s.vartype OPERATOR(pg_catalog.=) 'real' \
          THEN s.setting END, \
@@ -406,6 +411,9 @@ mod tests {
                 "SELECT v.i, s.source, \
                  pg_catalog.octet_length(pg_catalog.current_setting(v.n, true)), \
                  CASE WHEN pg_catalog.octet_length(pg_catalog.current_setting(v.n, true)) \
+                 OPERATOR(pg_catalog.>) 32713 THEN NULL \
+                 WHEN pg_catalog.octet_length(pg_catalog.convert_to(\
+                 pg_catalog.current_setting(v.n, true), 'UTF8')) \
                  OPERATOR(pg_catalog.>) 32713 THEN NULL \
                  ELSE pg_catalog.encode(pg_catalog.convert_to(\
                  pg_catalog.current_setting(v.n, true), 'UTF8'), 'hex') END, \

@@ -602,6 +602,24 @@ async fn an_old_name_is_no_answer() {
     }
 }
 
+/// A connection to a new database `name` of its own tenant, in `encoding`.
+async fn conn_in(pg: &TestPg, name: &str, encoding: &str) -> ServerConn {
+    let pw = create_tenant(pg, name).await;
+    let admin = admin_client(pg, "postgres").await;
+    for sql in [
+        format!("DROP DATABASE {name} WITH (FORCE)"),
+        format!(
+            "CREATE DATABASE {name} OWNER {name} TEMPLATE template0 \
+             ENCODING '{encoding}' LC_COLLATE 'C' LC_CTYPE 'C'"
+        ),
+    ] {
+        admin.batch_execute(&sql).await.expect("a database");
+    }
+    ServerConn::connect(&chosen(pg), &pool(name, name, &pw), &[], TIMEOUT)
+        .await
+        .expect("connect")
+}
+
 /// Such a database takes any bytes, but no escape for a character outside ASCII, which is how a record holds one.
 #[tokio::test]
 async fn what_sql_ascii_cannot_replay_is_no_answer() {
@@ -609,19 +627,7 @@ async fn what_sql_ascii_cannot_replay_is_no_answer() {
         skipped("ARCO_TEST_PG is not set");
         return;
     };
-    let pw = create_tenant(&pg, "t11_ascii").await;
-    let admin = admin_client(&pg, "postgres").await;
-    for sql in [
-        "DROP DATABASE t11_ascii WITH (FORCE)",
-        "CREATE DATABASE t11_ascii OWNER t11_ascii TEMPLATE template0 \
-         ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'",
-    ] {
-        admin.batch_execute(sql).await.expect("a database");
-    }
-    let pool = pool("t11_ascii", "t11_ascii", &pw);
-    let mut conn = ServerConn::connect(&chosen(&pg), &pool, &[], TIMEOUT)
-        .await
-        .expect("connect");
+    let mut conn = conn_in(&pg, "t11_ascii", "SQL_ASCII").await;
     comes_back(&mut conn, "SET app.tenant = 'plain'", &["app.tenant"]).await;
     conn.simple("SET app.tenant = 'a'; SELECT set_config('app.tenant', '\u{d1}', false)")
         .await
@@ -635,6 +641,51 @@ async fn what_sql_ascii_cannot_replay_is_no_answer() {
         matches!(&err, Err(ServerError::Fatal { sqlstate }) if sqlstate == "0A000"),
         "{err:?}"
     );
+    // Bytes that are not UTF-8 fail the question itself, unless they are too many to be looked at.
+    let asked = names(&["app.other", "app.tenant"]);
+    let question = settings_question(&asked).expect("a question");
+    for (len, answered) in [(1, false), (32_713, false), (32_714, true)] {
+        conn.simple(&format!(
+            "SELECT count(set_config('app.tenant', repeat(E'\\xD1', {len}), false)); SET app.other = 'x'"
+        ))
+        .await
+        .expect("set");
+        let rows = conn.rows(&question, SETTINGS_ANSWER_BYTES).await;
+        assert!(
+            match &rows {
+                Ok(rows) => answered && rows.len() == 3,
+                Err(ServerError::Fatal { sqlstate }) => !answered && sqlstate == "22021",
+                Err(_) => false,
+            },
+            "{len}: {:?}",
+            rows.err()
+        );
+    }
+}
+
+/// The value is measured as it travels: in UTF-8, where each of these takes two bytes and in the database one.
+#[tokio::test]
+async fn a_value_that_grows_is_measured_in_utf8() {
+    let Some(pg) = test_pg() else {
+        skipped("ARCO_TEST_PG is not set");
+        return;
+    };
+    let mut conn = conn_in(&pg, "t15_latin1", "LATIN1").await;
+    let asked = names(&["app.big"]);
+    let question = settings_question(&asked).expect("a question");
+    // Two digits for each byte.
+    for (len, sent) in [(16_356, true), (16_357, false), (32_713, false)] {
+        conn.simple(&format!(
+            "SELECT count(set_config('app.big', repeat(U&'\\00E9', {len}), false))"
+        ))
+        .await
+        .expect("set");
+        let rows = conn.rows(&question, SETTINGS_ANSWER_BYTES).await;
+        let rows = rows.expect("no row is too long");
+        let of_big = rows.iter().find(|r| r[0].as_deref() == Some(b"0"));
+        let value = of_big.expect("a row")[3].as_ref().map(Bytes::len);
+        assert_eq!(value, sent.then_some(4 * len), "{len}");
+    }
 }
 
 /// A custom name may have a default of the role, so an empty value is not the same as none.

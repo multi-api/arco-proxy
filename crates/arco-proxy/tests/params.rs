@@ -1730,6 +1730,49 @@ async fn lost_alone(env: &Env) {
     assert_eq!(pid(&mut a).await, backend, "the same connection");
 }
 
+/// The value travels in UTF-8, in which it can be longer than in the database. Only a function gives such a one to a
+/// parameter that is asked about: a `SET` with anything but ASCII in it is not read.
+#[tokio::test]
+async fn a_value_that_grows_on_its_way_is_lost_alone() {
+    let Some(env) = setup("setgrows").await else {
+        return;
+    };
+    let admin = admin_client(&env.pg, "postgres").await;
+    let name = &env.name;
+    for sql in [
+        format!("DROP DATABASE {name} WITH (FORCE)"),
+        format!(
+            "CREATE DATABASE {name} OWNER {name} TEMPLATE template0 \
+             ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'"
+        ),
+    ] {
+        admin.batch_execute(&sql).await.expect("a database");
+    }
+    let mut a = env.raw_with(&[("client_encoding", "UTF8")]).await;
+    let a = a.as_mut().expect("log in");
+    assert_eq!(show(a, "server_encoding").await, "LATIN1");
+    let backend = pid(a).await;
+    // 20,000 bytes in the database, 40,000 in UTF-8.
+    let big = "select count(set_config('app.big', repeat(U&'\\00E9', 20000), false))";
+    for sql in [
+        "set app.big = 'small'",
+        "set app.tenant = '6'",
+        "begin",
+        "set app.tenant = '7'",
+        "set app.big = 'other'",
+        big,
+        "savepoint s",
+        "rollback to s",
+        "commit",
+    ] {
+        assert!(!tags(&a.query(sql).await).contains('E'));
+    }
+    assert_eq!(show(a, "app.tenant").await, "7");
+    // As far back as the client's own values go.
+    assert_eq!(show(a, "app.big").await, "small");
+    assert_eq!(pid(a).await, backend, "the same connection");
+}
+
 /// `RESET` gives the server's default, and the login's value comes back with the client's next transaction. A custom name
 /// has no default: the server says that it is empty.
 #[tokio::test]

@@ -263,7 +263,8 @@ takes all tenants with it. With `max_server_message = "4MiB"` it is 160 MiB, whi
 an instance with 1 GiB. Choose it above the longest row, `COPY` line and value (a `bytea` or `json` column is sent as text, a
 `bytea` in twice its bytes) that your applications read: a longer one ends the client's connection with `08006`, each time it
 is asked for, and `server_lost` with the reason `reply_too_large` in the log. As with any lost connection, an open transaction
-is rolled back, but a statement or batch outside one may have been committed before.
+is rolled back, but a statement or batch outside one may have been committed before, and the rest of a batch that the server
+already has can still run and be committed after the client gets the error.
 
 ## Timeouts and what a client sees
 
@@ -395,8 +396,10 @@ A connection over `max_unauthenticated` is closed at once, without a message.
   with more than 256 different values, that can be the value from before the transaction. **If the server does not
   answer, for example because the client's `statement_timeout` is too small for the question, the client's settings go
   back to those from before the transaction**, and the client is told of those that PostgreSQL reports. So it is if the
-  client would have more than 256 parameters set, or 64 KiB of them, or if a reported one has a value longer than 32,713
-  bytes. Any other value of that length is not part of the answer, and that setting alone can go back to an earlier value.
+  client would have more than 256 parameters set, or 64 KiB of them, if a reported one has a value longer than 32,713
+  bytes, or if a value cannot be converted to UTF-8. Any other value longer than 32,713 bytes is not part of the answer, and
+  that setting alone can go back to an earlier value. The bytes are counted both as the database stores the value and in
+  UTF-8.
 - What it cannot follow is listed under [What is not detected or supported](#what-is-not-detected-or-supported).
 
 ## Reload
