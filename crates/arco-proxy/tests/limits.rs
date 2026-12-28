@@ -396,25 +396,46 @@ async fn memory_limit_refuses_with_53200() {
         .await;
 }
 
+/// While it is planned a statement is counted once, not in its batch and again in the store.
+#[tokio::test]
+async fn a_statement_of_most_of_the_limit_is_accepted() {
+    let Some(env) = setup("onestatement", "memory_limit = \"64MiB\"", false).await else {
+        return;
+    };
+    let mut c = env.client().await;
+    assert_eq!(tags(&c.exchange(&[big_parse("s", 32), sync()]).await), "1Z");
+    assert_eq!(tags(&c.exchange(&[close(b'S', "s"), sync()]).await), "3Z");
+    assert_eq!(tags(&c.exchange(&[big_parse("s", 60), sync()]).await), "1Z");
+}
+
 #[tokio::test]
 async fn stored_statements_count_toward_the_limit() {
     let Some(env) = setup("stored", "memory_limit = \"64MiB\"", false).await else {
         return;
     };
     let frames = [big_parse("s", 20), sync()];
-    let (mut a, mut b, mut c) = (env.client().await, env.client().await, env.client().await);
-    assert_eq!(tags(&a.exchange(&frames).await), "1Z");
-    assert_eq!(tags(&b.exchange(&frames).await), "1Z");
-    // 40 MiB are stored: the batch fits, the statement does not.
+    let mut holders = Vec::new();
+    for _ in 0..3 {
+        let mut holder = env.client().await;
+        assert_eq!(tags(&holder.exchange(&frames).await), "1Z");
+        holders.push(holder);
+    }
+    // 60 MiB are stored: a fourth statement does not fit.
+    let mut c = env.client().await;
     let reply = c.exchange(&frames).await;
     assert_eq!(tags(&reply), "EZ");
     refusal(&reply[0]);
     assert_eq!(tags(&c.query("select 1").await), "TDCZ");
     // A closed statement and a client that leaves give their bytes back.
+    let (mut a, b) = (holders.remove(0), holders.remove(0));
     assert_eq!(tags(&a.exchange(&[close(b'S', "s"), sync()]).await), "3Z");
     assert_eq!(tags(&c.exchange(&frames).await), "1Z");
     assert_eq!(tags(&a.exchange(&frames).await), "EZ");
     drop(b);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(tags(&a.exchange(&frames).await), "1Z");
+    // The proxy notices in its own time.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tags(&a.exchange(&frames).await) != "1Z" {
+        assert!(Instant::now() < deadline, "the bytes never came back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

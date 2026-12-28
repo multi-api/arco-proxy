@@ -1529,6 +1529,78 @@ async fn undescribed_execute_still_reports_the_schema_change() {
     }
 }
 
+/// `Bind` of `stmt` to the unnamed portal with one text result format per column.
+fn bind_per_column(stmt: &str, params: &[&str], columns: i16) -> Frame {
+    let (tag, mut p) = bind("", stmt, params);
+    p.truncate(p.len() - 2);
+    p.extend_from_slice(&columns.to_be_bytes());
+    p.extend_from_slice(&vec![0; 2 * columns as usize]);
+    (tag, p)
+}
+
+/// A driver that sends a result format for each column would get a format-count error on a second send: it must get
+/// the `0A000` it knows.
+#[tokio::test]
+async fn per_column_result_formats_are_not_retried() {
+    let Some(env) = setup_sized("reprepare_formats", "", 1).await else {
+        return;
+    };
+    let mut c = stale_client(&env, BY_ID).await;
+    let batch = |columns| {
+        vec![
+            bind_per_column("s1", &["1"], columns),
+            describe(b'P', ""),
+            execute("", 0),
+            sync(),
+        ]
+    };
+    let r = c.exchange(&batch(3)).await;
+    assert_eq!(tags(&r), "EZ");
+    assert_eq!(error_fields(&r[0]).0, "0A000");
+    let r = c.exchange(&batch(4)).await;
+    assert_eq!((tags(&r).as_str(), rows(&r)[0].len()), ("2TDCZ", 4));
+    // One format for all columns fits any number of them.
+    migrate(&env, "ALTER TABLE t DROP COLUMN extra").await;
+    let r = c.exchange(&batch(1)).await;
+    assert_eq!((tags(&r).as_str(), rows(&r)[0].len()), ("2TDCZ", 3));
+}
+
+/// Two names of a client for one text are one statement on the server, but the client keeps a description for each: a
+/// batch that asks for that of one and runs the other must not hide the change.
+#[tokio::test]
+async fn describe_of_another_name_for_the_same_text_does_not_arm() {
+    let Some(env) = setup_sized("reprepare_names", "", 1).await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    let prepare = |name| [parse(name, BY_ID, &[]), describe(b'S', name), sync()];
+    assert_eq!(tags(&c.exchange(&prepare("s1")).await), "1tTZ");
+    assert_eq!(tags(&c.exchange(&prepare("s2")).await), "1tTZ");
+    // The server describes the parameters before it looks at the result.
+    for (column, expected, describes) in [
+        ("x1", "tEZ", vec![describe(b'S', "s2")]),
+        (
+            "x2",
+            "EZ",
+            vec![bind("p", "s2", &["1"]), describe(b'P', "p")],
+        ),
+    ] {
+        migrate(&env, &format!("ALTER TABLE t ADD COLUMN {column} int")).await;
+        let mut batch = describes;
+        batch.extend(bind_exec("s1", &["1"]));
+        let r = c.exchange(&batch).await;
+        assert_eq!(tags(&r), expected, "{column}");
+        let error = r.iter().find(|m| m.tag == b'E').expect("an error");
+        assert_eq!(error_fields(error).0, "0A000", "{column}");
+        // Asked for by the name that runs, the change is absorbed.
+        migrate(&env, &format!("ALTER TABLE t ADD COLUMN {column}b int")).await;
+        assert_eq!(
+            tags(&c.exchange(&bind_describe_exec("s1", &["1"])).await),
+            "2TDCZ"
+        );
+    }
+}
+
 /// What PDO does with a statement text another client prepared before the change.
 #[tokio::test]
 async fn describe_statement_path_is_retried() {

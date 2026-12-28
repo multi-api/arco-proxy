@@ -79,9 +79,10 @@ and 18.
   migration adds a column to a table a prepared statement reads, PostgreSQL refuses the old statement with `0A000`
   (`cached plan must not change result type`). The proxy prepares it again and repeats the batch once, so the client
   sees no error, if the batch started outside a transaction and ends with `Sync`, asks for the statement's description
-  before it executes anything (as PDO does each time), and nothing of it has run or reached the client. Otherwise the
-  error is reported, once per server connection: the proxy closes that connection when its transaction ends, but a
-  retry can still land on another one that holds the old statement. Applications should retry the transaction.
+  by the name it runs it under before it executes anything (as PDO does each time), does not choose a result format for
+  each column, and nothing of it has run or reached the client. Otherwise the error is reported, once per server
+  connection: the proxy closes that connection when its transaction ends, but a retry can still land on another one
+  that holds the old statement. Applications should retry the transaction.
 
   Repeating a batch has two visible effects. Its `Bind` evaluates the parameter input twice, so a domain check or type
   input function with side effects that a rollback does not undo (a sequence, a session advisory lock) runs twice. And

@@ -32,12 +32,13 @@
 //! `Bind` or `Describe` of it. If nothing of the batch has run by then, and the batch asks for the statement's
 //! description before its first `Execute`, the session prepares the statement again and sends the batch once more.
 //! Without the description ([`Plan::described`]) the client would decode the new rows by the one it got when it
-//! prepared the statement, so it gets the error. [`repeatable`] says which batches qualify, [`Replies::arm`] starts watching one, and
+//! prepared the statement, so it gets the error. So does one that chose a result format for each column, as their
+//! number may have changed. [`repeatable`] says which batches qualify, [`Replies::arm`] starts watching one, and
 //! [`Replies::stale`] recognises the error. While armed, [`Replies`] keeps the undo records of the client's statement
 //! map for replies already passed, so [`Replies::rewind`] can take the whole batch back. It disarms itself at the
 //! first reply to an `Execute` (sent in order, so none has run before it) and at every other error.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -48,7 +49,7 @@ use super::statements::{
     StatementKey, Stored, is_transaction_exit, rewrite_bind_parts, rewrite_describe, split_cstr,
     stored_cost, touches_server_names,
 };
-use crate::memory::{Budget, OUT_OF_MEMORY};
+use crate::memory::Reservation;
 use crate::protocol::{
     Message, close_complete, error_response, parse_complete, ready_for_query, write_message,
 };
@@ -69,7 +70,10 @@ pub(crate) enum Request {
     Parse {
         name: Vec<u8>,
         body: ParseBody,
-        msg: Message,
+        /// The message as sent, for the unnamed statement only: a named one is sent from `body`.
+        msg: Option<Message>,
+        /// The [`stored_cost`] of a named statement in the node's budget, shared with the client's entry for it.
+        memory: Option<Arc<Reservation>>,
     },
     Bind {
         stmt: Vec<u8>,
@@ -100,6 +104,20 @@ impl Request {
     pub(crate) fn is_sync(&self) -> bool {
         matches!(self, Request::Sync(_))
     }
+
+    /// Hands the bytes of a named statement over from `batch`, the reservation of the messages it came with. A `Parse`
+    /// costs its batch more than the statement costs the store, so this always suffices.
+    pub(crate) fn take_memory(&mut self, batch: &mut Reservation) -> Option<Arc<Reservation>> {
+        match self {
+            Request::Parse {
+                name, body, memory, ..
+            } if !name.is_empty() => {
+                *memory = Some(Arc::new(batch.split(stored_cost(name, body))));
+                memory.clone()
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Decodes a message of a batch. Messages whose names the proxy reads are checked in full. Names stay bytes, as
@@ -114,7 +132,13 @@ pub(crate) fn decode(
         b'P' => {
             let (name, body) =
                 ParseBody::decode(&msg.payload, key, search_path).ok_or("malformed Parse")?;
-            Request::Parse { name, body, msg }
+            let msg = name.is_empty().then_some(msg);
+            Request::Parse {
+                name,
+                body,
+                msg,
+                memory: None,
+            }
         }
         b'B' => {
             let (_, rest) = split_cstr(&msg.payload).ok_or("malformed Bind")?;
@@ -271,10 +295,9 @@ fn undo(records: Vec<Undo>, client: &mut ClientStatements, server: &mut ServerSt
 pub(crate) struct Plan {
     pub(crate) out: Outgoing,
     pub(crate) slots: Vec<Slot>,
-    /// A statement was refused because it does not fit in `memory_limit`.
-    pub(crate) out_of_memory: bool,
-    /// The shared statements whose description the client asks for before its first `Execute`, directly or through a
-    /// portal bound from them.
+    /// The shared statements a second send may be for: the client asks for their description before its first
+    /// `Execute`, directly or through a portal bound from them, under every name by which the batch binds them. None
+    /// if some `Bind` of a shared statement has more than one result format.
     pub(crate) described: Vec<StatementId>,
 }
 
@@ -318,35 +341,33 @@ pub(crate) fn repeatable(reqs: &[Request]) -> bool {
 
 /// Plans `reqs` against the client's statements and those of the server connection that will run them. Changes both
 /// maps as if every message succeeds; [`Replies`] undoes what fails or is skipped. `failed_tx`: the connection's
-/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`. A statement to be stored is
-/// reserved in `memory` first.
+/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`.
 pub(crate) fn plan(
     reqs: &[Request],
     client: &mut ClientStatements,
     server: &mut ServerStatements,
     failed_tx: bool,
-    memory: &Budget,
 ) -> Plan {
     let mut p = Planner {
-        memory,
         client,
         server,
         failed_tx,
         shared_portals: HashMap::new(),
         described: Vec::new(),
+        bound: Vec::new(),
+        column_formats: false,
         executes: false,
         out: Outgoing::new(),
         slots: Vec::with_capacity(reqs.len()),
-        out_of_memory: false,
     };
     for r in reqs {
         p.add(r);
     }
+    let described = p.absorbable();
     Plan {
         out: p.out.finish(),
         slots: p.slots,
-        described: p.described,
-        out_of_memory: p.out_of_memory,
+        described,
     }
 }
 
@@ -360,7 +381,6 @@ pub(crate) fn refuse_query(sqlstate: &str, message: &str) -> Plan {
         out: out.finish(),
         slots,
         described: Vec::new(),
-        out_of_memory: false,
     }
 }
 
@@ -382,7 +402,6 @@ pub(crate) fn refuse_batch(sqlstate: &str, message: &str) -> Plan {
         out: out.finish(),
         slots,
         described: Vec::new(),
-        out_of_memory: false,
     }
 }
 
@@ -413,19 +432,24 @@ fn refusal(out: &mut Outgoing, slots: &mut Vec<Slot>, sqlstate: &str, message: &
     });
 }
 
+/// A shared statement and the client's name for it.
+type Named = (StatementId, Vec<u8>);
+
 struct Planner<'a> {
-    memory: &'a Budget,
     client: &'a mut ClientStatements,
     server: &'a mut ServerStatements,
     failed_tx: bool,
     /// Portals this batch bound from a shared statement, and which: their `Execute` runs the proxy's statement.
-    shared_portals: HashMap<Vec<u8>, StatementId>,
-    described: Vec<StatementId>,
+    shared_portals: HashMap<Vec<u8>, Named>,
+    /// What the client asks the description of before its first `Execute`, and what it binds.
+    described: Vec<Named>,
+    bound: Vec<Named>,
+    /// A `Bind` of a shared statement has more than one result format.
+    column_formats: bool,
     /// An `Execute` was planned.
     executes: bool,
     out: Outgoing,
     slots: Vec<Slot>,
-    out_of_memory: bool,
 }
 
 impl Planner<'_> {
@@ -435,8 +459,10 @@ impl Planner<'_> {
             Request::Parse { body, .. } if touches_server_names(body.query()) => {
                 self.fail("42939", RESERVED_NAME);
             }
-            Request::Parse { name, msg, .. } if name.is_empty() => self.raw(msg, Expect::Parse),
-            Request::Parse { name, body, .. } => self.parse(name, body),
+            Request::Parse { msg: Some(msg), .. } => self.raw(msg, Expect::Parse),
+            Request::Parse {
+                name, body, memory, ..
+            } => self.parse(name, body, memory.as_ref()),
             Request::Bind { stmt, msg } if stmt.is_empty() => {
                 self.shared_portals.remove(portal_name(msg));
                 self.raw(msg, Expect::Bind);
@@ -444,7 +470,10 @@ impl Planner<'_> {
             Request::Bind { stmt, msg } => {
                 self.shared_portals.remove(portal_name(msg));
                 if let Some(id) = self.statement(stmt) {
-                    self.shared_portals.insert(portal_name(msg).to_vec(), id);
+                    self.shared_portals
+                        .insert(portal_name(msg).to_vec(), (id, stmt.clone()));
+                    self.bound.push((id, stmt.clone()));
+                    self.column_formats |= result_formats(msg).is_none_or(|n| n > 1);
                     for part in rewrite_bind_parts(msg, &id.server_name()) {
                         self.out.bytes(part);
                     }
@@ -457,7 +486,7 @@ impl Planner<'_> {
                 msg,
             } if !name.is_empty() => {
                 if let Some(id) = self.statement(name) {
-                    self.describes(id);
+                    self.describes((id, name.clone()));
                     self.out.bytes(rewrite_describe(msg, &id.server_name()));
                     self.shared_slot(
                         Kind::Server(Expect::DescribeStatement),
@@ -470,8 +499,8 @@ impl Planner<'_> {
                 kind: b'S', msg, ..
             } => self.raw(msg, Expect::DescribeStatement),
             Request::Describe { name, msg, .. } => {
-                if let Some(&id) = self.shared_portals.get(name) {
-                    self.describes(id);
+                if let Some(named) = self.shared_portals.get(name) {
+                    self.describes(named.clone());
                 }
                 self.raw(msg, Expect::DescribePortal);
             }
@@ -511,15 +540,32 @@ impl Planner<'_> {
         }
     }
 
-    /// The client asks for the description of `id`.
-    fn describes(&mut self, id: StatementId) {
+    /// The client asks for the description of a statement.
+    fn describes(&mut self, named: Named) {
         if !self.executes {
-            self.described.push(id);
+            self.described.push(named);
         }
     }
 
+    /// [`Plan::described`]. The client keeps a description for each of its names, even if they are one statement on
+    /// the server: rows it reads under a name it did not ask about would not match.
+    fn absorbable(&self) -> Vec<StatementId> {
+        if self.column_formats || self.described.is_empty() {
+            return Vec::new();
+        }
+        let described: HashSet<&Named> = self.described.iter().collect();
+        let unasked: HashSet<StatementId> = self
+            .bound
+            .iter()
+            .filter(|named| !described.contains(named))
+            .map(|(id, _)| *id)
+            .collect();
+        let ids: HashSet<StatementId> = self.described.iter().map(|(id, _)| *id).collect();
+        ids.difference(&unasked).copied().collect()
+    }
+
     /// A named `Parse`: recorded for the client, and prepared on the server unless the connection has it.
-    fn parse(&mut self, name: &[u8], body: &ParseBody) {
+    fn parse(&mut self, name: &[u8], body: &ParseBody, memory: Option<&Arc<Reservation>>) {
         let id = body.id();
         let duplicate = self.client.contains(name);
         // In a failed transaction PostgreSQL refuses a Parse before looking at the name, unless the statement ends
@@ -542,10 +588,10 @@ impl Planner<'_> {
             self.fail("53400", TOO_MANY_STATEMENTS);
         } else if !self.client.fits(name, body) {
             self.fail("53400", STATEMENTS_TOO_LARGE);
-        } else if let Some(memory) = self.memory.reserve(stored_cost(name, body)) {
+        } else {
             let generation = self.client.generation();
             self.client
-                .insert_reserved(name, body.clone(), Some(memory));
+                .insert_reserved(name, body.clone(), memory.cloned());
             let undo = vec![Undo::ClientAdded {
                 name: name.to_vec(),
                 generation,
@@ -556,9 +602,6 @@ impl Planner<'_> {
                 let parse = body.message_parts(&id.server_name());
                 self.prepare(id, parse, Kind::Server(Expect::Parse), undo);
             }
-        } else {
-            self.out_of_memory = true;
-            self.fail("53200", OUT_OF_MEMORY);
         }
     }
 
@@ -639,6 +682,26 @@ impl Planner<'_> {
 /// The portal a `Bind` or `Execute` names (empty if malformed).
 fn portal_name(msg: &Message) -> &[u8] {
     split_cstr(&msg.payload).map_or(&[][..], |(portal, _)| portal)
+}
+
+/// How many result formats a `Bind` carries; `None` if it is malformed.
+fn result_formats(msg: &Message) -> Option<u16> {
+    fn number(rest: &mut &[u8]) -> Option<u16> {
+        let (n, after) = rest.split_first_chunk::<2>()?;
+        *rest = after;
+        Some(u16::from_be_bytes(*n))
+    }
+    let (_, rest) = split_cstr(&msg.payload)?;
+    let (_, mut rest) = split_cstr(rest)?;
+    let formats = number(&mut rest)?;
+    rest = rest.get(2 * usize::from(formats)..)?;
+    for _ in 0..number(&mut rest)? {
+        let (len, after) = rest.split_first_chunk::<4>()?;
+        // A null has length -1 and no bytes.
+        let len = usize::try_from(i32::from_be_bytes(*len)).unwrap_or(0);
+        rest = after.get(len..)?;
+    }
+    number(&mut rest)
 }
 
 /// The SQL text of a simple Query message (without its terminating NUL).
@@ -1161,13 +1224,7 @@ mod tests {
         /// Plans `msgs`, returns what goes to the server.
         fn send(&mut self, msgs: Vec<Message>) -> Vec<(char, String)> {
             let reqs: Vec<Request> = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
-            let plan = plan(
-                &reqs,
-                &mut self.client,
-                &mut self.server,
-                self.failed_tx,
-                &Budget::new(usize::MAX),
-            );
+            let plan = plan(&reqs, &mut self.client, &mut self.server, self.failed_tx);
             if self.arm {
                 self.replies.arm(plan.described);
             }

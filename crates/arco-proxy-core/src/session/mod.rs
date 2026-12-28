@@ -550,10 +550,17 @@ struct Retry {
     sets: Vec<Option<SetStmt>>,
     /// Shared with [`Session::exchange`], which holds the messages as well until they are written: the bytes are given
     /// back when both are done.
-    memory: Option<Arc<Reservation>>,
+    memory: Option<Arc<BatchMemory>>,
     /// Where the batch's replies start in `Session::out`.
     start: usize,
     stale: Option<Stale>,
+}
+
+/// The bytes of a batch in the node's memory budget. Those of its named statements are shared with the client's entries
+/// for them, which keep them when the batch is done.
+struct BatchMemory {
+    _statements: Vec<Arc<Reservation>>,
+    _rest: Reservation,
 }
 
 /// The error that found a shared statement stale, withheld from the client.
@@ -1025,12 +1032,18 @@ where
         // Only a connection checked out for this batch is known to have no transaction, explicit or implicit.
         let fresh = self.checkout.is_none();
         // Kept until the batch is written to the server and will not be sent again, or dropped on the way.
-        let memory = self.batch_memory.take().map(Arc::new);
+        let mut memory = self.batch_memory.take();
+        let mut statements = Vec::new();
         let mut reqs = Vec::with_capacity(self.batch.len());
         let search_path = self.params.search_path().map(str::to_owned);
         for msg in std::mem::take(&mut self.batch) {
             match extended::decode(msg, &self.shared.statement_key, search_path.as_deref()) {
-                Ok(r) => reqs.push(r),
+                Ok(mut r) => {
+                    if let Some(batch) = &mut memory {
+                        statements.extend(r.take_memory(batch));
+                    }
+                    reqs.push(r);
+                }
                 Err(_) => {
                     self.farewell("08P01", "invalid message from the client")
                         .await;
@@ -1038,6 +1051,12 @@ where
                 }
             }
         }
+        let memory = memory.map(|rest| {
+            Arc::new(BatchMemory {
+                _statements: statements,
+                _rest: rest,
+            })
+        });
         if self.checkout.is_none() {
             if self.replies.discarding() {
                 // An earlier batch failed before reaching a server: skip to the Sync, as PostgreSQL would.
@@ -1068,11 +1087,7 @@ where
             &mut self.statements,
             conn.statements_mut(),
             failed_tx,
-            &self.shared.memory,
         );
-        if plan.out_of_memory {
-            self.shared.events.memory_limit();
-        }
         plan.tag_executes(&sets);
         if !fresh || plan.described.is_empty() || !extended::repeatable(&reqs) {
             drop(reqs);
@@ -1134,16 +1149,7 @@ where
         let later = self.out.split_off(at);
         self.out.truncate(start);
         self.out.unsplit(later);
-        let mut plan = extended::plan(
-            &reqs,
-            &mut self.statements,
-            conn.statements_mut(),
-            false,
-            &self.shared.memory,
-        );
-        if plan.out_of_memory {
-            self.shared.events.memory_limit();
-        }
+        let mut plan = extended::plan(&reqs, &mut self.statements, conn.statements_mut(), false);
         plan.tag_executes(&sets);
         drop(reqs);
         self.send_plan(plan, memory).await
@@ -1204,7 +1210,7 @@ where
     async fn send_plan(
         &mut self,
         plan: Plan,
-        memory: Option<Arc<Reservation>>,
+        memory: Option<Arc<BatchMemory>>,
     ) -> Result<(), SessionError> {
         let conn = self.checkout.as_mut().expect("a plan needs a connection");
         self.unsynced = true;
@@ -1219,7 +1225,7 @@ where
     async fn exchange(
         &mut self,
         batch: Outgoing,
-        memory: Option<Arc<Reservation>>,
+        memory: Option<Arc<BatchMemory>>,
     ) -> Result<(), SessionError> {
         let mut pos = WritePos::default();
         let mut client_copy = false;
@@ -2125,18 +2131,25 @@ mod tests {
         assert_eq!(until_ready(&mut c).await, "ZE");
     }
 
-    /// A statement that fits in the batch but not in the budget once stored fails at its `Parse`.
+    /// The bytes of a statement pass from its batch to the store: it needs them once.
     #[tokio::test]
-    async fn a_statement_that_does_not_fit_is_refused_at_its_parse() {
+    async fn a_statement_is_counted_once() {
         let shared = memory_setup().await;
         let (mut c, _session) = logged_in(&shared).await;
-        send(&mut c, b'P', &parse_payload("a", 100)).await;
-        send(&mut c, b'P', &parse_payload("big", LIMIT / 2)).await;
+        const LEN: usize = LIMIT - 200;
+        send(&mut c, b'P', &parse_payload("big", LEN)).await;
         send(&mut c, b'S', b"").await;
-        assert_eq!(recv(&mut c).await.tag, b'1');
+        assert_eq!(until_ready(&mut c).await, "1ZI");
+        // Name, text with its NUL, and the number of parameters.
+        assert_eq!(shared.memory_used(), 3 + LEN + 3);
+        send(&mut c, b'P', &parse_payload("more", 200)).await;
         expect_refusal(&mut c).await;
+        send(&mut c, b'S', b"").await;
         assert_eq!(until_ready(&mut c).await, "ZI");
-        assert!((100..200).contains(&shared.memory_used()));
+        send(&mut c, b'C', b"Sbig\0").await;
+        send(&mut c, b'S', b"").await;
+        assert_eq!(until_ready(&mut c).await, "3ZI");
+        assert_eq!(shared.memory_used(), 0);
     }
 
     /// What [`stale_server`] does around the error for a stale statement.

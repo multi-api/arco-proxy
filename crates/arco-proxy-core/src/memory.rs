@@ -54,11 +54,24 @@ impl Reservation {
         debug_assert!(Arc::ptr_eq(&self.used, &other.used));
         self.bytes += std::mem::take(&mut other.bytes);
     }
+
+    /// Hands `bytes` of this reservation over to a new one; all of them if it has fewer.
+    pub(crate) fn split(&mut self, bytes: usize) -> Reservation {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        Reservation {
+            used: self.used.clone(),
+            bytes,
+        }
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        // Absorbed ones are empty: one for each message of a batch.
+        if self.bytes > 0 {
+            self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -88,6 +101,18 @@ mod tests {
         a.absorb(budget.reserve(20).unwrap());
         assert_eq!(budget.used(), 30);
         drop(a);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn split_bytes_return_with_their_part() {
+        let budget = Budget::new(100);
+        let mut a = budget.reserve(30).unwrap();
+        let b = a.split(20);
+        assert_eq!(budget.used(), 30);
+        drop(a);
+        assert_eq!(budget.used(), 20);
+        drop(b);
         assert_eq!(budget.used(), 0);
     }
 

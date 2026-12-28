@@ -183,10 +183,10 @@ impl fmt::Debug for ParseBody {
 }
 
 /// A stored statement body and the bytes of the node's memory budget it holds, given back when the last reference
-/// (the client's entry, or the undo record of a `Close` not yet answered) goes.
+/// (the client's entry, the undo record of a `Close` not yet answered, or the batch that brought it) goes.
 pub struct Stored {
     body: ParseBody,
-    _memory: Option<Reservation>,
+    _memory: Option<Arc<Reservation>>,
 }
 
 impl Deref for Stored {
@@ -234,7 +234,7 @@ impl ClientStatements {
         &mut self,
         client_name: &[u8],
         parse: ParseBody,
-        memory: Option<Reservation>,
+        memory: Option<Arc<Reservation>>,
     ) -> StatementId {
         let id = parse.id;
         let stored = Stored {
