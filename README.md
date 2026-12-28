@@ -65,7 +65,20 @@ on 14, 15 and 17, at an earlier commit of Milestone 2.
 
 ## Quick start
 
-Build the binary. Everything runs in Docker:
+To try it with only Docker installed, from the root of the repository. This is an example for a laptop, not a
+deployment ([`examples/compose`](examples/compose)); the first start builds the proxy, which takes a few minutes.
+
+```sh
+docker compose -f examples/compose/compose.yaml up -d --build --wait
+docker compose -f examples/compose/compose.yaml exec postgres psql "host=proxy port=6432 dbname=shop user=shop password=example-shop" -c "select current_user"
+docker compose -f examples/compose/compose.yaml exec postgres psql "host=proxy port=6432 dbname=blog user=blog password=example-blog" -c "select current_user"
+```
+
+Then open the status page, <http://127.0.0.1:9187/>, with user `arco` and password `example-status`. To stop it and
+remove its containers and data: `docker compose -f examples/compose/compose.yaml down -v` (the image
+`arco-proxy:example` stays).
+
+To run it yourself, build the binary. Everything runs in Docker:
 
 ```sh
 scripts/dev cargo build --release -p arco-proxy

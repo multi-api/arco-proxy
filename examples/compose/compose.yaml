@@ -1,0 +1,45 @@
+# PostgreSQL 18 and arco-proxy in front of it, to try the proxy. An example for a laptop, not a deployment:
+# the passwords are written here and there is no TLS between the pieces.
+# The commands are in the README, under "Quick start".
+name: arco-proxy-example
+
+# Example passwords. They are public: use your own anywhere else.
+x-database-passwords: &database-passwords
+  SHOP_DB_PASSWORD: example-shop
+  BLOG_DB_PASSWORD: example-blog
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      <<: *database-passwords
+      POSTGRES_PASSWORD: example-postgres
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      # Over TCP: the server that runs init.sql listens on the Unix socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  proxy:
+    # Built from this repository. To run another image instead, name it in ARCO_PROXY_IMAGE and leave --build out.
+    image: ${ARCO_PROXY_IMAGE:-arco-proxy:example}
+    build: ../..
+    environment:
+      <<: *database-passwords
+      ARCO_HTTP_PASSWORD: example-status
+    volumes:
+      # The image runs as user 65532: the file has to be readable by everybody.
+      - ./arco-proxy.toml:/etc/arco-proxy/arco-proxy.toml:ro
+    ports:
+      # The status page, on the loopback address of the host only.
+      - "127.0.0.1:${ARCO_STATUS_PORT:-9187}:9187"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:

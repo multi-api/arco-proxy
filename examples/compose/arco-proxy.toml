@@ -1,0 +1,31 @@
+# The configuration of the example in compose.yaml. The README describes every setting.
+
+[node]
+listen = "0.0.0.0:6432"
+
+# Inside the container the page listens off loopback, so it needs a password. The user is "arco".
+[http]
+listen = "0.0.0.0:9187"
+password = { env = "ARCO_HTTP_PASSWORD" }
+
+[upstreams.main]
+host = "postgres"
+upstream_max = 10
+# The PostgreSQL of this example has no certificate. Against a real server, leave this line out: the default verifies it.
+tls = "disable"
+
+[[pools]]
+upstream = "main"
+database = "shop"
+user = "shop"
+password = { env = "SHOP_DB_PASSWORD" }
+pool_size = 5
+# At most this many clients at once; the page shows how many of them are logged in.
+max_clients = 3
+
+[[pools]]
+upstream = "main"
+database = "blog"
+user = "blog"
+password = { env = "BLOG_DB_PASSWORD" }
+pool_size = 5
