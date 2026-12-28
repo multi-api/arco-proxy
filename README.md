@@ -892,7 +892,8 @@ scripts/test-pg.sh down
 
 With `ARCO_TEST_UPSTREAM_TLS=1` in the environment, all of these run with the proxy connected to PostgreSQL over TLS
 (`verify-full`, with a CA of the tests' own); without it the connection is plain. A test that cannot run where it is
-prints a line `skipped: <test>: <reason>`.
+prints a line `skipped: <test>: <reason>`. With `ARCO_TEST_REQUIRED=1` a test that finds no PostgreSQL fails instead, so that a
+run without a server does not look like one that passed.
 
 The **comparison with PgBouncer** (`differential.rs`) sends the same scripts through the proxy and through PgBouncer in
 transaction mode, and compares every message the clients get. The table `KNOWN` in it lists each difference with its

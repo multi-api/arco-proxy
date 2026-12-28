@@ -1249,3 +1249,21 @@ async fn the_dashboard_uses_metrics_that_exist() {
         assert!(families.contains_key(family), "{name} is not served");
     }
 }
+
+/// The tables of metrics in the README name what is served, all of it and nothing else.
+#[tokio::test]
+async fn the_readme_lists_the_metrics_that_exist() {
+    let port = free_port();
+    let _proxy = start(&(unreached("") + &http(port, ""))).await;
+    let families = parse_metrics(&get(port, "/metrics", "").await.body);
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let listed: BTreeSet<&str> = include_str!("../../../README.md")
+        .lines()
+        .filter(|line| line.starts_with("| `arco_proxy_"))
+        .filter_map(|line| line.split('|').nth(1))
+        .flat_map(|cell| cell.split(move |c| !word(c)))
+        .filter(|name| name.starts_with("arco_proxy_"))
+        .collect();
+    let served: BTreeSet<&str> = families.keys().map(String::as_str).collect();
+    assert_eq!(listed, served);
+}

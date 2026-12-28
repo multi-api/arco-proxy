@@ -85,19 +85,33 @@ impl TestPg {
 /// Marks the section of an upstream that is deliberately not the one [`test_pg`] chose.
 const ASIDE: &str = "# on purpose not the server of ARCO_TEST_UPSTREAM_TLS\n";
 
+/// Every suite learns here whether it has a server, and skips itself without one: where `ARCO_TEST_REQUIRED` is 1, as in
+/// the CI jobs that start one, that is a failure.
 fn from_env(var: &str, tls: UpstreamTls) -> Option<TestPg> {
-    let value = std::env::var(var).ok()?;
-    let (host, port) = value.rsplit_once(':')?;
-    Some(TestPg::new(host, port.parse().ok()?, tls))
+    let address = |value: String| {
+        let (host, port) = value.rsplit_once(':')?;
+        Some(TestPg::new(host, port.parse().ok()?, tls))
+    };
+    let pg = std::env::var(var).ok().and_then(address);
+    assert!(
+        pg.is_some() || !is_one("ARCO_TEST_REQUIRED"),
+        "ARCO_TEST_REQUIRED is 1, but {var} is not the host:port of a server"
+    );
+    pg
+}
+
+/// Whether the variable is `1`; it may also be `0`, empty or not set.
+fn is_one(var: &str) -> bool {
+    match std::env::var(var).as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("" | "0") => false,
+        Ok("1") => true,
+        _ => panic!("{var} must be 0 or 1"),
+    }
 }
 
 /// Whether `ARCO_TEST_UPSTREAM_TLS` is `1`: the suites are to run with the proxy connected over TLS.
 pub fn upstream_tls_wanted() -> bool {
-    match std::env::var("ARCO_TEST_UPSTREAM_TLS").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("" | "0") => false,
-        Ok("1") => true,
-        _ => panic!("ARCO_TEST_UPSTREAM_TLS must be 0 or 1"),
-    }
+    is_one("ARCO_TEST_UPSTREAM_TLS")
 }
 
 /// The PostgreSQL for the proxy under test: [`test_pg_tls`] if [`upstream_tls_wanted`], which must be there then, else
@@ -579,6 +593,52 @@ pub fn parse_log_line(line: &str) -> Option<Vec<(String, String)>> {
             ',' => {}
             '}' => return chars.next().is_none().then_some(members),
             _ => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs itself again for each setting: the environment of this process is shared by all its tests.
+    #[test]
+    fn a_missing_server_fails_where_it_is_required() {
+        const AGAIN: &str = "ARCO_TEST_REQUIRED_AGAIN";
+        match std::env::var(AGAIN).as_deref() {
+            Ok("plain") => return assert!(plain_pg().is_none()),
+            Ok("tls") => return assert!(test_pg_tls().is_none()),
+            _ => {}
+        }
+        for server in ["plain", "tls"] {
+            for (address, required, passes) in [
+                (None, None, true),
+                (None, Some("0"), true),
+                (None, Some("1"), false),
+                // Not an address, so no server either.
+                (Some("arco-test-pg"), Some("1"), false),
+            ] {
+                let mut test = Command::new(std::env::current_exe().unwrap());
+                test.args(["tests::a_missing_server_fails_where_it_is_required"])
+                    .args(["--exact", "--nocapture"])
+                    .env(AGAIN, server);
+                let set = [
+                    ("ARCO_TEST_PG", address),
+                    ("ARCO_TEST_PG_TLS", address),
+                    ("ARCO_TEST_REQUIRED", required),
+                ];
+                for (name, value) in set {
+                    match value {
+                        Some(value) => test.env(name, value),
+                        None => test.env_remove(name),
+                    };
+                }
+                let out = test.output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                let case = format!("{server}, {address:?}, required {required:?}: {err}");
+                assert_eq!(out.status.success(), passes, "{case}");
+                assert_eq!(err.contains("ARCO_TEST_REQUIRED is 1"), !passes, "{case}");
+            }
         }
     }
 }

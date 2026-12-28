@@ -4,6 +4,7 @@
 # Integration tests reach the throwaway PostgreSQL started by scripts/test-pg.sh as arco-test-pg:5432.
 # The variables that choose what a test repeats (ARCO_RANDOM_SEED and the like) are passed on.
 # With ARCO_TEST_UPSTREAM_TLS=1 the proxy under test connects over TLS instead, to arco-test-pg-tls:5432.
+# With ARCO_TEST_REQUIRED=1 a test that finds no PostgreSQL fails instead of skipping itself.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 image="${ARCO_RUST_IMAGE:-arco-proxy-dev}"
@@ -13,14 +14,15 @@ if [ "$image" = arco-proxy-dev ] && ! docker image inspect arco-proxy-dev >/dev/
 fi
 docker network inspect arco-test >/dev/null 2>&1 || docker network create arco-test >/dev/null
 pg_env=()
-if docker ps --format '{{.Names}}' | grep -qx arco-test-pg; then pg_env=(-e ARCO_TEST_PG=arco-test-pg:5432); fi
-if docker ps --format '{{.Names}}' | grep -qx arco-test-pg-tls; then pg_env+=(-e ARCO_TEST_PG_TLS=arco-test-pg-tls:5432); fi
-if docker ps --format '{{.Names}}' | grep -qx arco-test-pgbouncer; then pg_env+=(-e ARCO_TEST_PGBOUNCER=arco-test-pgbouncer:6432); fi
+running="$(docker ps --format '{{.Names}}')"
+if grep -qx arco-test-pg <<<"$running"; then pg_env=(-e ARCO_TEST_PG=arco-test-pg:5432); fi
+if grep -qx arco-test-pg-tls <<<"$running"; then pg_env+=(-e ARCO_TEST_PG_TLS=arco-test-pg-tls:5432); fi
+if grep -qx arco-test-pgbouncer <<<"$running"; then pg_env+=(-e ARCO_TEST_PGBOUNCER=arco-test-pgbouncer:6432); fi
 exec docker run --rm --network arco-test \
   -v "$root":/work -w /work \
   -v arco-proxy-cargo-registry:/usr/local/cargo/registry \
   -v arco-proxy-target:/work/target \
-  -e CARGO_TERM_COLOR=never -e ARCO_TEST_UPSTREAM_TLS \
+  -e CARGO_TERM_COLOR=never -e ARCO_TEST_UPSTREAM_TLS -e ARCO_TEST_REQUIRED \
   -e ARCO_RANDOM_SEED -e ARCO_RANDOM_CASE -e ARCO_RANDOM_ROUNDS -e ARCO_COST_MIB -e ARCO_ISOLATION_SEED -e ARCO_DIFFERENTIAL -e ARCO_DIFFERENTIAL_REQUIRED \
   ${pg_env[@]+"${pg_env[@]}"} ${ARCO_DEV_ENV:+-e "$ARCO_DEV_ENV"} \
   "$image" "$@"
