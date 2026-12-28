@@ -423,6 +423,12 @@ async fn fails_copies(mut s: TcpStream, gives: Gives, closing: Closing, log: Tag
             b'd' | b'c' | b'H' => {}
             b'P' => write_message(&mut reply, b'1', b""),
             b'B' => write_message(&mut reply, b'2', b""),
+            // The proxy asks for an error with a portal that does not exist.
+            b'E' if m.payload[0] != 0 => {
+                skipping = true;
+                abort(&mut status);
+                reply.extend_from_slice(&error_response("ERROR", "34000", "no portal"));
+            }
             b'E' => {
                 s.write_all(b"G\0\0\0\x07\0\0\0").await.unwrap();
                 match gives {
@@ -605,6 +611,8 @@ async fn a_failed_copy_in_a_transaction_stays_in_step() {
         starts_copy(&mut a).await;
         send(&mut a, b'd', b"1\n").await;
         assert_eq!(recv(&mut a).await.tag, b'E');
+        send(&mut b, b'Q', b"SELECT b\0").await;
+        tokio::time::sleep(LATER / 5).await;
         a.write_all(&bare("cS")).await.unwrap();
         let mut replies = vec![told(&mut a).await];
         for sql in ["SELECT a", "ROLLBACK"] {
@@ -613,7 +621,9 @@ async fn a_failed_copy_in_a_transaction_stays_in_step() {
         }
         let own = [ready, "D(SELECT a) C(SELECT 1) Z(E)", "C(ROLLBACK) Z(I)"];
         assert_eq!(replies, own, "{gives:?}");
-        each_its_own(&mut [("b", &mut b), ("a", &mut a)]).await;
+        let waited = told(&mut b).await;
+        assert_eq!(waited, "D(SELECT b) C(SELECT 1) Z(I)", "{gives:?}");
+        each_its_own(&mut [("a", &mut a), ("b", &mut b)]).await;
         assert_eq!(pool.counters().server_lost.get(), 0);
     }
 }
@@ -850,6 +860,7 @@ async fn a_batch_sent_behind_a_failed_copy() {
         (Gives::BeforeSlowly, &batch, "E(P0001) E(08006)"),
         // Its reply could be taken for that to the proxy's own `Close`.
         (Gives::BeforeSlowly, &close, "E(P0001) E(08006)"),
+        (Gives::AtDone, &close, "E(P0001) E(08006)"),
     ] {
         let ((shared, pool), _log) = failing(gives, Closing::Answers).await;
         let (mut a, _a) = logged_in(&shared).await;
@@ -861,6 +872,101 @@ async fn a_batch_sent_behind_a_failed_copy() {
         let lost = u64::from(expected.contains("08006"));
         assert_eq!(pool.counters().server_lost.get(), lost, "{gives:?}");
     }
+}
+
+/// `CopyDone`, then a message of `tag` that the proxy answers itself, as the server has the statement of its text already or
+/// is not to lose it, and `end`.
+fn answered_by_the_proxy(tag: u8, end: u8) -> Vec<u8> {
+    let mut all = BytesMut::from(&bare("c")[..]);
+    match tag {
+        b'C' => write_message(&mut all, b'C', b"Sx\0"),
+        _ => write_message(&mut all, tag, b"y\0SELECT 7\0\0\0"),
+    }
+    write_message(&mut all, end, b"");
+    all.to_vec()
+}
+
+/// A client that has prepared `x`.
+async fn has_x(shared: &Arc<Shared<UpstreamConnector>>) -> DuplexStream {
+    let (mut c, _session) = logged_in(shared).await;
+    send(&mut c, b'P', b"x\0SELECT 7\0\0\0").await;
+    send(&mut c, b'S', b"").await;
+    assert_eq!(told(&mut c).await, "1 Z(I)");
+    c
+}
+
+/// The server does not see what the proxy answers itself, so its replies are those to a bare `Sync`. But it answered the first
+/// one, so a client of its own would have had the reply to that message too: the connection is closed, as it is for a
+/// message that is passed on.
+#[tokio::test]
+async fn a_batch_behind_a_failed_copy_that_the_proxy_answers_itself() {
+    let mut cases = tokio::task::JoinSet::new();
+    for tag in *b"CP" {
+        for end in *b"SH" {
+            cases.spawn(async move {
+                let ((shared, pool), _log) = failing(Gives::BeforeSlowly, Closing::Answers).await;
+                let mut a = has_x(&shared).await;
+                let (mut b, _b) = logged_in(&shared).await;
+                starts_copy(&mut a).await;
+                a.write_all(&answered_by_the_proxy(tag, end)).await.unwrap();
+                let got = told(&mut a).await;
+                let (active, idle, _closing) = pool.connections();
+                let lost = pool.counters().server_lost.get();
+                each_its_own(&mut [("b", &mut b)]).await;
+                let sent = format!("{}{}", tag as char, end as char);
+                (sent, got, (active, idle), lost, a)
+            });
+        }
+    }
+    let mut wrong = Vec::new();
+    for (sent, got, connections, lost, mut a) in cases.join_all().await {
+        if (got.as_str(), connections, lost) == ("E(P0001) E(08006)", (0, 0), 1) {
+            ends_in_silence(&mut a).await;
+        } else {
+            wrong.push((sent, got, connections, lost));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// If the server read the first `Sync` as input it skips all up to the next, and so does the proxy with what it would have
+/// answered: `x` is still there, and `y` never was.
+#[tokio::test]
+async fn a_batch_behind_a_failed_copy_that_is_skipped() {
+    let mut cases = tokio::task::JoinSet::new();
+    for tag in *b"CP" {
+        for end in *b"SH" {
+            cases.spawn(async move {
+                let what = format!("{} {}", tag as char, end as char);
+                let ((shared, pool), _log) = failing(Gives::AtDone, Closing::Answers).await;
+                let mut a = has_x(&shared).await;
+                starts_copy(&mut a).await;
+                a.write_all(&answered_by_the_proxy(tag, end)).await.unwrap();
+                if end == b'H' {
+                    assert_eq!(told(&mut a).await, "E(P0001)", "{what}");
+                    send(&mut a, b'S', b"").await;
+                    assert_eq!(told(&mut a).await, "Z(I)", "{what}");
+                } else {
+                    assert_eq!(told(&mut a).await, "E(P0001) Z(I)", "{what}");
+                }
+                for (tag, payload, expected) in [
+                    (b'B', &b"\0x\0\0\0\0\0\0\0"[..], "2 Z(I)"),
+                    (b'P', b"x\0SELECT 7\0\0\0", "E(42P05) Z(I)"),
+                    (b'B', b"\0y\0\0\0\0\0\0\0", "E(26000) Z(I)"),
+                    (b'P', b"y\0SELECT 7\0\0\0", "1 Z(I)"),
+                    (b'C', b"Sx\0", "3 Z(I)"),
+                    (b'P', b"x\0SELECT 7\0\0\0", "1 Z(I)"),
+                ] {
+                    send(&mut a, tag, payload).await;
+                    send(&mut a, b'S', b"").await;
+                    let sent = format!("{} {}", tag as char, payload.escape_ascii());
+                    assert_eq!(told(&mut a).await, expected, "{what}: {sent}");
+                }
+                assert_eq!(pool.counters().server_lost.get(), 0, "{what}");
+            });
+        }
+    }
+    cases.join_all().await;
 }
 
 /// The proxy asks nothing about a COPY that did well, nor about one that no `Sync` was sent with.

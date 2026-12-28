@@ -788,6 +788,15 @@ async fn a_failed_copy_is_answered_as_by_the_server() {
     let done = || (b'c', Vec::new());
     let fail = || (b'f', b"enough\0".to_vec());
     let another = [run("", "select 2"), vec![sync()]].concat();
+    // The server has the statement of `x`, so the proxy answers these itself.
+    let own = vec![close(b'S', "x"), parse("y", "select 7", &[])];
+    // What is left of the client's statements: `x` as before, and no `y`.
+    let names = [
+        run_again("x"),
+        vec![sync(), parse("x", "select 7", &[]), sync()],
+        vec![bind("", "y", &[]), sync(), close(b'S', "x"), sync()],
+    ]
+    .concat();
     // What is sent at once, and what a direct connection answers to it.
     type Steps = Vec<(Vec<Frame>, &'static str)>;
     let cases: Vec<(&str, Steps)> = vec![
@@ -854,6 +863,27 @@ async fn a_failed_copy_is_answered_as_by_the_server() {
             ],
         ),
         (
+            "extended, a constraint, what the proxy answers itself behind it",
+            vec![
+                (start("checked", sync()), "12G"),
+                (
+                    [vec![data("0\n"), done()], own.clone(), vec![sync()]].concat(),
+                    "EZ",
+                ),
+            ],
+        ),
+        (
+            "extended, a constraint, the same with Flush",
+            vec![
+                (start("checked", sync()), "12G"),
+                (
+                    [vec![data("0\n"), done()], own.clone(), vec![flush()]].concat(),
+                    "E",
+                ),
+                (vec![sync()], "Z"),
+            ],
+        ),
+        (
             "extended, given up by the client",
             vec![
                 (start("checked", sync()), "12G"),
@@ -887,6 +917,8 @@ async fn a_failed_copy_is_answered_as_by_the_server() {
                 steps.push((vec![query("select 3")], "EZ"));
                 steps.push((vec![query("rollback")], "CZ"));
             }
+            steps.insert(0, (vec![parse("x", "select 7", &[]), sync()], "1Z"));
+            steps.push((names.clone(), "2DCZEZEZ3Z"));
             steps.push((vec![query("select 1")], "TDCZ"));
             let mut proxied = env.raw().await;
             let mut traces = Vec::new();

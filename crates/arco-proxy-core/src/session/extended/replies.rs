@@ -134,7 +134,10 @@ pub(crate) struct Replies {
 struct Unsettled {
     /// Each ReadyForQuery that has come since.
     ready: Vec<Message>,
-    /// The client has sent a `Close` behind the COPY.
+    /// The client has sent more behind the COPY than `Sync`, `Flush` and copy messages. What of it the proxy answers itself
+    /// does not show in what the server says.
+    more: bool,
+    /// The server was sent a `Close` among that.
     closes: bool,
 }
 
@@ -380,8 +383,15 @@ impl Replies {
                     Kind::Server(Expect::Close) | Kind::Swallow(Expect::Close)
                 )
             };
+            let silent = |s: &Slot| {
+                matches!(
+                    s.kind,
+                    Kind::Server(Expect::Sync) | Kind::Flush | Kind::Copy { .. }
+                )
+            };
             self.unsettled = Some(Unsettled {
                 ready: Vec::new(),
+                more: !self.slots.iter().all(silent),
                 closes: self.slots.iter().any(close),
             });
         }
@@ -605,9 +615,14 @@ impl Replies {
     ///
     /// Returns those that are the client's, for the `Sync` sent with the COPY, if the server answered it, and for the one the
     /// client sent since, if it did. The last of them is to go through [`Self::on_server`]. If there is none, the server
-    /// waits for the client's next `Sync` as after any error. An error if they are not what the server can have sent.
+    /// waits for the client's next `Sync` as after any error. An error if they are not what the server can have sent, or if the
+    /// client is owed more than them.
     pub(crate) fn settle(&mut self, end: &Message) -> Result<Vec<Message>, Violation> {
-        let Unsettled { mut ready, closes } = self.unsettled.take().ok_or(Violation)?;
+        let Unsettled {
+            mut ready,
+            more,
+            closes,
+        } = self.unsettled.take().ok_or(Violation)?;
         // Nothing was answered in between that could change it.
         if ready.iter().any(|z| z.payload != end.payload) {
             return Err(Violation);
@@ -619,6 +634,9 @@ impl Replies {
             // The reply to a `Close` of the client's would have been taken for that to the session's.
             Some(0) if closes && !sent_since => return Err(Violation),
             Some(0) => {}
+            // The server went on behind the COPY, so the client is owed the replies to all of that, and the slots that knew
+            // them are gone, with what they did to the records.
+            Some(1) if more => return Err(Violation),
             Some(1) if !sent_since => self.slots.push_front(Slot::sync()),
             Some(1) => {}
             _ => return Err(Violation),
@@ -1138,6 +1156,7 @@ mod tests {
         let done = || m(b'c', b"");
         let since = || vec![done(), ok(b'S')];
         let closing = || vec![done(), m(b'C', b"Pnone\0"), ok(b'H')];
+        let own = |end| vec![done(), m(b'C', b"Sx\0"), ok(end)];
         for (behind, came, given) in [
             (vec![], 0, None),
             (vec![], 1, Some(0)),
@@ -1147,6 +1166,11 @@ mod tests {
             (since(), 2, Some(1)),
             (since(), 3, Some(2)),
             (closing(), 1, None),
+            // A message that the proxy answers itself: the server got only the `Sync` or the `Flush` behind it.
+            (own(b'S'), 2, Some(1)),
+            (own(b'S'), 3, None),
+            (own(b'H'), 1, Some(0)),
+            (own(b'H'), 2, None),
         ] {
             let mut w = copy(behind);
             for _ in 0..came {

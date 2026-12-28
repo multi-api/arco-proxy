@@ -798,10 +798,15 @@ clients of the same (database, user) pool.
   from a function has the login value afterwards, not the default. So it may be, when the server had to be asked, if a
   `ROLLBACK TO` an outer savepoint or a procedure undid the `RESET`; and if it undid a `SET` after the `RESET`, the client
   may have the default instead of the login value. A `SET` after the `RESET` that stands is kept
-- **more statements sent right behind the end of a `COPY ... FROM STDIN` by the extended protocol, without waiting for its
-  result**: if the `COPY` fails before the server reads any data, as with a `BEFORE ... FOR EACH STATEMENT` trigger that
-  raises, PostgreSQL runs them. The proxy closes both connections instead, and the client gets the error of the `COPY` and
-  then `08006`. A `Sync` sent in the middle of the data is not passed on, so after such a failure it gets no ReadyForQuery
+- **more sent right behind the end of a `COPY ... FROM STDIN` by the extended protocol, without waiting for its result**: a
+  statement, or only a `Parse` or `Close`. If the `COPY` fails before the server reads any data, as with a
+  `BEFORE ... FOR EACH STATEMENT` trigger that raises, PostgreSQL goes on with what follows. The proxy closes both connections
+  instead, and the client gets the error of the `COPY` and then `08006`. After any other failure PostgreSQL skips it up to the
+  next `Sync`, and so does the proxy, but for one case that also ends in `08006`: a `Flush` at the end of it in place of a
+  `Sync`, and in it a `Close` that goes to the server (of a portal or the unnamed statement, or the proxy's own, to make room
+  for another prepared statement)
+- a `Sync` sent in the middle of the data of such a `COPY` is not passed on. If the `COPY` fails before the server reads any
+  data, PostgreSQL answers it and the proxy does not
 
 Other limits that are easy to miss, each described where the link goes:
 
