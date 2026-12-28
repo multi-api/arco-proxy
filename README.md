@@ -88,8 +88,8 @@ and 18.
   they run on whatever server connection the transaction gets.
 - **After a schema change, a statement prepared before it can fail once per server connection** with `0A000`
   (`cached plan must not change result type`), for example after a migration adds a column to a table it reads. The
-  proxy then closes that server connection, so the statement works again on the next try. Applications should retry
-  the request.
+  proxy then closes that server connection, so it cannot fail there again; a retry can still land on another
+  connection that holds the old statement. Applications should retry the request.
 - **`DEALLOCATE name` and `DEALLOCATE ALL`** sent as a query are answered by the proxy and only remove the client's
   own statements; so is a protocol `Close`. `DISCARD ALL` is forwarded and clears the client's statements too.
 - **Session settings.** The proxy tracks, per client, its startup parameters and each session-level `SET` it can read
