@@ -6,8 +6,10 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
 ## Status
 
 **Pre-release. Do not run it in production yet**: see [Known gaps before production](#known-gaps-before-production).
-Milestone 1 (the core proxy) and Milestone 2 (timeouts and limits, logs, reload, the admin console, metrics and a status
-page) are built. Not there yet: AWS SSM Parameter Store as a configuration source, and Arco Cloud mode.
+Milestone 3 is the public beta. Built: the core proxy, timeouts and limits, logs, reload, the admin console, metrics and a
+status page, and for the beta a limit on clients for each pool, replies that are never held whole, a release build and
+the guides. Not there yet: a published release, measurements on real hardware, AWS SSM Parameter Store as a
+configuration source, and Arco Cloud mode.
 
 ## What it is
 
