@@ -145,24 +145,35 @@ impl<T> UpstreamState<T> {
         None
     }
 
-    /// Whether releasing a connection of pool `me` should give its budget unit back instead of keeping it:
-    /// the budget is exhausted and another pool has a waiter limited only by budget, and either `me` has no
-    /// waiter of its own or holds more than its fair share.
-    fn should_yield(&mut self, me: usize) -> bool {
-        if self.used < self.max {
-            return false;
-        }
-        let n = self.pools.len();
-        let mut other_starved = false;
+    /// Fair share of a pool: the budget divided by the pools that have demand (a live waiter or a checked-out
+    /// connection), at least 1. Shares add up to at most `max`; leftover units stay where they are.
+    fn fair_share(&mut self) -> usize {
         let mut demand = 0;
-        for p in 0..n {
+        for p in 0..self.pools.len() {
             let live = self.has_live_waiter(p);
             let pool = &self.pools[p];
             if live || pool.total > pool.idle.len() {
                 demand += 1;
             }
-            if p != me && live && pool.total < pool.size {
+        }
+        (self.max / demand.max(1)).max(1)
+    }
+
+    /// Whether releasing a connection of pool `me` should give its budget unit back instead of keeping it.
+    /// Needs an exhausted budget and another pool with a live waiter that has room. A releaser without waiters
+    /// of its own always yields. One with waiters yields only if it holds more than its share AND some starved
+    /// pool holds fewer than its share (so leftover units of an uneven split do not bounce between pools).
+    fn should_yield(&mut self, me: usize) -> bool {
+        if self.used < self.max {
+            return false;
+        }
+        let share = self.fair_share();
+        let mut other_starved = false;
+        let mut other_below_share = false;
+        for p in 0..self.pools.len() {
+            if p != me && self.has_live_waiter(p) && self.pools[p].total < self.pools[p].size {
                 other_starved = true;
+                other_below_share |= self.pools[p].total < share;
             }
         }
         if !other_starved {
@@ -171,18 +182,36 @@ impl<T> UpstreamState<T> {
         if !self.has_live_waiter(me) {
             return true;
         }
-        let share = (self.max / demand.max(1)).max(1);
-        self.pools[me].total > share
+        self.pools[me].total > share && other_below_share
+    }
+
+    /// Frees the unit of a yielding pool `me` and hands it to a taker: only pools below their share if `me`
+    /// has waiters of its own, any waiting pool otherwise, never `me` first. If nobody took it (the waiter
+    /// vanished since `should_yield`), anyone, including `me`, may have it so it is not left unused.
+    fn yield_unit(&mut self, me: usize) {
+        let cap = if self.has_live_waiter(me) {
+            Some(self.fair_share())
+        } else {
+            None
+        };
+        self.free_one(me);
+        self.dispatch_budget(Some(me), cap);
+        if self.used < self.max {
+            self.dispatch_budget(None, None);
+        }
     }
 
     /// Give free budget to waiting pools in round-robin order, FIFO within a pool. `skip` is a pool that just
     /// gave a unit up on purpose and must not get it straight back.
-    fn dispatch_budget(&mut self, skip: Option<usize>) {
+    fn dispatch_budget(&mut self, skip: Option<usize>, cap: Option<usize>) {
         let n = self.pools.len();
         'outer: while self.used < self.max {
             for k in 0..n {
                 let p = (self.cursor + k) % n;
-                if Some(p) == skip || self.pools[p].total >= self.pools[p].size {
+                if Some(p) == skip
+                    || self.pools[p].total >= self.pools[p].size
+                    || cap.is_some_and(|c| self.pools[p].total >= c)
+                {
                     continue;
                 }
                 while self.has_live_waiter(p) {
@@ -384,7 +413,7 @@ impl<C: Connector> Pool<C> {
             if !expired.is_empty() {
                 // Budget freed by expired entries goes through the normal round-robin before this checkout
                 // decides, so it cannot jump ahead of pools that were already waiting.
-                st.dispatch_budget(None);
+                st.dispatch_budget(None, None);
             }
             if let Some(e) = found {
                 Step::Ready(e)
@@ -403,7 +432,7 @@ impl<C: Connector> Pool<C> {
                     // wait. Close one; the freed unit is dispatched round-robin (we are already queued).
                     if let Some(e) = st.evict_idle_other(i) {
                         expired.push(e);
-                        st.dispatch_budget(None);
+                        st.dispatch_budget(None, None);
                     }
                 }
                 Step::Wait(rx)
@@ -457,7 +486,7 @@ impl<C: Connector> Pool<C> {
     fn free_slot(&self) {
         let mut st = lock(&self.shared);
         st.free_one(self.index);
-        st.dispatch_budget(None);
+        st.dispatch_budget(None, None);
     }
 
     /// Returns a connection to this pool: to the first waiter, else to the idle list. A connection past its
@@ -472,16 +501,15 @@ impl<C: Connector> Pool<C> {
             if !belongs {
                 // Not this pool's connection (swapped through DerefMut): same as discard.
                 st.free_one(self.index);
-                st.dispatch_budget(None);
+                st.dispatch_budget(None, None);
                 closing = Some(entry);
             } else if entry.created + self.lifetime <= now {
                 st.free_one(self.index);
-                st.dispatch_budget(None);
+                st.dispatch_budget(None, None);
                 closing = Some(entry);
             } else if st.should_yield(self.index) {
                 // Another pool is starved of budget: give this unit back instead of keeping it.
-                st.free_one(self.index);
-                st.dispatch_budget(Some(self.index));
+                st.yield_unit(self.index);
                 closing = Some(entry);
             } else {
                 entry.released = now;
@@ -530,7 +558,7 @@ impl<C: Connector> Pool<C> {
             }
             st.pools[i].idle = keep;
             if !closing.is_empty() {
-                st.dispatch_budget(None);
+                st.dispatch_budget(None, None);
             }
             let next = st.pools[i]
                 .idle
@@ -1144,6 +1172,16 @@ mod tests {
         max: usize,
         cycles: usize,
     ) -> JoinHandle<()> {
+        churn_counted(pool, all, max, cycles, Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn churn_counted(
+        pool: &Arc<Pool<Fake>>,
+        all: &[Arc<Pool<Fake>>],
+        max: usize,
+        cycles: usize,
+        done: Arc<AtomicUsize>,
+    ) -> JoinHandle<()> {
         let (pool, all) = (pool.clone(), all.to_vec());
         tokio::spawn(async move {
             for _ in 0..cycles {
@@ -1152,9 +1190,111 @@ mod tests {
                 assert!(sum <= max, "upstream budget exceeded: {sum}");
                 yield_now().await;
                 c.release();
-                yield_now().await;
+                done.fetch_add(1, SeqCst);
             }
         })
+    }
+
+    /// Sustained demand on every pool through release() only. After `warmup` completed cycles no connection may
+    /// be closed any more, every task must be served, and no pool with waiters may hold less than `min_hold`.
+    async fn no_churn(sizes: &[&str], upstream_max: usize, min_hold: usize, holds: &[usize]) {
+        let names: Vec<(&str, usize)> = sizes.iter().map(|n| (*n, upstream_max)).collect();
+        let (reg, fake) = setup(&names, upstream_max);
+        let all: Vec<_> = sizes.iter().map(|n| reg.pool(&key(n)).unwrap()).collect();
+        let mut held = Vec::new();
+        for (p, n) in all.iter().zip(holds) {
+            for _ in 0..*n {
+                held.push(p.checkout(W).await.unwrap());
+            }
+        }
+        let done = Arc::new(AtomicUsize::new(0));
+        let per_task = 40;
+        let mut tasks = Vec::new();
+        for p in &all {
+            // Sustained demand: always more clients than the whole budget, so every pool keeps a queue.
+            for _ in 0..upstream_max + 2 {
+                tasks.push(churn_counted(p, &all, upstream_max, per_task, done.clone()));
+            }
+        }
+        yield_now().await;
+        for c in held {
+            c.release();
+        }
+        let total = per_task * tasks.len();
+        let warmup = 40;
+        let mut baseline = None;
+        while !tasks.iter().all(|t| t.is_finished()) {
+            yield_now().await;
+            let n = done.load(SeqCst);
+            if n >= warmup && n < total / 2 {
+                let b = *baseline.get_or_insert(fake.drops.load(SeqCst));
+                assert_eq!(
+                    fake.drops.load(SeqCst),
+                    b,
+                    "closed at steady state, n={n} {:?}",
+                    all.iter().map(|p| p.stats()).collect::<Vec<_>>()
+                );
+                for p in &all {
+                    let st = p.stats();
+                    assert!(
+                        st.waiting == 0 || st.active >= min_hold,
+                        "{st:?} below {min_hold}; all {:?} n={n} drops={}",
+                        all.iter().map(|p| p.stats()).collect::<Vec<_>>(),
+                        fake.drops.load(SeqCst)
+                    );
+                }
+            }
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert!(baseline.is_some());
+        assert_books(&fake, &all[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uneven_budget_does_not_churn() {
+        no_churn(&["a", "b"], 3, 1, &[2, 1]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uneven_budget_three_pools_does_not_churn() {
+        no_churn(&["a", "b", "c"], 8, 2, &[4, 2, 2]).await;
+    }
+
+    #[test]
+    fn yielded_unit_returns_to_releaser_when_taker_vanished() {
+        let pool = |total, waiters| PoolState::<u32> {
+            size: 2,
+            total,
+            idle: Vec::new(),
+            waiters,
+            reaper: false,
+        };
+        let (a_tx, mut a_rx) = oneshot::channel();
+        let (b_tx, b_rx) = oneshot::channel();
+        let mut st = UpstreamState {
+            max: 2,
+            used: 2,
+            pools: vec![
+                pool(1, VecDeque::from([a_tx])),
+                pool(1, VecDeque::from([b_tx])),
+            ],
+            cursor: 0,
+        };
+        // A holds 2 (over its share of 1) and has a waiter; B holds none and waits.
+        st.pools[1].total = 0;
+        st.max = 2;
+        st.used = 2;
+        st.pools[0].total = 2;
+        assert!(st.should_yield(0));
+        drop(b_rx); // the starved waiter is cancelled between the check and the hand-off
+        st.yield_unit(0);
+        assert!(
+            matches!(a_rx.try_recv(), Ok(Grant::Slot)),
+            "unit must go back to the releaser's waiter"
+        );
+        assert_eq!((st.used, st.pools[0].total), (2, 2));
     }
 
     #[tokio::test(start_paused = true)]
