@@ -1,4 +1,9 @@
 //! Core library of arco-proxy, a PostgreSQL connection pooler.
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod protocol;
+pub mod secret;
+
+pub use auth::{AuthError, ScramClient, ScramServer, ScramVerifier, md5_response};
+pub use secret::Secret;
