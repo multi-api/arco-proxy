@@ -160,7 +160,8 @@ Not supported at all, and refused with `0A000`: replication connections, the fun
   would have more than 256 parameters set, or 64 KiB of them, if a reported one has a value longer than 32,713 bytes,
   or if a value cannot be converted to UTF-8. Any other value longer than 32,713 bytes is not part of the answer, and
   that setting alone can go back to an earlier value. The bytes are counted both as the database stores the value and
-  in UTF-8.
+  in UTF-8. Nor is the server asked if the transaction ran the unnamed statement of an earlier one that may be another
+  client's ([above](#what-transaction-pooling-breaks)): the settings of such a transaction in doubt go back too.
 - **A client that loses a setting** hears of it only with the reply to its next statement. If the setting was
   `client_encoding`, or `standard_conforming_strings`, that one statement was written for a value no longer in force:
   its text may be read wrongly. Set these at login, or in a `SET` of their own.
