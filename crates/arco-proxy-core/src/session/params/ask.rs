@@ -125,14 +125,14 @@ pub(crate) struct Known<'a> {
     pub(super) before: &'a ParamState,
     pub(super) tracked: &'a ParamState,
     pub(super) touched: &'a Touched,
-    /// Whether PostgreSQL reports the parameter.
+    /// Whether the connection that answered reports the parameter.
     pub(super) reported: &'a dyn Fn(&str) -> bool,
 }
 
 /// What the client's record becomes by `rows`, the server's answer to [`question`] of `names`.
 ///
-/// Of a parameter that PostgreSQL reports, what the session has is the client's: a connection on which such a value is not
-/// the one of its record is never handed out. Of any other a function of the client before may have left a value on
+/// Of a parameter that this connection reports, what the session has is the client's: a connection on which such a value
+/// is not the one of its record is never handed out. Of any other a function of the client before may have left a value on
 /// the connection without a word, so there the answer is evidence only: it decides which of the client's own values is in
 /// force ([`own_value`]), and never brings one into the record.
 ///
@@ -188,7 +188,10 @@ pub(crate) fn answer_of_the_server(
     answer(names, rows, &known).ok()
 }
 
-/// The value of a reported parameter, whoever gave it.
+/// The value of a reported parameter, whoever gave it: what the session has, however the client wrote it. Only a `RESET`
+/// gives the login value instead of what the session has: where the server names no `SET` as the source; or where the
+/// value is the default, the client's last statement of it was a `RESET`, and something that can hide that ran since
+/// ([`Touched::reset_masked`]).
 fn session_value(name: &str, said: &Said, known: &Known<'_>) -> Result<Option<String>, Unanswered> {
     if said.too_long {
         return Err(Unanswered);
@@ -196,7 +199,9 @@ fn session_value(name: &str, said: &Said, known: &Known<'_>) -> Result<Option<St
     let startup = known.startup.get(name).map(str::to_string);
     let set = |value: &str| startup_literal(name, value).map(Some).ok_or(Unanswered);
     match (said.source.as_deref(), &said.value) {
-        (Some("session"), Some(_)) if known.is_reset(name, said) => Ok(startup),
+        (Some("session"), Some(_)) if said.as_reset && known.touched.reset_masked(name) => {
+            Ok(startup)
+        }
         (Some("session"), Some(value)) => set(value),
         (Some("session"), None) => Err(Unanswered),
         // A custom name, which the catalogue does not list.
@@ -239,22 +244,25 @@ fn own_value<'a>(name: &str, said: &Said, known: &Known<'a>) -> Option<&'a str> 
 impl Known<'_> {
     /// Whether the value said is there because of a `RESET`, although the server does not say so: it calls it a value of
     /// the session if a `SET LOCAL` came after the `RESET`, and does not list a custom name, which is empty then. A `SET`
-    /// of that very value looks the same. If there was one, it is taken for the reason; for a custom name, the later of the
-    /// two.
+    /// of that very value looks the same. If there was one, the later of the two is taken for the reason.
     fn is_reset(&self, name: &str, said: &Said) -> bool {
         let empty = said.is_empty_custom();
         if !(said.as_reset || empty) || !self.touched.resets(name) {
             return false;
         }
-        let tracked = self.tracked.get(name);
-        if tracked != self.startup.get(name) && tracked.is_some_and(|v| said.is(name, v)) {
-            return false;
+        // Which of the two came last.
+        let reset_last = if empty {
+            self.touched.reset_last(name)
+        } else {
+            self.touched.reset_masked(name)
+        };
+        if reset_last {
+            return true;
         }
-        (empty && self.touched.reset_last(name))
-            || self
-                .touched
-                .value_that(name, |v| said.is(name, v))
-                .is_none()
+        let is = |literal: &str| said.is(name, literal);
+        let tracked = self.tracked.get(name);
+        !(tracked != self.startup.get(name) && tracked.is_some_and(is))
+            && self.touched.value_that(name, is).is_none()
     }
 }
 
@@ -659,7 +667,9 @@ mod tests {
                 |v: Option<&str>| v.map_or_else(ParamState::default, |v| state(&[(self.name, v)]));
             let mut touched = Touched::default();
             for sql in self.statements {
-                touched.add(&super::super::classify(sql).unwrap());
+                let stmt = super::super::classify(sql).unwrap();
+                touched.add(&stmt);
+                touched.ran(&stmt);
             }
             let known = Known {
                 startup: &record(self.login),
@@ -841,30 +851,55 @@ mod tests {
         lock.is(timeout("session", "333ms", "333", false), Some("222"));
     }
 
-    /// `RESET` and then `SET LOCAL`, of a parameter that is reported.
+    /// Of a reported parameter the server's word counts, however the client wrote the value; but for a `RESET` that came last
+    /// and that a `SET LOCAL` or a function hides.
     #[test]
-    fn a_reported_default_after_a_reset_is_the_login_value() {
+    fn a_reported_default_is_the_login_value_after_a_hidden_reset_only() {
         let login = state(&[("timezone", "E'Asia/Tokyo'")]);
-        let mut touched = Touched::default();
-        let mut row = row(0, Some("session"), Some("UTC"));
-        row[7] = Some("t".into());
-        let mut of = |sql: &str, tracked: &ParamState| {
-            touched.add(&super::super::classify(sql).unwrap());
+        let utc = state(&[("timezone", "E'UTC'")]);
+        for (statements, want) in [
+            (&["set x.a = 1", "*"][..], &utc),
+            (&["reset timezone", "*"], &login),
+            (&["reset all", "*"], &login),
+            (&["set timezone = 'UTC'", "reset timezone", "*"], &login),
+            // Without that it would have another source: the `RESET` was undone.
+            (&["set timezone = 'UTC'", "reset timezone"], &utc),
+            (&["reset all", "set timezone = 'utc'"], &utc),
+            (&["reset all", "set timezone = 'utc'", "*"], &utc),
+            (&["reset timezone", "*", "set timezone = 'utc'"], &utc),
+        ] {
+            let mut touched = Touched::default();
+            for sql in statements {
+                match *sql {
+                    "*" => touched.mask(),
+                    sql => {
+                        let stmt = super::super::classify(sql).unwrap();
+                        touched.add(&stmt);
+                        touched.ran(&stmt);
+                    }
+                }
+            }
             let known = Known {
                 startup: &login,
                 before: &login,
-                tracked,
+                tracked: &login,
                 touched: &touched,
                 reported: &|_| true,
             };
-            let rows = vec![row.clone(), self::row(1, Some("default"), Some("UTF8"))];
-            super::answer(&names(&["timezone"]), rows, &known).unwrap()
-        };
-        let utc = state(&[("timezone", "E'UTC'")]);
-        assert_eq!(of("set x.a = 1", &login), utc, "no RESET");
-        assert_eq!(of("reset timezone", &login), login);
-        assert_eq!(of("reset timezone", &utc), utc, "a SET came last");
-        assert_eq!(of("set timezone = 'UTC'", &login), utc, "it gives the same");
+            let of = |source, shown, as_reset: &'static str| {
+                let mut row = row(0, Some(source), Some(shown));
+                row[7] = Some(as_reset.into());
+                let rows = vec![row, self::row(1, Some("default"), Some("UTF8"))];
+                super::answer(&names(&["timezone"]), rows, &known).unwrap()
+            };
+            assert_eq!(&of("session", "UTC", "t"), want, "{statements:?}");
+            // Any other value is the session's, and any other source is not.
+            assert_eq!(
+                of("session", "Europe/Rome", "f").get("timezone"),
+                Some("E'Europe/Rome'")
+            );
+            assert_eq!(of("default", "UTC", "t"), login);
+        }
     }
 
     /// `RESET` of a custom name leaves it empty, and so does a `SET` to nothing.
@@ -880,5 +915,18 @@ mod tests {
         of(&["set app.tenant = ''", "reset app.tenant"]).is(custom(Some("")), Some("E'login'"));
         of(&["set app.tenant = ''", "reset all"]).is(custom(Some("")), Some("E'login'"));
         of(&["reset app.tenant", "set app.tenant = ''"]).is(custom(Some("")), Some("''"));
+        of(&["reset app.tenant", "set app.tenant = 'x'"]).is(custom(Some("")), Some("E'login'"));
+        // Also when it was empty before the transaction.
+        for (sql, want) in [
+            (&["reset app.tenant"][..], "E'login'"),
+            (&["set app.tenant = 'x'"], "''"),
+        ] {
+            let case = Case {
+                before: Some("''"),
+                tracked: Some("''"),
+                ..of(sql)
+            };
+            case.is(custom(Some("")), Some(want));
+        }
     }
 }

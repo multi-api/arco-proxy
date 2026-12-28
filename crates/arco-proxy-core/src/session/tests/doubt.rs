@@ -30,6 +30,8 @@ struct ZoneServer {
     /// Each question takes a permit before it is answered, and each cancel request before its connection is closed.
     questions: tokio::sync::Semaphore,
     cancels: tokio::sync::Semaphore,
+    /// Connections opened from now on report nothing of `TimeZone`.
+    silent: std::sync::atomic::AtomicBool,
 }
 
 impl ZoneServer {
@@ -63,6 +65,7 @@ struct Zone {
     saved: Vec<String>,
     /// As last reported.
     told: String,
+    reports: bool,
 }
 
 impl Zone {
@@ -91,6 +94,9 @@ impl Zone {
         } else if sql.starts_with("RESET") {
             self.now = DEFAULT_ZONE.into();
             "RESET"
+        } else if let Some(zone) = sql.strip_prefix("SELECT leaves ") {
+            self.now = zone.into();
+            "SELECT 1"
         } else if sql == "SELECT clears" {
             "DEALLOCATE ALL"
         } else {
@@ -101,7 +107,7 @@ impl Zone {
 
     /// ReadyForQuery, after what changed.
     fn ready(&mut self, out: &mut BytesMut) {
-        if self.now != self.told {
+        if self.reports && self.now != self.told {
             out.extend_from_slice(&parameter_status("TimeZone", &self.now));
             self.told.clone_from(&self.now);
         }
@@ -169,7 +175,10 @@ async fn zone_server(listener: TcpListener, server: Arc<ZoneServer>) {
             let mut out = BytesMut::new();
             write_message(&mut out, b'R', &0i32.to_be_bytes());
             out.extend_from_slice(&parameter_status("server_version", "16.0"));
-            out.extend_from_slice(&parameter_status("TimeZone", DEFAULT_ZONE));
+            let reports = !server.silent.load(std::sync::atomic::Ordering::Relaxed);
+            if reports {
+                out.extend_from_slice(&parameter_status("TimeZone", DEFAULT_ZONE));
+            }
             out.extend_from_slice(&backend_key_data(1, &[0; 4]));
             out.extend_from_slice(&ready_for_query(b'I'));
             s.write_all(&out).await.unwrap();
@@ -178,6 +187,7 @@ async fn zone_server(listener: TcpListener, server: Arc<ZoneServer>) {
                 now: DEFAULT_ZONE.into(),
                 saved: Vec::new(),
                 told: DEFAULT_ZONE.into(),
+                reports,
             };
             let mut statements: BTreeMap<String, String> = BTreeMap::new();
             let mut bound = String::new();
@@ -217,6 +227,9 @@ async fn zone_server(listener: TcpListener, server: Arc<ZoneServer>) {
                             }
                         } else {
                             log(&sql);
+                            if sql == "SELECT dies" {
+                                return;
+                            }
                             r = zone.run(&sql);
                         }
                         zone.ready(&mut r);
@@ -259,6 +272,7 @@ async fn zone_setup(
         log: Mutex::default(),
         questions: tokio::sync::Semaphore::new(questions),
         cancels: tokio::sync::Semaphore::new(0),
+        silent: false.into(),
     });
     tokio::spawn(zone_server(listener, server.clone()));
     let shared = Shared::new(Arc::new(config(port)), UpstreamConnector);
@@ -408,6 +422,45 @@ async fn a_question_that_fails_goes_back_to_the_record_before() {
             assert_eq!(lost, u64::from(!kept), "{answer:?}");
         }
     }
+}
+
+/// The server a client logged in to reported the parameter, and the one behind the pool now does not (`search_path`,
+/// from PostgreSQL 18 to an older one). What a function of another client left there comes without a word, so the answer
+/// of that connection is no authority on it, whatever the client has been told before.
+#[tokio::test]
+async fn what_the_connection_in_hand_does_not_report_is_not_taken_from_it() {
+    let (shared, server) = zone_setup(Answer::Truth, 1).await;
+    let (mut b, _session) = logged_in(&shared).await;
+    assert_eq!(ask(&mut b, "SELECT 1").await, "CZI");
+    let (mut other, _session) = logged_in(&shared).await;
+    server
+        .silent
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    send(&mut other, b'Q', b"SELECT dies\0").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool_now(&shared).server_lost_total == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the connection is lost");
+
+    let (mut a, _session) = logged_in(&shared).await;
+    assert_eq!(ask(&mut a, "SELECT leaves Europe/Rome").await, "CZI");
+    for (sql, reply) in [
+        ("BEGIN", "CZT"),
+        ("SAVEPOINT s", "CZT"),
+        (TOKYO, "CZT"),
+        ("ROLLBACK TO s", "CZT"),
+        ("COMMIT", "CZI"),
+        ("SELECT 1", "CZI"),
+    ] {
+        assert_eq!(ask(&mut b, sql).await, reply, "{sql}");
+    }
+    let log = server.log.lock().unwrap().clone();
+    assert!(log.iter().any(|l| l == "question"), "{log:?}");
+    let adopted = log.iter().any(|l| l.contains("E'Europe/Rome'"));
+    assert!(!adopted, "{log:?}");
 }
 
 /// A cancel request that is on its way could hit the question.

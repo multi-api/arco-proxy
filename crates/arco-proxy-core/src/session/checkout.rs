@@ -197,8 +197,9 @@ where
         let Some(conn) = self.checkout.as_mut() else {
             return Ok(());
         };
-        self.params.compared(&conn.compare_session());
-        if !self.params.in_doubt() {
+        let names = conn.compare_session();
+        self.params.compared(&names, &conn.params);
+        if !self.params.in_doubt(&conn.params) {
             self.params.transaction_over();
             self.params.tell_restored(&mut self.out);
             return Ok(());
@@ -220,7 +221,7 @@ where
     /// a cancel of the client may still land on it, or if the server did not answer in time or not to the end.
     async fn ask_params(&mut self) -> bool {
         let conn = self.checkout.as_mut().expect("a connection to ask");
-        let names = self.params.names_in_question();
+        let names = self.params.names_in_question(&conn.params);
         let asked = names.and_then(|n| question(&n, conn.max_message()).map(|sql| (n, sql)));
         // If it is poisoned its replies were not those planned for. It is closed anyway.
         let may_ask = !self.poisoned && self.params.may_ask();
@@ -243,7 +244,8 @@ where
             _ => (None, false),
         };
         let usable = usable && conn.tx_status() == b'I';
-        match rows.and_then(|rows| self.params.record_of(&names, rows)) {
+        let record = rows.and_then(|rows| self.params.record_of(&names, rows, &conn.params));
+        match record {
             Some(record) if usable => self.params.answered(record),
             _ => self.params.unanswered(),
         }

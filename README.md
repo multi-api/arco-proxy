@@ -712,7 +712,8 @@ clients of the same (database, user) pool.
 - **`set_config()`, and settings changed inside functions, are detected only for the parameters PostgreSQL reports to
   clients** (`TimeZone`, `DateStyle`, `client_encoding`, `application_name` and a few more; `search_path` from
   PostgreSQL 18). The server connection is then reset after that transaction, also when the client went away in the
-  middle of it, so the client loses the setting after it and nobody else gets it. In doubt the connection is reset too: a
+  middle of it, so nobody else gets the setting. The client keeps it if it has set that parameter itself, at login or with
+  a `SET`, and loses it after the transaction otherwise. In doubt the connection is reset too: a
   `SET` of such a parameter in one batch with other statements costs that round trip, and one more to set what the next
   client has set. **A value of any other parameter set that way (`statement_timeout`, `role`, ...) stays on the
   server connection and can be seen by the next clients of the same pool** (never of another pool)
@@ -730,6 +731,10 @@ clients of the same (database, user) pool.
   statement missing
 - `RESET` of a parameter the client gave at login gives the server's default only up to the end of the transaction; then
   the login value is back, and the client is told so with the reply
+- a client that gave a parameter at login, resets it, and in the same transaction gets exactly the server's default for it
+  from a function has the login value afterwards, not the default. So it may be, when the server had to be asked, if a
+  `ROLLBACK TO` an outer savepoint or a procedure undid the `RESET`; and if it undid a `SET` after the `RESET`, the client
+  may have the default instead of the login value. A `SET` after the `RESET` that stands is kept
 
 Other limits that are easy to miss, each described where the link goes:
 

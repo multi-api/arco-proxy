@@ -29,10 +29,14 @@
 //! Where the proxy cannot be certain what a transaction made of the client's settings, it asks the server when the
 //! transaction has ended, before the client gets its ReadyForQuery (`Session::settle_params`). It asks for the values of
 //! the names in question ([`question`]): those that the tracked statements of the transaction name, whether they ran or
-//! not, and those in the client's record that PostgreSQL reports, or all of these after a `RESET ALL` or `DISCARD ALL`.
+//! not, and those in the client's record that this connection reports, or all of these after a `RESET ALL` or `DISCARD ALL`.
 //!
-//! What the answer is worth depends on the parameter (`ask::answer`). A connection on which a reported one does not
-//! have the value of its record is never handed out, so what the session has is the client's, and becomes its record.
+//! What the answer is worth depends on whether the connection that gives it reports the parameter (`ask::answer`); what
+//! the client has been told of may be of another server. A connection on which a reported one does not have the value of
+//! its record is never handed out, so what the session has is the client's, and becomes its record. Only what a `RESET`
+//! gave is the login value: the server names another source than the session, or it is the default, a `RESET` was the
+//! client's last statement of it that the proxy could read, and a `SET LOCAL` or a function that ran since hides it. A
+//! `ROLLBACK` goes back to what was last at the latest savepoint, or when the transaction began.
 //! Any other may have a value that a function left there for another client, without a word. Of these the answer is
 //! evidence, not authority:
 //! - a name that the transaction did not touch keeps the value it had before;

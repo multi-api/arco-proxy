@@ -255,9 +255,13 @@ impl SessionParams {
     }
 
     /// What to ask the server about: the names of the statements bound or sent in the transaction, and those in the
-    /// client's record before it and now that PostgreSQL reports, or all of these if it reset them all. `None` if they are
-    /// more, or longer, than a record holds.
-    pub(crate) fn names_in_question(&self) -> Option<BTreeSet<String>> {
+    /// client's record before it and now that the connection in hand reports, or all of these if it reset them all. `None` if
+    /// they are more, or longer, than a record holds. `reported` is what that connection last reported, here and below:
+    /// what the client was told may be of another server, which reported more.
+    pub(crate) fn names_in_question(
+        &self,
+        reported: &BTreeMap<String, String>,
+    ) -> Option<BTreeSet<String>> {
         if self.touched.over {
             return None;
         }
@@ -266,23 +270,18 @@ impl SessionParams {
         let recorded = records.flat_map(|r| r.0.keys());
         names.extend(
             recorded
-                .filter(|n| self.touched.all || self.reported(n))
+                .filter(|n| self.touched.all || reports(reported, n))
                 .cloned(),
         );
         let bytes: usize = names.iter().map(String::len).sum();
         (names.len() <= MAX_PARAMS && bytes <= MAX_PARAM_BYTES).then_some(names)
     }
 
-    /// Whether PostgreSQL reports `name`, in lower case.
-    fn reported(&self, name: &str) -> bool {
-        self.told.keys().any(|k| k.eq_ignore_ascii_case(name))
-    }
-
     /// At the end of a transaction: `names` are those whose last reported value is not the one that goes with the record
     /// of the connection. What a function gave a parameter the client has set is the client's.
-    pub(crate) fn compared(&mut self, names: &[String]) {
+    pub(crate) fn compared(&mut self, names: &[String], reported: &BTreeMap<String, String>) {
         if !names.is_empty() {
-            let asked = self.names_in_question();
+            let asked = self.names_in_question(reported);
             let has = |n: &String| {
                 asked
                     .as_ref()
@@ -295,10 +294,12 @@ impl SessionParams {
     /// At a ReadyForQuery `I`, after `settle` and the comparison with what the server reported: whether the record is to
     /// be what the server says, because the proxy cannot be certain of it. Not if there is nothing to ask about, nor for
     /// a `SET` alone that the proxy cannot read, whose name it does not know.
-    pub(crate) fn in_doubt(&self) -> bool {
+    pub(crate) fn in_doubt(&self, reported: &BTreeMap<String, String>) -> bool {
         let touched = self.touched.over || !self.touched.names.is_empty();
         (self.doubt || (self.unreadable && touched))
-            && self.names_in_question().is_none_or(|n| !n.is_empty())
+            && self
+                .names_in_question(reported)
+                .is_none_or(|n| !n.is_empty())
     }
 
     /// Whether what the server says is the client's. It may not be if the transaction ran an unnamed statement of an
@@ -312,13 +313,14 @@ impl SessionParams {
         &self,
         names: &BTreeSet<String>,
         rows: Vec<Vec<Option<Bytes>>>,
+        reported: &BTreeMap<String, String>,
     ) -> Option<ParamState> {
         let known = Known {
             startup: &self.startup,
             before: self.before.as_ref().unwrap_or(&self.client),
             tracked: &self.client,
             touched: &self.touched,
-            reported: &|name| self.reported(name),
+            reported: &|name| reports(reported, name),
         };
         answer(names, rows, &known).ok()
     }
@@ -612,16 +614,18 @@ impl SessionParams {
             b'C' => {
                 match command_tag(msg) {
                     b"SET" | b"RESET" => match stmt {
-                        Some(stmt) if *stmt == SetStmt::Local => {}
+                        Some(stmt) if *stmt == SetStmt::Local => self.touched.mask(),
                         Some(stmt) if *stmt == SetStmt::TooMany => {
                             self.too_many = true;
                             self.lose_track(server);
                         }
                         Some(stmt) if *stmt == SetStmt::Unreadable => {
                             self.unreadable = true;
+                            self.touched.mask();
                             server.mark_dirty();
                         }
                         Some(stmt) => {
+                            self.touched.ran(&stmt);
                             if self.hold(stmt) {
                                 return;
                             }
@@ -629,21 +633,29 @@ impl SessionParams {
                         }
                         // Nothing says that the value is the client's to keep.
                         None if self.foreign => server.mark_dirty(),
-                        None => self.lose_track(server),
+                        None => {
+                            self.touched.mask();
+                            self.lose_track(server);
+                        }
                     },
                     // Triggers put off until now may have run, and with `AND CHAIN` more may follow.
                     b"COMMIT" => {
                         self.mixed = true;
+                        self.touched.mark();
                         self.commit(server);
                     }
                     b"ROLLBACK" => {
+                        self.touched.back_to_mark();
                         // A ROLLBACK TO SAVEPOINT has the same tag and leaves the block open.
                         if self.savepoint {
                             self.lose_held(server);
                         }
                         self.roll_back(server);
                     }
-                    b"SAVEPOINT" => self.savepoint = true,
+                    b"SAVEPOINT" => {
+                        self.savepoint = true;
+                        self.touched.mark();
+                    }
                     b"PREPARE TRANSACTION" => {
                         self.lose_held(server);
                         self.take_held();
@@ -654,7 +666,8 @@ impl SessionParams {
                         // Whatever was in doubt is no more, and nothing of before comes back.
                         self.before = None;
                         self.told_before = None;
-                        self.touched.reset_all();
+                        self.touched.ran(&SetStmt::ResetAll);
+                        self.touched.mark();
                         self.doubt = false;
                         self.unreadable = false;
                         server.state = ParamState::default();
@@ -666,15 +679,20 @@ impl SessionParams {
                         return;
                     }
                     // It may have ended transactions, with the changes before it committed or rolled back.
-                    b"CALL" | b"DO" => self.lose_held(server),
+                    b"CALL" | b"DO" => {
+                        self.touched.mask();
+                        self.lose_held(server);
+                    }
                     b"BEGIN" | b"START TRANSACTION" => return,
-                    _ => {}
+                    b"RELEASE" | b"SHOW" => {}
+                    _ => self.touched.mask(),
                 }
                 self.mixed = true;
                 self.discarded = false;
             }
             // A portal that ran in part.
             b's' => {
+                self.touched.mask();
                 self.mixed = true;
                 self.discarded = false;
             }
@@ -684,6 +702,7 @@ impl SessionParams {
                 if msg.payload.first() == Some(&b'I') {
                     // The transaction ended: an implicit one commits unless it failed.
                     if self.failed {
+                        self.touched.back_to_mark();
                         self.roll_back(server);
                     } else {
                         self.commit(server);
@@ -744,6 +763,11 @@ impl SessionParams {
             }
         }
     }
+}
+
+/// Whether `name`, in lower case, is among the parameters `reported`.
+fn reports(reported: &BTreeMap<String, String>, name: &str) -> bool {
+    reported.keys().any(|k| k.eq_ignore_ascii_case(name))
 }
 
 fn command_tag(msg: &Message) -> &[u8] {

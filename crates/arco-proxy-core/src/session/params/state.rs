@@ -96,6 +96,8 @@ pub(super) struct Touched {
     pub(super) over: bool,
     /// A `RESET ALL` or `DISCARD ALL` was among them.
     pub(super) all: bool,
+    /// Of the names that are not in `names`.
+    others: Order,
     pub(super) values: usize,
     pub(super) value_bytes: usize,
     /// There were more values: none is kept, but the names are.
@@ -108,8 +110,25 @@ pub(super) struct Given {
     /// The texts of the `SET`s.
     pub(super) values: BTreeSet<String>,
     pub(super) reset: bool,
-    /// The last one was a `RESET`.
-    reset_last: bool,
+    order: Order,
+}
+
+/// What ran last for a parameter: now, and when a `ROLLBACK` goes back to.
+#[derive(Default, Clone, Copy)]
+struct Order {
+    last: Last,
+    marked: Last,
+}
+
+/// The statement that came last for a parameter.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Last {
+    #[default]
+    Set,
+    Reset,
+    /// A `RESET`, and since then something that can set a value for the transaction only: PostgreSQL then calls the default a
+    /// value of the session when the transaction is over.
+    Masked,
 }
 
 impl Touched {
@@ -117,7 +136,7 @@ impl Touched {
     /// record.
     pub(super) fn add(&mut self, s: &SetStmt) {
         if *s == SetStmt::ResetAll {
-            self.reset_all();
+            self.all = true;
         }
         let (SetStmt::Set { name, .. } | SetStmt::Reset { name }) = s else {
             return;
@@ -128,7 +147,6 @@ impl Touched {
         };
         match s {
             SetStmt::Set { value, .. } => {
-                given.reset_last = false;
                 if self.values_over || given.values.contains(value) {
                     return;
                 }
@@ -141,13 +159,48 @@ impl Touched {
                 }
                 given.values.insert(value.clone());
             }
-            _ => (given.reset, given.reset_last) = (true, true),
+            _ => given.reset = true,
         }
     }
 
-    pub(super) fn reset_all(&mut self) {
-        self.all = true;
-        self.names.values_mut().for_each(|g| g.reset_last = true);
+    /// `s` has run. Those of a batch are added when they are bound, all of them before the first runs.
+    pub(super) fn ran(&mut self, s: &SetStmt) {
+        let (name, last) = match s {
+            SetStmt::ResetAll => {
+                self.all = true;
+                self.order_mut().for_each(|o| o.last = Last::Reset);
+                return;
+            }
+            SetStmt::Set { name, .. } => (name, Last::Set),
+            SetStmt::Reset { name } => (name, Last::Reset),
+            _ => return,
+        };
+        if let Some(given) = self.names.get_mut(name) {
+            given.order.last = last;
+        }
+    }
+
+    /// Something ran that can set a value for the transaction only: a `SET LOCAL`, a `SET` that was not read, which may be
+    /// one, or a function.
+    pub(super) fn mask(&mut self) {
+        for order in self.order_mut().filter(|o| o.last == Last::Reset) {
+            order.last = Last::Masked;
+        }
+    }
+
+    /// A `ROLLBACK` goes back to here: a savepoint, or a transaction that was committed.
+    pub(super) fn mark(&mut self) {
+        self.order_mut().for_each(|o| o.marked = o.last);
+    }
+
+    /// Of several savepoints it is taken to be the last one: which one it was is not known.
+    pub(super) fn back_to_mark(&mut self) {
+        self.order_mut().for_each(|o| o.last = o.marked);
+    }
+
+    fn order_mut(&mut self) -> impl Iterator<Item = &mut Order> {
+        let named = self.names.values_mut().map(|g| &mut g.order);
+        named.chain([&mut self.others])
     }
 
     /// Whether the statements may have changed `name`.
@@ -155,9 +208,18 @@ impl Touched {
         self.all || self.names.contains_key(name)
     }
 
+    fn last(&self, name: &str) -> Last {
+        self.names.get(name).map_or(self.others, |g| g.order).last
+    }
+
     /// Whether the last of them that did was a `RESET`.
     pub(super) fn reset_last(&self, name: &str) -> bool {
-        self.names.get(name).map_or(self.all, |g| g.reset_last)
+        self.last(name) != Last::Set
+    }
+
+    /// Whether, after that, something ran that hides it: see [`Last::Masked`].
+    pub(super) fn reset_masked(&self, name: &str) -> bool {
+        self.last(name) == Last::Masked
     }
 
     /// One of the values they give `name`.
@@ -179,12 +241,18 @@ impl Touched {
             *self = Self {
                 over: true,
                 all: self.all,
+                others: self.others,
                 ..Self::default()
             };
             return;
         }
         self.bytes += name.len();
-        self.names.insert(name.to_string(), Given::default());
+        // A `RESET ALL` before was of this one too.
+        let given = Given {
+            order: self.others,
+            ..Given::default()
+        };
+        self.names.insert(name.to_string(), given);
     }
 }
 

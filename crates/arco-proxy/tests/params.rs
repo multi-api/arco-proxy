@@ -4,8 +4,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
@@ -17,8 +21,8 @@ use test_support::raw::{
     Frame, RawClient, bind, close, execute, flush, parse, query, sync, tags, values,
 };
 use test_support::{
-    TestPg, TestProxy, admin_client, assert_upstream_encryption, create_tenant, skipped,
-    spawn_proxy, test_pg,
+    TestPg, TestProxy, UpstreamTls, admin_client, assert_upstream_encryption, create_tenant,
+    skipped, spawn_proxy, test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -99,6 +103,57 @@ async fn pool_proxy(pg: &TestPg, name: &str, pw: &str, node: &str) -> TestProxy 
         pg.upstream("main", 10)
     );
     spawn_proxy(Path::new(BIN), &toml).await
+}
+
+/// Stands between the proxy and `pg`: a server that also counts the proxy's questions about the settings of a session, as
+/// they come.
+async fn counting_questions(pg: &TestPg) -> (TestPg, Arc<AtomicU32>) {
+    const QUESTION: &[u8] = b"SELECT v.i, s.source";
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(AtomicU32::new(0));
+    let (questions, server) = (count.clone(), (pg.host.clone(), pg.port));
+    tokio::spawn(async move {
+        loop {
+            let (proxy, _) = listener.accept().await.expect("accept");
+            let (count, server) = (count.clone(), server.clone());
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(server).await else {
+                    return;
+                };
+                let _ = (proxy.set_nodelay(true), server.set_nodelay(true));
+                let (mut from_proxy, mut to_proxy) = proxy.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let back = async { tokio::io::copy(&mut from_server, &mut to_proxy).await };
+                let forth = async {
+                    let mut seen = Vec::new();
+                    let mut buf = vec![0; 64 * 1024];
+                    while let Ok(n @ 1..) = from_proxy.read(&mut buf).await {
+                        seen.extend_from_slice(&buf[..n]);
+                        let found = seen
+                            .windows(QUESTION.len())
+                            .filter(|w| *w == QUESTION)
+                            .count();
+                        count.fetch_add(found as u32, Ordering::SeqCst);
+                        // What may be the beginning of the next.
+                        seen.drain(..seen.len().saturating_sub(QUESTION.len() - 1));
+                        if to_server.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                // Either end that goes takes the other along.
+                tokio::select! {
+                    _ = back => {}
+                    () = forth => {}
+                }
+            });
+        }
+    });
+    (
+        TestPg::new("127.0.0.1", port, UpstreamTls::Disable),
+        questions,
+    )
 }
 
 /// The first column of the first row of a simple query.
@@ -1764,6 +1819,95 @@ async fn a_reset_before_a_set_local_gives_the_login_value() {
     assert_eq!(show(&mut a, "lock_timeout").await, "111ms");
 }
 
+/// What the client's own `SET` gave a reported parameter is its value, also if that is the server's default in another
+/// spelling than the server's: the `SET` came after the `RESET`.
+#[tokio::test]
+async fn a_set_to_the_default_zone_after_a_reset_is_kept() {
+    a_set_to_the_default_is_kept("setzone", "TimeZone", "Asia/Tokyo", ["utc", "UTC"]).await;
+}
+
+#[tokio::test]
+async fn a_set_to_the_default_encoding_after_a_reset_is_kept() {
+    a_set_to_the_default_is_kept("setenc", "client_encoding", "LATIN1", ["utf8", "UTF8"]).await;
+}
+
+/// `own` is written so, and shown so.
+async fn a_set_to_the_default_is_kept(test: &str, name: &str, login: &str, own: [&str; 2]) {
+    let Some(env) = setup(test).await else {
+        return;
+    };
+    let [own, shown] = own;
+    for reset in ["reset all".to_string(), format!("reset {name}")] {
+        let mut a = env.raw_with(&[(name, login)]).await.expect("log in");
+        let mut told = Told::of(&a);
+        assert_eq!(told.get(name), login);
+        for sql in [
+            "begin",
+            &reset,
+            &format!("set {name} = '{own}'"),
+            "savepoint s",
+            "rollback to s",
+            "commit",
+        ] {
+            told.absorb(&a.query(sql).await);
+        }
+        assert_eq!(told.get(name), shown, "after {reset}");
+        assert_eq!(told.show(&mut a, name).await, shown, "after {reset}");
+    }
+}
+
+/// The same of a parameter that is not reported, where nothing is in doubt.
+#[tokio::test]
+async fn a_set_to_an_unreported_default_after_a_reset_is_kept() {
+    let Some(env) = setup("settimeout").await else {
+        return;
+    };
+    let login = [("statement_timeout", "70001")];
+    for reset in ["reset statement_timeout", "reset all"] {
+        let mut a = env.raw_with(&login).await.expect("log in");
+        for sql in ["begin", reset, "set statement_timeout = 0", "commit"] {
+            a.query(sql).await;
+        }
+        let shown = shown_value(&mut a, "show statement_timeout").await;
+        assert_eq!(shown, "0", "after {reset}");
+    }
+}
+
+/// What the answer of the server leaves open is excused only if the server was seen to be asked, and in that order.
+#[test]
+fn nothing_is_excused_for_a_question_that_was_not_asked() {
+    use Event::{Local, Other, Reset, Savepoint, Set, Undo, UnreadReset};
+    let of = |p: usize, events: &[Event], asked: u32, shown: [&str; 2]| {
+        let mut history = History {
+            reported: [true, false, false, false],
+            login: [true; 4],
+            default: ["UTC", "0", "public", ""].map(String::from),
+            base: ["Asia/Kolkata", "70001ms", "a", "login"].map(String::from),
+            questions: Arc::new(AtomicU32::new(asked)),
+            ..History::default()
+        };
+        history.start = history.base.clone();
+        history.events[p] = events.to_vec();
+        history.over(false);
+        history.shown = shown.map(String::from);
+        accepted(NAMES[p], &history)
+    };
+    let (zone, timeout) = (["UTC", "Asia/Kolkata"], ["70001ms", "0"]);
+    // The `SET` was dropped.
+    for asked in [0, 1] {
+        assert_eq!(of(1, &[Reset, Set(true)], asked, timeout), None);
+    }
+    let undone = [Set(true), Reset, Savepoint, Other, Undo];
+    assert_eq!(of(1, &undone, 0, timeout), None);
+    assert!(of(1, &undone, 1, timeout).is_some());
+    // The savepoint was before the `RESET`.
+    let known = [Set(true), Savepoint, Reset, Other, Undo];
+    assert_eq!(of(1, &known, 1, timeout), None);
+    assert_eq!(of(0, &[UnreadReset, Local], 0, zone), None);
+    assert!(of(0, &[UnreadReset, Local], 1, zone).is_some());
+    assert_eq!(of(0, &[Local, UnreadReset], 1, zone), None);
+}
+
 /// The parameters of the random test: one PostgreSQL reports, two it does not (`search_path` is reported from
 /// PostgreSQL 18 on), and a custom one.
 const NAMES: [&str; 4] = ["TimeZone", "statement_timeout", "search_path", "app.tenant"];
@@ -1897,15 +2041,92 @@ struct History {
     /// The proxy is certain to ask the server when it ends, or at least to reset the connection.
     asks: bool,
     resets: bool,
-    /// The values that its `SET`s and `RESET`s give, run or not, and those another client may have left on the connection
-    /// when the server was asked about them.
+    /// The questions of the proxy that reached the server, and how many of them were of earlier transactions.
+    questions: Arc<AtomicU32>,
+    asked: u32,
+    /// Of this transaction: the values that its `SET`s and `RESET`s give, run or not, and what ran, in order.
     tried: [Vec<String>; 4],
-    met: [Vec<String>; 4],
-    /// Something other than a `RESET` gave it the server's default.
-    defaulted: [bool; 4],
-    /// There was a `SET LOCAL` of it, and a `RESET` in a query of several statements.
-    local: [bool; 4],
-    unread_reset: [bool; 4],
+    events: [Vec<Event>; 4],
+    /// Of the transactions the server was asked about: what cannot be told apart by its answer.
+    alike: [Alike; 4],
+    /// Of the transactions that were not rolled back: see [`default_by_function`].
+    by_function: [bool; 4],
+}
+
+/// What matters of a statement that ran to telling a `RESET` from a `SET` of the server's default.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Event {
+    Reset,
+    /// One that the proxy cannot read.
+    UnreadReset,
+    /// A `SET`, and whether to the server's default.
+    Set(bool),
+    /// The default given by a function, or by a `SET` that the proxy cannot read.
+    Default,
+    Local,
+    /// Anything else that can run a function.
+    Other,
+    Savepoint,
+    /// Statements before it are undone.
+    Undo,
+    /// They may be, by a procedure.
+    Ended,
+}
+
+/// What the answer to a question leaves open for one parameter.
+#[derive(Clone, Default)]
+struct Alike {
+    /// Another client had left these, and a statement of its own gives them too.
+    left: Vec<String>,
+    /// A `RESET` was the client's last word, but it was undone, and the default was in force before it.
+    default_for_login: bool,
+    /// The other way round.
+    login_for_default: bool,
+    /// A `RESET` that the proxy cannot read, and after it a `SET LOCAL`.
+    unread_reset: bool,
+}
+
+/// Whether a function gave the server's default after the client's last word, a `RESET`. PostgreSQL reports no change then:
+/// the proxy need not even ask.
+fn default_by_function(events: &[Event]) -> bool {
+    let word = |e: &Event| matches!(e, Event::Reset | Event::Set(_));
+    events
+        .iter()
+        .rposition(word)
+        .is_some_and(|i| events[i] == Event::Reset && events[i + 1..].contains(&Event::Default))
+}
+
+impl Alike {
+    /// `default`: it was in force before the transaction. `custom`: the server never tells the reason. `reported`: how the
+    /// client wrote a value is not looked at.
+    fn note(&mut self, events: &[Event], default: bool, custom: bool, reported: bool) {
+        use Event::*;
+        let after = |i: usize, what: &dyn Fn(&Event) -> bool| events[i + 1..].iter().any(what);
+        let word = |e: &Event| matches!(e, Reset | Set(_));
+        let hides = |e: &Event| matches!(e, Local | Other | Default);
+        // The proxy cannot see it: a procedure did, or it takes a `ROLLBACK TO` to go back to a later savepoint than it did.
+        let undone = |i: usize| {
+            let savepoint = events[i + 1..].iter().position(|e| *e == Savepoint);
+            after(i, &|e| *e == Ended)
+                || savepoint.is_some_and(|s| after(i + 1 + s, &|e| *e == Undo))
+        };
+        for (i, e) in events.iter().enumerate() {
+            match e {
+                Reset if !after(i, &word) => {
+                    let given =
+                        default || events[..i].iter().any(|e| matches!(e, Set(true) | Default));
+                    self.default_for_login |= given && undone(i) && (custom || after(i, &hides));
+                }
+                Set(default) if (*default || reported) && !after(i, &word) => {
+                    let reset = events[..i].iter().rposition(|e| *e == Reset);
+                    self.login_for_default |=
+                        undone(i) && reset.is_some_and(|r| custom || after(r, &|e| *e == Local));
+                }
+                UnreadReset => self.unread_reset |= after(i, &|e| *e == Local),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Values as `SHOW` puts them. What a transaction gave goes when it is rolled back, but not what a `ROLLBACK TO` undoes.
@@ -1928,7 +2149,7 @@ impl History {
         let given = &mut self.given;
         match does {
             Does::Nothing => {}
-            Does::Local(p) => self.local[p] = true,
+            Does::Local(_) => {}
             Does::Set(p, v) => {
                 given.written[p].push(forms.set[p][v].clone());
                 given.own[p] = true;
@@ -1977,7 +2198,6 @@ impl History {
             Does::Set(p, v) => self.note(Does::Unreadable(p, v), forms),
             Does::Reset(p) => {
                 self.given.reset[p] = true;
-                self.unread_reset[p] = true;
                 self.given.unreadable[p].push(self.base[p].clone());
                 self.resets = true;
             }
@@ -1997,13 +2217,6 @@ impl History {
     ) {
         let statements: Vec<&Stmt> = statements.into_iter().collect();
         for s in &statements {
-            if let Does::Set(p, v)
-            | Does::Unreadable(p, v)
-            | Does::Called(p, v)
-            | Does::Done(p, v) = s.does
-            {
-                self.defaulted[p] |= same(p, &forms.set[p][v], &self.default[p]);
-            }
             match s.does {
                 Does::Set(p, v) => self.tried[p].push(forms.set[p][v].clone()),
                 Does::Reset(p) => self.tried[p].push(self.base[p].clone()),
@@ -2014,6 +2227,7 @@ impl History {
             }
         }
         for (s, tag) in statements.into_iter().zip(done(replies)) {
+            self.event(s.does, tag, joined, forms);
             match tag {
                 // Also of a `COMMIT` after an error.
                 b"ROLLBACK" if s.does != Does::RollbackTo => {
@@ -2040,6 +2254,40 @@ impl History {
         }
     }
 
+    fn event(&mut self, does: Does, tag: &[u8], joined: bool, forms: &Forms) {
+        let default = |p: usize, v: usize| same(p, &forms.set[p][v], &self.default[p]);
+        let all = [0, 1, 2, 3];
+        let (names, event) = match does {
+            Does::RollbackTo => (&all[..], Event::Undo),
+            Does::Ends => (&all[..], Event::Ended),
+            Does::Savepoint => (&all[..], Event::Savepoint),
+            _ if tag == b"ROLLBACK" => (&all[..], Event::Undo),
+            Does::Set(p, v) if joined => match default(p, v) {
+                true => (&all[p..=p], Event::Default),
+                false => return,
+            },
+            Does::Unreadable(p, v) if default(p, v) => (&all[p..=p], Event::Default),
+            Does::Unreadable(..) => return,
+            Does::Set(p, v) => (&all[p..=p], Event::Set(default(p, v))),
+            Does::Reset(p) if joined => (&all[p..=p], Event::UnreadReset),
+            Does::ResetAll if joined => (&all[..], Event::UnreadReset),
+            Does::Reset(p) => (&all[p..=p], Event::Reset),
+            Does::ResetAll => (&all[..], Event::Reset),
+            Does::Called(p, v) | Does::Done(p, v) if default(p, v) => (&all[p..=p], Event::Default),
+            Does::Called(..) | Does::Done(..) => (&all[..], Event::Other),
+            Does::Local(p) => (&all[p..=p], Event::Local),
+            Does::Nothing if tag.starts_with(b"SELECT") => (&all[..], Event::Other),
+            Does::Nothing => return,
+        };
+        for p in names {
+            if does == Does::Ends {
+                // It is a function too.
+                self.events[*p].push(Event::Other);
+            }
+            self.events[*p].push(event);
+        }
+    }
+
     /// The server is outside a transaction, and the connection goes back. An implicit transaction with an error in it is
     /// rolled back.
     fn over(&mut self, failed: bool) {
@@ -2047,6 +2295,27 @@ impl History {
             self.given = self.begun.clone();
         }
         self.asks |= self.resets && self.touched.contains(&true);
+        let questions = self.questions.load(Ordering::SeqCst);
+        if questions != self.asked {
+            self.asked = questions;
+            for p in 0..4 {
+                let default = same(p, &self.start[p], &self.default[p])
+                    || self.begun.written[p]
+                        .iter()
+                        .any(|v| same(p, v, &self.default[p]));
+                self.alike[p].note(&self.events[p], default, p == TENANT, self.reported[p]);
+                let tried = |v: &&String| self.tried[p].iter().any(|t| same(p, t, v));
+                let undone = |e: &Event| matches!(e, Event::Undo | Event::Ended);
+                if failed || self.events[p].iter().any(undone) {
+                    let left = self.given.left[p].iter().filter(tried).cloned();
+                    self.alike[p].left.extend(left);
+                }
+            }
+        }
+        for p in 0..4 {
+            self.by_function[p] |= !failed && default_by_function(&self.events[p]);
+        }
+        (self.tried, self.events) = Default::default();
         if self.asks {
             // Whatever gave it, the client has the value that a reported parameter it named has.
             for p in (0..4).filter(|p| self.touched[*p] && self.reported[*p]) {
@@ -2067,10 +2336,7 @@ impl History {
             );
         }
         if self.asks || self.resets {
-            let left = std::mem::take(&mut self.given.left);
-            for (met, left) in self.met.iter_mut().zip(left) {
-                met.extend(left);
-            }
+            self.given.left = Default::default();
         }
         self.begun = self.given.clone();
         self.touched = [false; 4];
@@ -2115,7 +2381,7 @@ fn accepted(name: &str, history: &History) -> Option<&'static str> {
             return Some("what a function of another client left");
         }
         // Nobody can tell the two apart.
-        if is(&history.met[p], mine) && is(&history.tried[p], mine) && believed {
+        if is(&history.alike[p].left, mine) && believed {
             return Some("a value of its own that was undone, and that another client had left");
         }
     }
@@ -2127,24 +2393,29 @@ fn accepted(name: &str, history: &History) -> Option<&'static str> {
     {
         return Some("RESET of a login value, inside the transaction that resets it");
     }
-    // If the server is asked. It says the same of both where a `SET LOCAL` followed, or the name is a custom one.
-    if history.login[p]
-        && (history.defaulted[p] || same(p, &history.start[p], &history.default[p]))
-        && is(&history.tried[p], &history.base[p])
-        && (same(p, mine, &history.default[p]) || same(p, mine, &history.base[p]))
-        && (same(p, theirs, &history.default[p]) || same(p, theirs, &history.base[p]))
-    {
-        return Some("a RESET of a login value, or a SET of the server's default");
-    }
-    // The server calls the default a value of the session, and the proxy does not know of the `RESET`.
-    if history.login[p]
-        && history.reported[p]
-        && history.unread_reset[p]
-        && history.local[p]
-        && same(p, mine, &history.default[p])
-        && same(p, theirs, &history.base[p])
-    {
-        return Some("a RESET the proxy cannot read, then a SET LOCAL");
+    // The server was asked, and its answer is the same for both.
+    if history.login[p] {
+        let alike = &history.alike[p];
+        let [login, default] = [&history.base[p], &history.default[p]];
+        if alike.default_for_login && same(p, mine, login) && same(p, theirs, default) {
+            return Some("the server's default taken for a RESET that was undone");
+        }
+        if history.reported[p]
+            && history.by_function[p]
+            && same(p, mine, login)
+            && same(p, theirs, default)
+        {
+            return Some("a function gave a reported parameter the server's default after a RESET");
+        }
+        if same(p, mine, default) && same(p, theirs, login) {
+            if alike.login_for_default {
+                return Some("a RESET taken for a SET of the server's default that was undone");
+            }
+            // The proxy does not know of the `RESET`.
+            if history.reported[p] && alike.unread_reset {
+                return Some("a RESET the proxy cannot read, then a SET LOCAL");
+            }
+        }
     }
     if is(&given.unreadable[p], theirs) && before {
         return Some("a SET the proxy cannot read");
@@ -2676,8 +2947,16 @@ async fn random_transactions_leave_every_client_its_own() {
     };
     let seed: u64 = number("ARCO_RANDOM_SEED").unwrap_or(20_261_222);
     let rounds: u32 = number("ARCO_RANDOM_ROUNDS").map_or(400, |n| n as u32);
-    let Some(env) = setup("setrandom").await else {
+    let Some(mut env) = setup("setrandom").await else {
         return;
+    };
+    // Over TLS nothing can be seen, and nothing is excused that needs a question.
+    let questions = if matches!(env.pg.tls, UpstreamTls::Disable) {
+        let (server, questions) = counting_questions(&env.pg).await;
+        env.proxy = pool_proxy(&server, &env.name, &env.pw, "").await;
+        questions
+    } else {
+        Arc::default()
     };
     let port = env.pg.port;
     let mut owner = RawClient::connect_host(&env.pg.host, port, &env.name, &env.name, &env.pw)
@@ -2745,6 +3024,8 @@ async fn random_transactions_leave_every_client_its_own() {
         let i = r.random_range(0..pairs.len());
         let a = &mut pairs[i];
         let mut history = History {
+            questions: questions.clone(),
+            asked: questions.load(Ordering::SeqCst),
             reported,
             login: a.login,
             default: defaults.clone(),
@@ -2888,6 +3169,8 @@ async fn random_transactions_leave_every_client_its_own() {
             // A client that has just logged in has nothing of the one before it, but for what stays on the server
             // connection.
             history = History {
+                questions: questions.clone(),
+                asked: questions.load(Ordering::SeqCst),
                 reported,
                 login: pairs[i].login,
                 default: defaults.clone(),
@@ -3009,6 +3292,8 @@ async fn random_transactions_leave_every_client_its_own() {
         }
     }
     println!("seed {seed}: what a function left survived {survived} of {rounds} rounds");
+    let asked = questions.load(Ordering::SeqCst);
+    println!("seed {seed}: the proxy asked {asked} times");
     println!("seed {seed}, {rounds} rounds, accepted differences: {tally:#?}");
     assert!(wrong.is_empty(), "seed {seed}, {}: {wrong:#?}", wrong.len());
 }
