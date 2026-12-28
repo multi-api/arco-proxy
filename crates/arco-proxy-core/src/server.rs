@@ -973,6 +973,13 @@ fn parse_parameter_status(payload: &[u8]) -> Option<(String, String)> {
     Some((name.to_string(), value.to_string()))
 }
 
+/// For [`crate::fuzzing`]: everything that is read of a message of a server, whatever its type.
+pub(crate) fn parse_any(msg: &Message) {
+    sasl_mechanisms(&msg.payload).for_each(drop);
+    parse_parameter_status(&msg.payload);
+    parse_error(&msg.payload);
+}
+
 /// SQLSTATE (`C`) and message (`M`) of an ErrorResponse.
 fn parse_error(payload: &[u8]) -> (String, String) {
     let (mut sqlstate, mut message) = (String::new(), String::new());

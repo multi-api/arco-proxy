@@ -154,6 +154,8 @@ transaction does not work:
 - temporary tables kept across transactions
 - `SET SESSION AUTHORIZATION` and `SET ROLE` across transactions
 - SQL-level `PREPARE` / `EXECUTE` across transactions
+- the unnamed prepared statement across transactions: a `Bind` without a `Parse` since the last transaction may find that
+  of another client of the pool (drivers send both together)
 
 The proxy does not try to detect all of these. Whatever such state is left behind can only ever be seen by clients
 of the same (database, user) pool.
@@ -466,6 +468,9 @@ scripts/test-pg.sh up                       # throwaway PostgreSQL (PG_VERSION=1
 scripts/dev cargo test --workspace          # unit and integration tests (integration tests skip without it)
 scripts/dev cargo test -p arco-proxy --test isolation -- --ignored --nocapture   # the isolation gate
 php/run.sh 8.4                              # the PDO suite on PHP 8.4 (also 8.3, 8.5)
+scripts/test-pgbouncer.sh up                # then: the comparison with PgBouncer
+scripts/dev cargo test -p arco-proxy --test differential -- --nocapture
+scripts/test-pgbouncer.sh down
 scripts/test-pg.sh down
 ```
 
@@ -475,6 +480,11 @@ scripts/test-pg.sh down
 With `ARCO_TEST_UPSTREAM_TLS=1` in the environment, all of these run with the proxy connected to PostgreSQL over TLS
 (`verify-full`, with a CA of the tests' own); without it the connection is plain. A test that cannot run where it is
 prints a line `skipped: <test>: <reason>`.
+
+The **comparison with PgBouncer** (`differential.rs`) sends the same scripts through the proxy and through PgBouncer in
+transaction mode, and compares every message the clients get. The table `KNOWN` in it lists each difference with its
+reason; any other fails the test. `random_input.rs` puts 200,000 random and damaged inputs into each parser of untrusted
+bytes and is part of the workspace tests; `fuzz/` has the same parsers as targets for cargo-fuzz.
 
 The **isolation gate** runs 400 clients of 4 tenants (100 each) on one PostgreSQL through pools of 3 server
 connections under an `upstream_max` of 8, 200 iterations each: prepared selects (with the same text in every tenant,

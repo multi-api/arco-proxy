@@ -81,7 +81,8 @@ impl RawClient {
         Self::connect_at(host, port, 196_608, &params, password).await
     }
 
-    async fn connect_at(
+    /// Connects to `host:port` asking for protocol `version` with the startup parameters `params`.
+    pub async fn connect_at(
         host: &str,
         port: u16,
         version: u32,
@@ -232,11 +233,16 @@ impl RawClient {
 
     /// Writes all `frames` with one write, so the receiver sees them pipelined.
     pub async fn send_all(&mut self, frames: &[Frame]) {
+        self.try_send_all(frames).await.expect("send");
+    }
+
+    /// [`Self::send_all`] to a peer that may have closed the connection.
+    pub async fn try_send_all(&mut self, frames: &[Frame]) -> std::io::Result<()> {
         let mut out = BytesMut::new();
         for (tag, payload) in frames {
             write_message(&mut out, *tag, payload);
         }
-        self.stream.write_all(&out).await.expect("send");
+        self.stream.write_all(&out).await
     }
 
     /// Sends `frames` and reads up to and including ReadyForQuery.

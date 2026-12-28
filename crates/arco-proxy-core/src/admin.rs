@@ -842,6 +842,11 @@ fn parse(sql: &str) -> Parsed<'_> {
     command.map_or(Parsed::Unknown, Parsed::Command)
 }
 
+/// For [`crate::fuzzing`].
+pub(crate) fn parse_any(sql: &str) {
+    parse(sql);
+}
+
 /// An identifier or nothing (`Some(None)`). `None`: something else. Upper and lower case are kept without quotes too: a
 /// command must never act on a database other than the one that was written.
 fn database(s: &str) -> Option<Option<Cow<'_, str>>> {

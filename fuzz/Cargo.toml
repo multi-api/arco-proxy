@@ -1,0 +1,75 @@
+# Not a member of the workspace: it needs a nightly compiler, and its dependencies are none of the program's.
+[package]
+name = "arco-proxy-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arco-proxy-core = { path = "../crates/arco-proxy-core" }
+base64 = "0.22"
+bytes = "1"
+libfuzzer-sys = "0.4"
+zeroize = "1"
+
+[[bin]]
+name = "client_messages"
+path = "fuzz_targets/client_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_messages"
+path = "fuzz_targets/server_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "startup"
+path = "fuzz_targets/startup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scram_server"
+path = "fuzz_targets/scram_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scram_client"
+path = "fuzz_targets/scram_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "statement"
+path = "fuzz_targets/statement.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "console"
+path = "fuzz_targets/console.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false

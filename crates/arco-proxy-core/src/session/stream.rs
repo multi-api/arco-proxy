@@ -143,6 +143,11 @@ impl FrontendReader {
         }
     }
 
+    /// For [`crate::fuzzing`]: with these bytes already read.
+    pub(crate) fn holding(bytes: &[u8]) -> Self {
+        Self { buf: bytes.into() }
+    }
+
     /// The next message, or `None` on a clean end of stream (between messages). A length word above `max` is
     /// rejected as soon as the header is buffered.
     pub(crate) async fn read<R: AsyncRead + Unpin>(

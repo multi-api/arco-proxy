@@ -44,6 +44,7 @@
 
 mod events;
 mod extended;
+pub(crate) mod fuzzing;
 mod limiter;
 pub mod params;
 mod startup;

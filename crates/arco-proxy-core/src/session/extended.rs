@@ -722,6 +722,13 @@ fn result_formats(msg: &Message) -> Option<u16> {
     number(&mut rest)
 }
 
+/// For [`crate::fuzzing`]: what is read of a message beyond [`decode`].
+pub(crate) fn parse_any(msg: &Message) {
+    portal_name(msg);
+    result_formats(msg);
+    sqlstate(&msg.payload);
+}
+
 /// The SQL text of a simple Query message (without its terminating NUL).
 pub(crate) fn query_text(msg: &Message) -> &[u8] {
     msg.payload.strip_suffix(&[0]).unwrap_or(&msg.payload)

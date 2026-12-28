@@ -41,6 +41,20 @@ jobs:
       - name: All tests
         run: scripts/dev cargo test --locked --workspace
 
+  # The same scripts through the proxy and through PgBouncer. The image is pinned in scripts/test-pgbouncer.sh.
+  differential:
+    name: comparison with PgBouncer
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL
+        run: scripts/test-pg.sh up
+      - name: Start PgBouncer
+        run: scripts/test-pgbouncer.sh up
+      - name: Differential tests
+        run: scripts/dev cargo test --locked -p arco-proxy --test differential -- --nocapture
+
   # The oldest Rust that Cargo.toml says is enough (`rust-version`): it only has to build.
   minimum-rust:
     name: build with Rust 1.95

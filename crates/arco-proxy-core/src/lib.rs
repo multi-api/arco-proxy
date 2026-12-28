@@ -6,6 +6,8 @@ pub mod auth;
 pub mod cancel;
 pub mod config;
 pub mod connector;
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod log;
 pub mod memory;
 pub mod pool;
