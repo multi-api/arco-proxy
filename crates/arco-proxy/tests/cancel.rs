@@ -54,9 +54,14 @@ impl Env {
         client
     }
 
-    /// Waits until the tenant runs `pg_sleep` on the server.
+    /// Waits until the tenant runs `pg_sleep` on the server, asking over a new superuser connection.
     async fn wait_sleeping(&self) {
-        let admin = admin_client(&self.pg, "postgres").await;
+        self.wait_sleeping_on(&admin_client(&self.pg, "postgres").await)
+            .await;
+    }
+
+    /// Waits until the tenant runs `pg_sleep` on the server, asking over `admin`.
+    async fn wait_sleeping_on(&self, admin: &Client) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let n: i64 = admin
@@ -282,8 +287,12 @@ async fn cancel_inside_transaction_keeps_session_usable() {
     c.batch_execute("rollback").await.unwrap();
 }
 
+/// A flood of cancel requests with wrong keys opens no pooled connection and cancels nothing. PostgreSQL's own
+/// cancel-request processes never show in `pg_stat_activity` as client backends, so this cannot see the bound on
+/// cancel connections in progress (the unit test `cancels_in_progress_are_bounded` covers it); what it shows is that
+/// no bogus cancel makes the proxy open a server connection through a pool.
 #[tokio::test]
-async fn cancel_flood_is_bounded() {
+async fn cancel_flood_opens_no_pooled_connection() {
     let Some(env) = setup_with(
         "flood",
         Setup {
@@ -295,6 +304,7 @@ async fn cancel_flood_is_bounded() {
     else {
         return;
     };
+    // One superuser connection for every count and wait: one that came and went would change the count.
     let admin = admin_client(&env.pg, "postgres").await;
     let count = || async {
         admin
@@ -308,7 +318,6 @@ async fn cancel_flood_is_bounded() {
     };
     let c = Arc::new(env.client().await);
     assert_eq!(first(&c, "select 1").await, "1");
-    let before = count().await;
 
     // A normal query runs while the flood goes on; half the flood guesses keys for its client's pid.
     let mut raw = RawClient::connect(env.proxy.port, &env.name, &env.name, &env.pw)
@@ -316,7 +325,8 @@ async fn cancel_flood_is_bounded() {
         .unwrap();
     let pid = raw.backend_key.0;
     raw.send_query("select pg_sleep(2)").await;
-    env.wait_sleeping().await;
+    env.wait_sleeping_on(&admin).await;
+    let before = count().await;
     let port = env.proxy.port;
     let flood: Vec<_> = (0..200)
         .map(|i: i32| {
@@ -334,7 +344,7 @@ async fn cancel_flood_is_bounded() {
     }
     assert!(
         peak <= before,
-        "bogus cancels must open no upstream connection: {before} before, up to {peak} during"
+        "bogus cancels must open no pooled connection: {before} before, up to {peak} during"
     );
     let replies = tokio::time::timeout(Duration::from_secs(10), raw.until_ready())
         .await
@@ -497,4 +507,257 @@ async fn cancel_reaches_a_tls_upstream() {
         .expect("the query must end within 2 s of the cancel")
         .unwrap();
     assert_eq!(code(&r.expect_err("cancelled")), "57014");
+}
+
+/// A scripted PostgreSQL for the release-ordering tests: trust login; `BEGIN`, `ROLLBACK` and any other query answer
+/// at once, except `HOLD`, which answers `57014` once a CancelRequest has arrived. A CancelRequest connection is kept
+/// open for [`CANCEL_HOLD`] before the server closes it, as a slow server would while it processes the request. Every
+/// event is recorded in order, as `cancel open`, `cancel closed` or `<connection number>: <query>`.
+mod fake {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use bytes::BytesMut;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+
+    use arco_proxy_core::protocol::{read_message, write_message};
+
+    pub const CANCEL_HOLD: Duration = Duration::from_millis(700);
+    const CANCEL_REQUEST: u32 = 80_877_102;
+
+    #[derive(Clone, Default)]
+    pub struct Events(Arc<Mutex<Vec<String>>>);
+
+    impl Events {
+        fn push(&self, e: String) {
+            self.0.lock().unwrap().push(e);
+        }
+
+        pub fn all(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+
+        /// Index of the first event that ends with `suffix`, waiting up to 10 s for it.
+        pub async fn wait_for(&self, suffix: &str) -> usize {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(i) = self.all().iter().position(|e| e.ends_with(suffix)) {
+                    return i;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no event {suffix:?}: {:?}",
+                    self.all()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// Starts the server on a free port of 127.0.0.1; returns the port and the event log.
+    pub async fn start() -> (u16, Events) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let events = Events::default();
+        let cancelled = Arc::new(Notify::new());
+        let log = events.clone();
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((s, _)) = listener.accept().await {
+                n += 1;
+                tokio::spawn(serve(s, n, log.clone(), cancelled.clone()));
+            }
+        });
+        (port, events)
+    }
+
+    fn frame(out: &mut BytesMut, tag: u8, payload: &[u8]) {
+        write_message(out, tag, payload);
+    }
+
+    fn cstr(s: &str) -> Vec<u8> {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        v
+    }
+
+    async fn serve(mut s: TcpStream, n: i32, events: Events, cancelled: Arc<Notify>) {
+        let mut len = [0u8; 4];
+        if s.read_exact(&mut len).await.is_err() {
+            return;
+        }
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+        s.read_exact(&mut body).await.unwrap();
+        if u32::from_be_bytes(body[..4].try_into().unwrap()) == CANCEL_REQUEST {
+            events.push("cancel open".into());
+            cancelled.notify_one();
+            tokio::time::sleep(CANCEL_HOLD).await;
+            events.push("cancel closed".into());
+            return;
+        }
+        let mut out = BytesMut::new();
+        frame(&mut out, b'R', &0i32.to_be_bytes());
+        for (k, v) in [
+            ("server_version", "16.0"),
+            ("client_encoding", "UTF8"),
+            ("standard_conforming_strings", "on"),
+        ] {
+            let mut p = cstr(k);
+            p.extend_from_slice(&cstr(v));
+            frame(&mut out, b'S', &p);
+        }
+        let mut key = n.to_be_bytes().to_vec();
+        key.extend_from_slice(&[7; 4]);
+        frame(&mut out, b'K', &key);
+        frame(&mut out, b'Z', b"I");
+        s.write_all(&out).await.unwrap();
+
+        let mut status = b'I';
+        let mut buf = BytesMut::new();
+        while let Ok(m) = read_message(&mut s, &mut buf).await {
+            if m.tag != b'Q' {
+                if m.tag == b'X' {
+                    break;
+                }
+                continue;
+            }
+            let sql = String::from_utf8_lossy(&m.payload[..m.payload.len() - 1]).into_owned();
+            events.push(format!("{n}: {sql}"));
+            let mut out = BytesMut::new();
+            match sql.as_str() {
+                "BEGIN" => {
+                    status = b'T';
+                    frame(&mut out, b'C', &cstr("BEGIN"));
+                }
+                "ROLLBACK" => {
+                    status = b'I';
+                    frame(&mut out, b'C', &cstr("ROLLBACK"));
+                }
+                "HOLD" => {
+                    cancelled.notified().await;
+                    let mut p = Vec::new();
+                    for f in [
+                        "SERROR",
+                        "VERROR",
+                        "C57014",
+                        "Mcanceling statement due to user request",
+                    ] {
+                        p.extend_from_slice(&cstr(f));
+                    }
+                    p.push(0);
+                    frame(&mut out, b'E', &p);
+                    if status == b'T' {
+                        status = b'E';
+                    }
+                }
+                _ => frame(&mut out, b'C', &cstr("SELECT 0")),
+            }
+            frame(&mut out, b'Z', &[status]);
+            if s.write_all(&out).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Starts a proxy with one pool of size 1 on the scripted server; returns it and the event log.
+async fn fake_setup() -> (TestProxy, fake::Events) {
+    let (port, events) = fake::start().await;
+    let toml = format!(
+        "[upstreams.main]\nhost = \"127.0.0.1\"\nport = {port}\nupstream_max = 2\ntls = \"disable\"\n\n\
+         [[pools]]\nupstream = \"main\"\ndatabase = \"d\"\nuser = \"u\"\npassword = {{ value = \"pw\" }}\npool_size = 1\n"
+    );
+    (spawn_proxy(Path::new(BIN), &toml).await, events)
+}
+
+/// Sends `c`'s own cancel through the proxy in the background (the proxy keeps the cancel socket until the server
+/// has closed its side).
+fn cancel_in_background(port: u16, c: &RawClient) -> tokio::task::JoinHandle<()> {
+    let (pid, key) = c.backend_key.clone();
+    tokio::spawn(async move { raw_cancel(port, pid, &key).await })
+}
+
+/// At the end of a transaction the connection goes back to the pool only once the client's cancel in flight has been
+/// processed by the server; the next client, already waiting, gets it after that, not before.
+#[tokio::test]
+async fn release_waits_for_cancels_in_flight() {
+    let (proxy, events) = fake_setup().await;
+    let mut a = RawClient::connect(proxy.port, "u", "d", "pw")
+        .await
+        .unwrap();
+    let mut b = RawClient::connect(proxy.port, "u", "d", "pw")
+        .await
+        .unwrap();
+    a.send_query("HOLD").await;
+    events.wait_for(": HOLD").await;
+    // B queues for the only server connection, which A holds.
+    b.send_query("select b").await;
+    let cancel = cancel_in_background(proxy.port, &a);
+    let replies = a.until_ready().await;
+    assert_eq!(
+        error_fields(replies.iter().find(|m| m.tag == b'E').unwrap()).0,
+        "57014"
+    );
+    assert_eq!(&replies.last().unwrap().payload[..], b"I");
+
+    let replies = tokio::time::timeout(Duration::from_secs(10), b.until_ready())
+        .await
+        .expect("B gets the connection");
+    assert!(replies.iter().all(|m| m.tag != b'E'), "{replies:?}");
+    let closed = events.wait_for("cancel closed").await;
+    let b_query = events.wait_for(": select b").await;
+    let all = events.all();
+    assert!(
+        closed < b_query,
+        "released before the cancel settled: {all:?}"
+    );
+    assert_eq!(
+        all[b_query].split(':').next(),
+        all[events.wait_for(": HOLD").await].split(':').next(),
+        "the same server connection, put back rather than closed: {all:?}"
+    );
+    cancel.await.unwrap();
+}
+
+/// A client that leaves inside a transaction with a cancel in flight: the ROLLBACK and the hand-over to the next
+/// client both wait until the server has processed the cancel.
+#[tokio::test]
+async fn end_waits_for_cancels_in_flight() {
+    let (proxy, events) = fake_setup().await;
+    let mut a = RawClient::connect(proxy.port, "u", "d", "pw")
+        .await
+        .unwrap();
+    let mut b = RawClient::connect(proxy.port, "u", "d", "pw")
+        .await
+        .unwrap();
+    assert_eq!(&a.query("BEGIN").await.last().unwrap().payload[..], b"T");
+    a.send_query("HOLD").await;
+    events.wait_for(": HOLD").await;
+    let cancel = cancel_in_background(proxy.port, &a);
+    let replies = a.until_ready().await;
+    assert_eq!(
+        error_fields(replies.iter().find(|m| m.tag == b'E').unwrap()).0,
+        "57014"
+    );
+    assert_eq!(&replies.last().unwrap().payload[..], b"E");
+    b.send_query("select b").await;
+    // A leaves while the server still works on its cancel.
+    a.send(b'X', &[]).await;
+    drop(a);
+
+    let replies = tokio::time::timeout(Duration::from_secs(10), b.until_ready())
+        .await
+        .expect("B gets the connection");
+    assert!(replies.iter().all(|m| m.tag != b'E'), "{replies:?}");
+    let closed = events.wait_for("cancel closed").await;
+    let rollback = events.wait_for(": ROLLBACK").await;
+    let b_query = events.wait_for(": select b").await;
+    let all = events.all();
+    assert!(
+        closed < rollback && rollback < b_query,
+        "the connection was used before the cancel settled: {all:?}"
+    );
+    cancel.await.unwrap();
 }
