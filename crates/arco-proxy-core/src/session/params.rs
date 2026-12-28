@@ -24,9 +24,18 @@
 //! dropped when it rolls back. After a `ROLLBACK` in a block that had a savepoint the proxy cannot tell which changes
 //! survived: the held changes are dropped and the connection is marked dirty.
 //!
-//! What a function changed (`set_config()`) has no `SET` tag. If PostgreSQL reports the parameter, it tells of the
-//! change all the same: a reported value that differs at the end of a transaction from the one before it, without a
-//! tracked statement of that name, marks the connection dirty.
+//! What a function changed (`set_config()`, a `SET` in its body) has no `SET` tag. If PostgreSQL reports the parameter
+//! it is noticed all the same. The record of a connection goes with the values it reported when it was last known to
+//! match. A tracked statement moves that value to what is reported by its ReadyForQuery, provided nothing but tracked
+//! statements and `BEGIN` ran since the one before; if anything else did, what the statement gave is not known, even if
+//! nothing was reported (a value that changes and changes back is not). When the transaction ends, the connection is
+//! marked dirty if a value that is not known has been committed, or if a value last reported is not the one that goes
+//! with the record. So a connection that is not marked reports exactly what belongs to its record. In doubt it costs a
+//! reset, and the client keeps what its tracked statements set. A transaction without a report or a tracked statement
+//! costs nothing but noting that something ran.
+//!
+//! Not noticed: a parameter PostgreSQL does not report (`statement_timeout`, `role`, `search_path` before 18, ...). A value
+//! that a function gives it stays on the connection for the next clients of the pool.
 //!
 //! # What the client is told
 //!
@@ -37,15 +46,19 @@
 //! client's own statement, the replay, or an earlier client. So when the replies to the client's statements reach it,
 //! what it was told is what is in force on the connection.
 //!
-//! That is not known to it in time in one place: the first statement on a connection is written before the connection is
-//! chosen, and the differences are sent ahead of its reply, not before it runs. It matters when connections differ in
-//! what clients cannot influence, that is after the pool was pointed at another server: a client that was logged in
-//! then has composed its next statement for the old one. A parameter that only the old server reported is not
-//! retracted. A client that logs in later is told values of the new server from the start.
+//! It is not known to it in time in one place: the first statement on a connection is written before the connection is
+//! chosen, and the differences are sent ahead of its reply, not before it runs. So that statement may have been composed
+//! for values no longer in force:
+//! - after a `SET` that is `Unreadable`, or a change by a function: the connection was reset when that transaction ended,
+//!   and the client learns with the reply to its next statement that the value is gone. If it was `client_encoding`, that
+//!   statement was encoded for the lost one, and the server reads its text in the other; if it was
+//!   `standard_conforming_strings`, the same goes for its literals;
+//! - after the pool was pointed at another server, whose own values differ. A parameter that only the old server reported
+//!   is not retracted. A client that logs in later is told values of the new server from the start.
 //!
 //! Nothing here logs or formats statement text or values: `Debug` shows names at most.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -55,6 +68,7 @@ use bytes::BytesMut;
 use super::extended::{Replies, Request};
 use super::statements::{ClientStatements, Tok, lex_spans, split_cstr};
 use crate::protocol::{Message, parameter_status, write_message};
+use crate::server::IN_HOT_STANDBY;
 
 /// Parameters one client session may hold. A `SET` beyond it is treated as `Unreadable`.
 pub const MAX_PARAMS: usize = 256;
@@ -64,6 +78,8 @@ pub const MAX_PARAM_BYTES: usize = 64 * 1024;
 const MAX_HELD: usize = 1024;
 /// Portals remembered per session until the transaction ends.
 const MAX_PORTALS: usize = 1024;
+/// Reported parameters that `RESET ALL` leaves alone.
+const NOT_RESET: [&str; 3] = [IN_HOT_STANDBY, "is_superuser", "session_authorization"];
 
 /// Run on a dirty connection before it goes back to its pool. `RESET ALL` leaves the session authorization and the
 /// role alone, so they are reset too; the session authorization first, so that `RESET ALL` runs as the pool's own
@@ -502,7 +518,7 @@ pub(crate) struct SessionParams {
     startup: ParamState,
     client: ParamState,
     /// Changes waiting for their transaction to end.
-    held: Vec<SetStmt>,
+    held: Vec<Held>,
     /// An error was reported since the last ReadyForQuery.
     failed: bool,
     /// A savepoint was created in the current transaction block.
@@ -514,43 +530,30 @@ pub(crate) struct SessionParams {
     portals: HashMap<Vec<u8>, Option<SetStmt>>,
     /// The last value the client was told for each reported parameter.
     told: BTreeMap<String, String>,
-    /// The reported parameters that changed in the current transaction, each with its value before.
-    changed: BTreeMap<String, Option<String>>,
-    /// The parameters that the statements committed in the current transaction set or reset.
-    tracked: Tracked,
+    /// Reported parameters, each with the value that goes with the record of the connection: the one before the
+    /// current transaction, or the one a committed statement was seen to give. Any other parameter has not changed.
+    due: BTreeMap<String, Option<String>>,
+    /// Something other than tracked statements ran since the last ReadyForQuery.
+    mixed: bool,
+    /// A parameter was reported in this transaction that is not readable as text.
+    unreadable: bool,
 }
 
-#[derive(Default)]
-enum Tracked {
-    #[default]
-    None,
-    Names(BTreeSet<String>),
-    /// By `RESET ALL` or `DISCARD ALL`.
-    All,
+/// A tracked statement whose transaction has not ended.
+struct Held {
+    stmt: SetStmt,
+    gives: Gives,
 }
 
-impl Tracked {
-    fn add(&mut self, s: &SetStmt) {
-        match (s, self) {
-            (SetStmt::ResetAll, this) => *this = Self::All,
-            (_, Self::All) => {}
-            (SetStmt::Set { name, .. } | SetStmt::Reset { name }, Self::Names(names)) => {
-                names.insert(name.clone());
-            }
-            (SetStmt::Set { name, .. } | SetStmt::Reset { name }, this) => {
-                *this = Self::Names(BTreeSet::from([name.clone()]));
-            }
-            (SetStmt::Local | SetStmt::Unreadable, _) => {}
-        }
-    }
-
-    fn has(&self, reported: &str) -> bool {
-        match self {
-            Self::None => false,
-            Self::Names(names) => names.contains(&reported.to_ascii_lowercase()),
-            Self::All => true,
-        }
-    }
+/// The reported values that a statement leaves in force. PostgreSQL reports what changed, once, right before
+/// ReadyForQuery: only if nothing but tracked statements ran up to there is a value certainly theirs.
+enum Gives {
+    /// Its ReadyForQuery has not come.
+    Open,
+    /// Something else ran along with it.
+    Unknown,
+    /// Of the parameters it names: none if PostgreSQL does not report it.
+    Seen(Vec<(String, String)>),
 }
 
 impl SessionParams {
@@ -565,8 +568,9 @@ impl SessionParams {
             unnamed: None,
             portals: HashMap::new(),
             told: BTreeMap::new(),
-            changed: BTreeMap::new(),
-            tracked: Tracked::None,
+            due: BTreeMap::new(),
+            mixed: false,
+            unreadable: false,
         }
     }
 
@@ -584,22 +588,25 @@ impl SessionParams {
     /// A ParameterStatus from the connection this client holds: written to `out` unless the client was already told
     /// this value.
     pub(crate) fn relay_status(&mut self, msg: &Message, out: &mut BytesMut) {
+        let text = |b| std::str::from_utf8(b).ok();
+        let name = split_cstr(&msg.payload).and_then(|(name, _)| text(name));
         let pair = split_cstr(&msg.payload).and_then(|(name, rest)| {
             let (value, _) = split_cstr(rest)?;
-            Some((
-                std::str::from_utf8(name).ok()?,
-                std::str::from_utf8(value).ok()?,
-            ))
+            Some((text(name)?, text(value)?))
         });
         match pair {
             Some((name, value)) if self.told.get(name).map(String::as_str) == Some(value) => {}
             Some((name, value)) => {
                 let before = self.told.insert(name.to_string(), value.to_string());
-                self.changed.entry(name.to_string()).or_insert(before);
+                self.due.entry(name.to_string()).or_insert(before);
                 out.extend_from_slice(&parameter_status(name, value));
             }
-            // Not readable as text: passed on as it came.
-            None => write_message(out, msg.tag, &msg.payload),
+            // Not readable as text: passed on as it came. The client has to be told again whatever comes next.
+            None => {
+                self.unreadable = true;
+                name.map(|name| self.told.remove(name));
+                write_message(out, msg.tag, &msg.payload);
+            }
         }
     }
 
@@ -621,8 +628,8 @@ impl SessionParams {
     /// The client's `search_path` in force (SQL text), counting changes held by the open transaction; `None` if
     /// it has none, so the server's default applies.
     pub(crate) fn search_path(&self) -> Option<&str> {
-        for s in self.held.iter().rev() {
-            match s {
+        for h in self.held.iter().rev() {
+            match &h.stmt {
                 SetStmt::Set { name, value } if name == "search_path" => return Some(value),
                 SetStmt::Reset { name } if name == "search_path" => {
                     return self.startup.get("search_path");
@@ -724,66 +731,117 @@ impl SessionParams {
         self.failed = false;
         self.savepoint = false;
         self.portals.clear();
-        self.changed.clear();
-        self.tracked = Tracked::None;
+        self.due.clear();
+        self.mixed = false;
+        self.unreadable = false;
     }
 
-    /// The transaction ended. Whether a reported parameter keeps a value from it that no tracked statement set. The role
-    /// of the server is nothing a client changes.
-    fn left_changed(&mut self) -> bool {
-        let tracked = std::mem::take(&mut self.tracked);
-        std::mem::take(&mut self.changed)
-            .iter()
-            .any(|(name, before)| {
-                self.told.get(name) != before.as_ref()
-                    && name != "in_hot_standby"
-                    && !tracked.has(name)
+    /// What PostgreSQL last reported of the parameters `stmt` names.
+    fn reported_of(&self, stmt: &SetStmt) -> Vec<(String, String)> {
+        let named = |k: &str| match stmt {
+            SetStmt::Set { name, .. } | SetStmt::Reset { name } => name.eq_ignore_ascii_case(k),
+            SetStmt::ResetAll => !NOT_RESET.contains(&k),
+            SetStmt::Local | SetStmt::Unreadable => false,
+        };
+        let of = self.told.iter().filter(|(k, _)| named(k));
+        of.map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Settles what the held statements since the last ReadyForQuery give: this one has come, or, with `mixed`, their
+    /// transaction ends before it.
+    fn settle(&mut self) {
+        for i in 0..self.held.len() {
+            if matches!(self.held[i].gives, Gives::Open) {
+                self.held[i].gives = if self.mixed {
+                    Gives::Unknown
+                } else {
+                    Gives::Seen(self.reported_of(&self.held[i].stmt))
+                };
+            }
+        }
+    }
+
+    /// The transaction ended. Whether what is reported is not what goes with the record of the connection.
+    fn out_of_step(&mut self) -> bool {
+        let unreadable = std::mem::take(&mut self.unreadable);
+        let due = std::mem::take(&mut self.due);
+        // The role of the server is nothing a client changes.
+        unreadable
+            || due.iter().any(|(name, value)| {
+                self.told.get(name) != value.as_ref() && name != IN_HOT_STANDBY
             })
     }
 
     /// `stmt`: what the statement that a CommandComplete `SET`/`RESET` answers does (`None` if unknown).
     fn on_reply(&mut self, msg: &Message, server: &mut ServerSession, stmt: Option<SetStmt>) {
         match msg.tag {
-            b'C' => match command_tag(msg) {
-                b"SET" | b"RESET" => match stmt.unwrap_or(SetStmt::Unreadable) {
-                    SetStmt::Local => {}
-                    SetStmt::Unreadable => server.mark_dirty(),
-                    _ if self.held.len() >= MAX_HELD => server.mark_dirty(),
-                    s => self.held.push(s),
-                },
-                b"COMMIT" => self.commit(server),
-                b"ROLLBACK" => {
-                    // A ROLLBACK TO SAVEPOINT has the same tag and leaves the block open.
-                    if self.savepoint && !self.held.is_empty() {
-                        server.mark_dirty();
+            b'C' => {
+                match command_tag(msg) {
+                    b"SET" | b"RESET" => match stmt.unwrap_or(SetStmt::Unreadable) {
+                        SetStmt::Local => {}
+                        SetStmt::Unreadable => server.mark_dirty(),
+                        _ if self.held.len() >= MAX_HELD => server.mark_dirty(),
+                        stmt => {
+                            self.held.push(Held {
+                                stmt,
+                                gives: Gives::Open,
+                            });
+                            return;
+                        }
+                    },
+                    // Triggers put off until now may have run, and with `AND CHAIN` more may follow.
+                    b"COMMIT" => {
+                        self.mixed = true;
+                        self.commit(server);
                     }
-                    self.held.clear();
-                }
-                b"SAVEPOINT" => self.savepoint = true,
-                b"PREPARE TRANSACTION" => {
-                    if !self.held.is_empty() {
-                        server.mark_dirty();
+                    b"ROLLBACK" => {
+                        // A ROLLBACK TO SAVEPOINT has the same tag and leaves the block open.
+                        if self.savepoint && !self.held.is_empty() {
+                            server.mark_dirty();
+                        }
+                        self.held.clear();
                     }
-                    self.held.clear();
+                    b"SAVEPOINT" => self.savepoint = true,
+                    b"PREPARE TRANSACTION" => {
+                        if !self.held.is_empty() {
+                            server.mark_dirty();
+                        }
+                        self.held.clear();
+                    }
+                    b"DISCARD ALL" => {
+                        self.client = self.startup.clone();
+                        server.clear();
+                        // For the values it leaves.
+                        self.held.clear();
+                        self.held.push(Held {
+                            stmt: SetStmt::ResetAll,
+                            gives: Gives::Open,
+                        });
+                        return;
+                    }
+                    b"BEGIN" | b"START TRANSACTION" => return,
+                    _ => {}
                 }
-                b"DISCARD ALL" => {
-                    self.held.clear();
-                    self.client = self.startup.clone();
-                    self.tracked = Tracked::All;
-                    server.clear();
-                }
-                _ => {}
-            },
+                self.mixed = true;
+            }
+            // A portal that ran in part.
+            b's' => self.mixed = true,
             b'E' => self.failed = true,
             b'Z' => {
+                self.settle();
+                self.mixed = false;
                 if msg.payload.first() == Some(&b'I') {
                     // The transaction ended: an implicit one commits unless it failed.
                     if self.failed {
+                        // `DISCARD ALL` counted at once, and whether an error after it undid it is not known.
+                        if self.held.iter().any(|h| h.stmt == SetStmt::ResetAll) {
+                            server.mark_dirty();
+                        }
                         self.held.clear();
                     } else {
                         self.commit(server);
                     }
-                    if self.left_changed() {
+                    if self.out_of_step() {
                         server.mark_dirty();
                     }
                     self.savepoint = false;
@@ -796,15 +854,26 @@ impl SessionParams {
     }
 
     fn commit(&mut self, server: &mut ServerSession) {
-        for s in std::mem::take(&mut self.held) {
+        self.settle();
+        for Held { stmt, gives } in std::mem::take(&mut self.held) {
             let mut next = self.client.clone();
-            next.apply_over(&s, &self.startup);
-            if next.within_limits() {
-                self.tracked.add(&s);
-                self.client = next;
-                server.state.apply(&s);
-            } else {
+            next.apply_over(&stmt, &self.startup);
+            if !next.within_limits() {
                 server.mark_dirty();
+                continue;
+            }
+            self.client = next;
+            server.state.apply(&stmt);
+            match gives {
+                Gives::Seen(values) => {
+                    self.due
+                        .extend(values.into_iter().map(|(k, v)| (k, Some(v))));
+                }
+                Gives::Open | Gives::Unknown => {
+                    if !self.reported_of(&stmt).is_empty() {
+                        server.mark_dirty();
+                    }
+                }
             }
         }
     }
@@ -1437,6 +1506,99 @@ mod tests {
         assert!(!step("select 1", &[cc("SELECT 1"), idle]));
     }
 
+    /// The value a tracked statement gives is known only from a ReadyForQuery before which nothing else ran.
+    #[test]
+    fn a_tracked_statement_vouches_only_for_what_it_was_seen_to_give() {
+        let status = |name: &str, value: &str| Message {
+            tag: b'S',
+            payload: format!("{name}\0{value}\0").into_bytes().into(),
+        };
+        let tz = |value: &str| status("TimeZone", value);
+        // Each inner list ends with a ReadyForQuery; whether the connection is to be reset at the end.
+        let dirty = |cycles: &[(&str, &[Message])]| {
+            let mut p = SessionParams::new(ParamState::default());
+            p.told_at_login(&pairs(&[("TimeZone", "UTC"), ("is_superuser", "off")]));
+            let mut srv = ServerSession::default();
+            for (sql, replies) in cycles {
+                p.start_query(sql.as_bytes());
+                for m in *replies {
+                    p.on_query_reply(m, &mut srv);
+                    if m.tag == b'S' {
+                        p.relay_status(m, &mut BytesMut::new());
+                    }
+                }
+            }
+            assert!(p.held.is_empty() && p.due.is_empty() && !p.mixed);
+            srv.is_dirty()
+        };
+        let (idle, open) = (rfq(b'I'), rfq(b'T'));
+        let begin: (&str, &[Message]) = ("begin", &[cc("BEGIN"), open.clone()]);
+        let set: (&str, &[Message]) = (
+            "set timezone = 'Asia/Tokyo'",
+            &[cc("SET"), tz("Asia/Tokyo"), open.clone()],
+        );
+        let commit: (&str, &[Message]) = ("commit", &[cc("COMMIT"), idle.clone()]);
+        let chain: (&str, &[Message]) = ("commit and chain", &[cc("COMMIT"), open.clone()]);
+
+        assert!(!dirty(&[begin, set, commit]));
+        assert!(!dirty(&[begin, set, chain, commit]));
+        assert!(!dirty(&[
+            begin,
+            set,
+            ("select 1", &[cc("SELECT 1"), open.clone()]),
+            commit
+        ]));
+        // Undone, and reported so.
+        let rollback: (&str, &[Message]) = ("rollback", &[cc("ROLLBACK"), tz("UTC"), idle.clone()]);
+        assert!(!dirty(&[begin, set, rollback]));
+
+        let call: (&str, &[Message]) = (
+            "select f()",
+            &[cc("SELECT 1"), tz("Europe/Rome"), open.clone()],
+        );
+        assert!(dirty(&[begin, set, call, commit]));
+        assert!(dirty(&[begin, set, chain, call, commit]));
+        // Set back by the client itself.
+        assert!(!dirty(&[begin, call, set, commit]));
+        // Along with something else, whether or not that changed it: a report, or none, does not tell.
+        assert!(dirty(&[(
+            set.0,
+            &[cc("SET"), cc("SELECT 1"), idle.clone()]
+        )]));
+        // But one that is never reported leaves nothing to compare.
+        let other = "set statement_timeout = 1";
+        assert!(!dirty(&[(
+            other,
+            &[cc("SET"), cc("SELECT 1"), idle.clone()]
+        )]));
+        // `RESET ALL` does not reset who the user is.
+        let user: (&str, &[Message]) = (
+            "select f()",
+            &[cc("SELECT 1"), status("is_superuser", "on"), open.clone()],
+        );
+        assert!(dirty(&[
+            begin,
+            user,
+            ("reset all", &[cc("RESET"), open.clone()]),
+            commit
+        ]));
+        assert!(dirty(&[(
+            "discard all",
+            &[
+                cc("DISCARD ALL"),
+                cc("SELECT 1"),
+                tz("Europe/Rome"),
+                idle.clone()
+            ]
+        )]));
+        // A value that is not text.
+        let bytes = Message {
+            tag: b'S',
+            payload: b"TimeZone\0\xff\0".to_vec().into(),
+        };
+        assert!(dirty(&[("select f()", &[cc("SELECT 1"), bytes, idle])]));
+    }
+
     #[test]
     fn changes_count_when_their_transaction_commits() {
         let mut p = SessionParams::new(ParamState::default());
@@ -1483,7 +1645,10 @@ mod tests {
         assert!(srv.is_dirty());
         srv.clear();
         // An implicit transaction that fails after the SET undoes it.
-        p.held.push(timeout("4"));
+        p.held.push(Held {
+            stmt: timeout("4"),
+            gives: Gives::Open,
+        });
         p.on_query_reply(&err(), &mut srv);
         p.on_query_reply(&rfq(b'I'), &mut srv);
         assert_eq!(p.client.get("statement_timeout"), Some("2"));

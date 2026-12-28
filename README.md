@@ -583,15 +583,16 @@ clients of the same (database, user) pool.
 - **`set_config()`, and settings changed inside functions, are detected only for the parameters PostgreSQL reports to
   clients** (`TimeZone`, `DateStyle`, `client_encoding`, `application_name` and a few more; `search_path` from
   PostgreSQL 18). The server connection is then reset after that transaction, so the client loses the setting after it
-  and nobody else gets it. **A value of any other parameter set that way stays on the server connection and can be seen
-  by the next clients of the same pool** (never of another pool). **A known defect**: the same happens to a reported
-  parameter if the same transaction also has a `SET` or `RESET` of it, or `RESET ALL`.
+  and nobody else gets it. **A value of any other parameter set that way (`statement_timeout`, `role`, ...) stays on the
+  server connection and can be seen by the next clients of the same pool** (never of another pool)
+- in both cases where a client loses a setting it hears of it only with the reply to its next statement. If the setting
+  was `client_encoding`, or `standard_conforming_strings`, that one statement was written for a value no longer in force:
+  its text may be read wrongly. Set these at login, or in a `SET` of their own
 
 ## Known gaps before production
 
 - The performance targets have not been measured on real hardware. The harness is in [`bench/`](bench/README.md).
 - The CI workflow has never run.
-- The defect about `set_config()` above.
 - A password change has no grace period: the old password stops working at the reload.
 - The configuration comes only from a file.
 - [SECURITY.md](SECURITY.md) has no contact for reports yet.

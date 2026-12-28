@@ -11,7 +11,9 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use arco_proxy_core::protocol::Message;
-use test_support::raw::{RawClient, bind, execute, parse, sync, tags, values};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use test_support::raw::{Frame, RawClient, bind, execute, parse, query, sync, tags, values};
 use test_support::{
     TestPg, TestProxy, admin_client, assert_upstream_encryption, create_tenant, skipped,
     spawn_proxy, test_pg,
@@ -752,5 +754,195 @@ async fn a_reported_parameter_set_by_a_function_reaches_nobody_else() {
         assert!(tags(&reply).ends_with("SZ"), "{how}: {}", tags(&reply));
         assert_eq!(show(&mut b, "datestyle").await, "ISO, MDY", "{how}");
         a.query("select 1").await;
+    }
+}
+
+/// `sql` in one extended-protocol batch, before a single Sync.
+fn one_batch(sql: &[&str]) -> Vec<Frame> {
+    let mut frames: Vec<Frame> = sql
+        .iter()
+        .flat_map(|s| [parse("", s, &[]), bind("", "", &[]), execute("", 0)])
+        .collect();
+    frames.push(sync());
+    frames
+}
+
+const TO_ROME: &str = "select set_config('TimeZone', 'Europe/Rome', false)";
+const TO_UTC: &str = "select set_config('TimeZone', 'UTC', false)";
+const TO_TOKYO: &str = "set timezone = 'Asia/Tokyo'";
+
+/// A tracked statement for a parameter does not vouch for what a function makes of the same parameter in the same
+/// transaction. `plain` never sets one; `tokyo` has set the very text that the proxy may believe is in force.
+#[tokio::test]
+async fn a_function_after_a_tracked_statement_reaches_nobody_else() {
+    let Some(env) = setup("setmixed").await else {
+        return;
+    };
+    let in_block = |sql: &[&'static str]| -> Vec<Vec<Frame>> {
+        let all = [&["begin"], sql, &["commit"]].concat();
+        all.into_iter().map(|s| vec![query(s)]).collect()
+    };
+    let routes = [
+        ("reset all", in_block(&["reset all", TO_ROME])),
+        ("reset", in_block(&["reset timezone", TO_ROME])),
+        ("set", in_block(&[TO_TOKYO, TO_ROME])),
+        ("one batch", vec![one_batch(&[TO_TOKYO, TO_ROME])]),
+        ("discard all", vec![one_batch(&["discard all", TO_ROME])]),
+        // The value ends as it was: PostgreSQL reports nothing at all.
+        ("one batch, back", vec![one_batch(&[TO_TOKYO, TO_UTC])]),
+        (
+            "a batch in a block",
+            vec![
+                one_batch(&["begin", TO_TOKYO, TO_ROME]),
+                vec![query("commit")],
+            ],
+        ),
+        ("chain", in_block(&[TO_TOKYO, "commit and chain", TO_ROME])),
+        (
+            "chain, then reset",
+            in_block(&[TO_ROME, "commit and chain", "reset all", TO_ROME]),
+        ),
+        (
+            "chain, rolled back",
+            in_block(&[TO_TOKYO, TO_ROME, "commit and chain", "rollback and chain"]),
+        ),
+        (
+            "set local, then set_config",
+            in_block(&["set local timezone = 'Asia/Tokyo'", TO_ROME]),
+        ),
+        (
+            "released",
+            in_block(&["savepoint s", TO_TOKYO, TO_ROME, "release s"]),
+        ),
+        (
+            "rolled back to",
+            in_block(&[TO_TOKYO, "savepoint s", TO_ROME, "rollback to s", TO_ROME]),
+        ),
+        (
+            "several in a query",
+            vec![vec![query(
+                "set timezone = 'Asia/Tokyo'; select set_config('TimeZone', 'Europe/Rome', false)",
+            )]],
+        ),
+        (
+            "a DO block",
+            in_block(&[TO_TOKYO, "do $$ begin set timezone = 'Europe/Rome'; end $$"]),
+        ),
+        (
+            "a portal in parts",
+            vec![vec![
+                parse("", TO_TOKYO, &[]),
+                bind("", "", &[]),
+                execute("", 0),
+                parse(
+                    "",
+                    "select set_config('TimeZone', 'Europe/Rome', false) from generate_series(1, 2)",
+                    &[],
+                ),
+                bind("", "", &[]),
+                execute("", 1),
+                sync(),
+            ]],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (route, exchanges) in routes {
+        for next in ["plain", "tokyo"] {
+            let (mut a, mut b) = (env.raw().await, env.raw().await);
+            let expected = if next == "tokyo" {
+                b.query(TO_TOKYO).await;
+                "Asia/Tokyo"
+            } else {
+                "UTC"
+            };
+            // Starts from a connection as any client without settings leaves it.
+            a.query("select 1").await;
+            for frames in &exchanges {
+                a.exchange(frames).await;
+            }
+            let seen = values(&b.query("show timezone").await).remove(0);
+            if seen != expected {
+                wrong.push(format!("{route}: {next} has {seen}"));
+            }
+            // Leaves the connection clean for the next route.
+            b.query("discard all").await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Whatever a client runs, in whatever framing, the next one has its own settings: a few thousand random statements
+/// from one client, and after each transaction another that has set a value itself, or none.
+#[tokio::test]
+async fn random_transactions_leave_no_reported_parameter_behind() {
+    const SEED: u64 = 20_261_222;
+    const ROUNDS: usize = 600;
+    let Some(env) = setup("setrandom").await else {
+        return;
+    };
+    let statements = [
+        TO_TOKYO,
+        "set timezone = 'Europe/Paris'",
+        "set timezone = 'UTC'",
+        "reset timezone",
+        "reset all",
+        "set local timezone = 'Asia/Tokyo'",
+        TO_ROME,
+        TO_UTC,
+        "select set_config('TimeZone', 'Asia/Tokyo', false)",
+        "select set_config('TimeZone', 'Europe/Paris', true)",
+        "do $$ begin set timezone = 'Europe/Rome'; end $$",
+        "savepoint s",
+        "rollback to s",
+        "release s",
+        "commit and chain",
+        "rollback and chain",
+        "select 1/0",
+        "select 1",
+        "begin",
+        "commit",
+    ];
+    let mut others = Vec::new();
+    for own in [None, Some("Asia/Tokyo"), Some("Europe/Paris")] {
+        let mut c = env.raw().await;
+        if let Some(own) = own {
+            c.query(&format!("set timezone = '{own}'")).await;
+        }
+        others.push((c, own.unwrap_or("UTC")));
+    }
+    let mut a = env.raw().await;
+    let mut r = StdRng::seed_from_u64(SEED);
+    for round in 0..ROUNDS {
+        let sql: Vec<&str> = (0..r.random_range(1..6))
+            .map(|_| statements[r.random_range(0..statements.len())])
+            .collect();
+        let block = r.random_bool(0.6);
+        if block {
+            a.query("begin").await;
+        }
+        let mut rest = &sql[..];
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(r.random_range(1..=rest.len()));
+            if r.random_bool(0.5) {
+                a.exchange(&one_batch(now)).await;
+            } else if r.random_bool(0.2) {
+                a.query(&now.join("; ")).await;
+            } else {
+                for s in now {
+                    a.query(s).await;
+                }
+            }
+            rest = later;
+        }
+        let end = if r.random_bool(0.8) {
+            "commit"
+        } else {
+            "rollback"
+        };
+        a.query(end).await;
+        let n = r.random_range(0..others.len());
+        let (c, own) = &mut others[n];
+        let seen = values(&c.query("show timezone").await).remove(0);
+        assert_eq!(seen, *own, "round {round}, block {block}, {end}: {sql:#?}");
     }
 }
