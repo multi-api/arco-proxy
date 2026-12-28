@@ -268,7 +268,7 @@ impl Replies {
         let Some(head) = self.slots.front_mut() else {
             return;
         };
-        if head.clears || !cleared {
+        if head.clears == cleared {
             return;
         }
         head.clears = cleared;
@@ -833,6 +833,39 @@ mod tests {
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_millis(500), "{took:?}");
         assert!(w.replies.take_poisoned() && w.client.is_empty());
+    }
+
+    /// A clear that was planned, but the portal ran something else: what was put aside is there again.
+    #[test]
+    fn a_planned_clear_that_was_none_is_taken_back() {
+        let start = |behind: Vec<Message>| {
+            let mut w = World::new(1);
+            w.client.insert(b"old", body("select 1"));
+            w.client.insert(b"other", body("select 3"));
+            w.server.insert(body("select 1").id());
+            let mut batch = vec![parse("", "deallocate all"), bind(""), execute()];
+            batch.extend(behind);
+            batch.push(ok(b'S'));
+            w.send(batch);
+            assert!(!w.client.contains(b"old"));
+            w.reply(vec![ok(b'1'), ok(b'2'), m(b'C', b"SELECT 1\0")]);
+            w
+        };
+        let mut w = start(vec![]);
+        w.reply(vec![rfq()]);
+        assert!(!w.replies.take_poisoned(), "nothing depended on it");
+        assert!(w.client.contains(b"old") && w.client.contains(b"other"));
+        assert!(w.server.contains(body("select 1").id()));
+
+        let mut w = start(vec![parse("s", "select 2")]);
+        assert!(w.replies.take_poisoned());
+        w.reply(vec![ok(b'1'), rfq()]);
+        for name in [&b"old"[..], b"other", b"s"] {
+            assert!(w.client.contains(name));
+        }
+        for sql in ["select 1", "select 2"] {
+            assert!(w.server.contains(body(sql).id()), "{sql}");
+        }
     }
 
     #[test]

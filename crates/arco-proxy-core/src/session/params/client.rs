@@ -244,6 +244,7 @@ impl SessionParams {
         let mut parsed: HashMap<&[u8], &Effect> = HashMap::new();
         let mut executes = Vec::new();
         let mut acts = Vec::new();
+        self.acts.start_batch();
         let (mut sets, mut bytes) = (0, 0);
         // The unnamed statement is a BEGIN of this batch.
         let mut begins = false;
@@ -274,7 +275,7 @@ impl SessionParams {
                     };
                     let portal = split_cstr(&msg.payload).map_or(&[][..], |(p, _)| p);
                     self.remember_portal(portal, s);
-                    self.acts.bind(portal, act);
+                    self.acts.bind(portal, act, executes.len());
                 }
                 Request::Close {
                     kind: b'P', name, ..
@@ -294,7 +295,7 @@ impl SessionParams {
                             set.clone()
                         }
                     });
-                    acts.push(self.acts.execute(portal));
+                    acts.push(self.acts.execute(portal, executes.len()));
                     executes.push(set);
                 }
                 _ => {}

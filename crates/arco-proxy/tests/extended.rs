@@ -1629,6 +1629,99 @@ async fn a_text_prepared_behind_an_odd_clear_is_known() {
     assert_eq!(r, ["12C1Z", "2DCZ"]);
 }
 
+/// If the batch cannot wait for the reply that tells, because data of a COPY goes along that does not end, the connection is
+/// not used again: some of what is prepared on it may not be what the proxy believes.
+#[tokio::test]
+async fn a_connection_with_a_doubtful_record_is_closed() {
+    let Some(env) = setup_sized("doubtfulrecord", "", 1).await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    let before = values(&c.query("select pg_backend_pid()").await);
+    let clear = |behind: Vec<Frame>| {
+        let clear = vec![
+            run("b", "begin"),
+            vec![
+                parse("d", "deallocate all", &[]),
+                parse("old", "select 'old'", &[]),
+                bind("p", "d", &[]),
+            ],
+            [vec![execute("p", 0)], behind].concat(),
+            run("c", "commit"),
+        ];
+        [clear, vec![run_again("old")]].concat()
+    };
+    same_as_direct(&env, "nothing behind it", &clear(vec![])).await;
+    let same = values(&c.query("select pg_backend_pid()").await);
+    assert_eq!(same, before, "the record is right");
+
+    let stray = (b'd', b"1\n".to_vec());
+    let behind = [vec![stray], run("new", "select 'new'")].concat();
+    let batches = [clear(behind), vec![run_again("new")]].concat();
+    let r = same_as_direct(&env, "a doubtful record", &batches).await;
+    assert_eq!(r[2..], ["C12DCZ", "12CZ", "EZ", "2DCZ"]);
+    let after = values(&c.query("select pg_backend_pid()").await);
+    assert_ne!(after, before, "closed");
+}
+
+/// A portal that was bound to a `DEALLOCATE ALL` can be a cursor by the time it is run.
+#[tokio::test]
+async fn a_portal_that_is_another_by_now_clears_nothing() {
+    let Some(env) = setup_sized("otherportal", "", 1).await else {
+        return;
+    };
+    let start = || {
+        vec![
+            run("b", "begin"),
+            vec![
+                parse("d", "deallocate all", &[]),
+                parse("old", "select 'old'", &[]),
+                bind("p", "d", &[]),
+            ],
+        ]
+    };
+    let end = || {
+        vec![
+            run_again("old"),
+            run("c", "commit"),
+            run_again("old"),
+            run_again("d"),
+        ]
+    };
+    let declare = "declare p cursor for select 1";
+    let after = || {
+        [
+            vec![execute("p", 0)],
+            run("s", "select 'new'"),
+            run_again("old"),
+        ]
+        .concat()
+    };
+    let by_query = vec![
+        vec![query(&format!("close p; {declare}"))],
+        vec![execute("p", 0)],
+    ];
+    let and_more = vec![vec![query(&format!("close p; {declare}"))], after()];
+    let in_the_batch = vec![
+        [
+            vec![close(b'P', "p"), bind("p", "d", &[])],
+            run("", "close p"),
+            run("", declare),
+            after(),
+        ]
+        .concat(),
+    ];
+    for (what, batches) in [
+        ("by a query", by_query),
+        ("with more behind it", and_more),
+        ("in the batch", in_the_batch),
+    ] {
+        let batches = [start(), batches, end()].concat();
+        let r = same_as_direct(&env, what, &batches).await;
+        assert_eq!(r[r.len() - 2..], ["2DCZ", "2CZ"], "{what}");
+    }
+}
+
 /// Portals of a `DEALLOCATE ALL` or `ROLLBACK` take no room from those of a `SET`.
 #[tokio::test]
 async fn a_set_beside_many_other_portals_is_kept() {
