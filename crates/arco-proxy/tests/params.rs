@@ -457,6 +457,18 @@ async fn equal_state_costs_no_round_trip() {
         .await
         .unwrap();
     let admin = admin_client(&env.pg, "postgres").await;
+    let version: i32 = first(&admin, "show server_version_num")
+        .await
+        .parse()
+        .unwrap();
+    if version < 150_000 {
+        // The measure needs pg_stat_force_next_flush(); before 15 the statistics reach pg_stat_database late and
+        // in batches. What is tested does not depend on the server version.
+        println!(
+            "skipped: this measure needs PostgreSQL 15 or later (server_version_num {version})"
+        );
+        return;
+    }
     let a = env.client().await;
     let b = env.client().await;
     let c = env.client().await;
