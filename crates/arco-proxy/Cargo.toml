@@ -1,0 +1,14 @@
+[package]
+name = "arco-proxy"
+description = "arco-proxy, a PostgreSQL connection pooler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arco-proxy-core = { path = "../arco-proxy-core" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
