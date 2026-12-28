@@ -112,8 +112,9 @@ async fn burst(target: Target, count: usize) {
             Ok::<_, (&str, ServerError)>((conn, logged_in, Instant::now()))
         });
     }
-    barrier.wait().await;
+    // Read before the release: a client may run before this task does.
     let start = Instant::now();
+    barrier.wait().await;
     let (mut open, mut errors) = (Vec::new(), Errors::default());
     let (mut logged_in, mut answered) = (Duration::ZERO, Duration::ZERO);
     let mut logins = 0;

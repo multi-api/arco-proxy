@@ -100,11 +100,12 @@ docker run -d --name arco-bench-proxy --network "$net" --ulimit nofile=65536:655
   -v "${BENCH_TARGET_VOLUME:-arco-proxy-target}:/target:ro" \
   "$proxy_image" /target/release/arco-proxy --config /config/arco-proxy.toml >/dev/null
 
-# The settings that have a counterpart in the proxy have its values.
-# shellcheck disable=SC2016
 # One address for both, whatever the network: with another than the host's, PgBouncer shares the proxy's.
 bouncer_net="$net"
 [ "$net" = host ] || bouncer_net=container:arco-bench-proxy
+# The settings that have a counterpart in the proxy have its values. The script is in single quotes on purpose: it is
+# expanded in the container.
+# shellcheck disable=SC2016
 docker run -d --name arco-bench-pgbouncer --network "$bouncer_net" --ulimit nofile=65536:65536 --tmpfs /bench:mode=1777 \
   -e BENCH_PG_HOST -e BENCH_PG_PORT -e BENCH_PG_USER -e BENCH_PG_PASSWORD -e BENCH_PG_DATABASE -e BENCH_POOL \
   -e BOUNCER_TLS="$bouncer_tls" \
