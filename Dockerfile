@@ -19,6 +19,10 @@ COPY --from=build /src/target/release/arco-proxy /src/THIRD-PARTY-LICENSES /
 FROM scratch AS runtime
 COPY --from=binary /arco-proxy /THIRD-PARTY-LICENSES /
 COPY LICENSE NOTICE /
+# The commit the image was built from, which scripts/release-build passes. A build without it, such as that of
+# examples/compose, says unknown. It is in this stage only, so that it changes nothing of the compilation.
+ARG REVISION=unknown
+LABEL org.opencontainers.image.revision="$REVISION"
 USER 65532:65532
 ENTRYPOINT ["/arco-proxy"]
 CMD ["--config", "/etc/arco-proxy/arco-proxy.toml"]
