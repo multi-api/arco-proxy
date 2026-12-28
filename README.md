@@ -221,12 +221,14 @@ by any error, and the session goes on. The data of a `COPY ... FROM STDIN` is pa
 needs none of the budget. `arco_proxy_memory_used` shows what is in use, and `arco_proxy_pool_memory_bytes`,
 `pool_memory_bytes` in `/status` and `memory_bytes` in `SHOW POOLS` which pool has it.
 
-**One pool can have at most half of `memory_limit`**, messages, batches and stored statements together. Beyond it, its clients
-get `53200` as if the node had no more, and the other pools have the other half. The share is not a setting. A message has to
-fit in it: with a `memory_limit` below 128 MiB, the longest ones (64 MiB) never do. Two pools that both use their share do fill
-the node. **When the node's budget is full, every extended-protocol batch of every pool is refused**, however small, and so is
-every message longer than 64 KiB; short simple queries, and a `Sync` alone, still go through. `53200` in the log
-(`memory_limit`) or a pool that stays near its half are the sign to raise the limit.
+**One pool can have at most half of `memory_limit`**, messages, batches and stored statements together. Beyond it, its
+clients get `53200` as if the node had no more, and the other pools have the other half. The share is not a setting. It
+belongs to the pool, that is, to one (database, user): a tenant with two database users has two shares and can fill the
+node alone. A message has to fit in it: with a `memory_limit` below 128 MiB, the longest ones (64 MiB) never do. Two
+pools that both use their share do fill the node. **When the node's budget is full, every extended-protocol batch of
+every pool is refused**, however small, and so is every message longer than 64 KiB; short simple queries, and a `Sync`
+alone, still go through. `53200` in the log (`memory_limit`, which names the pool and says whether its half or the whole
+was full) or a pool that stays near its half are the sign to raise the limit.
 
 **A message longer than 64 KiB has a time to arrive in**: 30 s, and 1 s more for each 256 KiB of its announced length (64 MiB:
 286 s), because the announced bytes are taken from the others meanwhile. It counts from the header on, also while a refused
@@ -305,9 +307,9 @@ A server that vanished without closing anything (a lost host, a failover, NAT or
 until the kernel gives the connection up. Toward servers the proxy uses keep-alive (30 s idle, 10 s apart, 3 probes) and,
 on Linux, a user timeout of 60 s, so a connection that has been unreachable for about a minute is normally found at that
 look. One that was lost more recently is handed out: the client that gets it waits until the kernel gives up, about 60 s,
-and gets `08006`. What an operator can do: set `server_idle_timeout` below the idle limit of every NAT gateway, firewall
-or load balancer between the proxy and PostgreSQL, so that no connection lies idle long enough to be dropped there, and
-have applications retry. There is no retry in the proxy when a connection is lost while a client holds it.
+and gets `08006`. What an operator can do is have applications retry. The probes also keep the state of a NAT gateway,
+firewall or load balancer on the way alive; only if one there does not count them as traffic, set `server_idle_timeout`
+below its idle limit. There is no retry in the proxy when a connection is lost while a client holds it.
 
 Errors the proxy itself sends (PostgreSQL's own errors are passed on unchanged, a cancelled query's `57014` among them):
 
@@ -513,9 +515,10 @@ one, which defeats the check on `Host` described below.
   password included, until the minute is over. This is apart from the logins of clients and from `/healthz`. The address is that
   of the connection: behind a reverse proxy everyone has the same one, so the wrong guesses of one person lock out all users and a
   Prometheus that comes through it. Let Prometheus connect directly.
-- Only `GET` and `HEAD`, one request per connection. At most 32 connections at once, 8 KiB for the request (`431`), 5 seconds to
-  send it and 10 seconds to read the whole response. When all 32 are taken, 4 more are given 1 second to ask for `/healthz`, and
-  anything else gets `503` (each of these 4 places can be held for about 3 seconds: asking, reading the answer and closing); beyond those, connections are closed at once, with `503` if that can still be sent.
+- Only `GET` and `HEAD`, one request per connection. At most 32 connections at once, 8 KiB for the request (`431`), 5
+  seconds to send it and 10 seconds to read the whole response. When all 32 are taken, 4 more are given 1 second to ask
+  for `/healthz`, and anything else gets `503` (each of these 4 places can be held for about 3 seconds: asking, reading
+  the answer and closing); beyond those, connections are closed at once, with `503` if that can still be sent.
 - A response is made in memory and kept until it is read. As an estimate, `/status` takes 0.7 KB per pool and 0.2 KB per client or
   server connection, and `/metrics` 3 KB per pool, more with long names. Readers that stall can hold 32 responses for 10 seconds:
   about 200 MB with 2,000 pools, 20 MB with 200. Only someone who has the password, or is on the machine if there is none, can do that.
@@ -626,6 +629,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `config_loaded` | info | `generation` (1 at the start, one more for each reload), `pools`, `upstreams`; for a reload, the numbers of pools `added`, `removed` and `changed`, and if there are any, the names of the settings in `restart_required` (they keep their old value until a restart) and `new_connections` (only server connections opened from now on have them) |
 | `config_rejected` | error | `reason` (`unreadable`, `no_pools`, `syntax`, `invalid_setting`, `password`, `duplicate_pool`, `unknown_upstream`, `pool_larger_than_upstream`, `zero_limit`, `too_small`, `admin_not_local`, `admin_needs_password`, `http_needs_password`, `internal`: a fault of the proxy, which goes on serving); when there is one, `field` (the setting), `database` and `user` (the pool), `line`, `kind` and `errno`. Never a value |
 | `http_refused` | warn | The HTTP listener refused a request or closed a connection: `reason` (`auth`: a missing or wrong password, so the first visit of a browser as well, or too many wrong ones; `too_large`; `timeout`, for a request not sent or a response not read in time; `busy`: too many connections; `origin`: from a page of another site, or without a password under a name), `count`, `peer`. Requests that are answered have no line |
+| `internal` | error | A defect of the proxy: `reason` (`panic`), `file`, `line`. What it was doing ended, a client's connection as a rule; everything else goes on. The message is on standard error only: please report it |
 | `listening` | info | `listen` |
 | `startup_failed` | error | `reason` (`runtime`, `listen`, `admin_listen`, `http_listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen` and `http_listen`, and for `admin_listen` if it is not a Unix socket |
 | `accept_failed` | error | `kind`, `errno`, `count` |
@@ -641,7 +645,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `server_connect_failed` | error | `database`, `user`, `upstream`, `reason` (`resolve` when the host name cannot be resolved, `io`, `tls`, `tls_unknown_issuer`, `tls_name_mismatch`, `tls_expired`, `tls_not_supported`, `auth`, `auth_rejected`, `protocol`, `server_error`, `timeout`), `count`; `kind` (I/O), `errno` (I/O, and a failed lookup that has one), `sqlstate`, `message` or `detail` when there is one |
 | `server_lost` | warn | `database`, `user`, `reason` (`connection_failed`, `unexpected_reply`, `reply_too_large`: a message larger than `max_server_message`, `statements_changed`, `copy_both`), `count` |
 | `query_wait_timeout` | warn | `database`, `user`, `count` |
-| `memory_limit` | warn | `count` |
+| `memory_limit` | warn | `database`, `user`, `full` (`pool`: its half of the limit is taken; `node`: all of it is), `count` |
 | `pool_added` | info | `database`, `user` |
 | `pool_changed` | info | `database`, `user`; `size`, `password`, `target` (true for what changed; the target is the upstream, its address or TLS mode, or the database there) |
 | `pool_removed` | info | `database`, `user` |

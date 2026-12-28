@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 use tokio_rustls::server::TlsStream;
 
-use crate::memory::Reservation;
+use crate::memory::{Full, Reservation};
 use crate::protocol::{CodecError, Message};
 use crate::stats::{self, Counter};
 
@@ -150,8 +150,9 @@ pub(crate) enum Late {
 pub(crate) enum Admission {
     /// It is read whole, and handed on with the reservation.
     Keep(Reservation),
-    /// It is thrown away as it arrives. Its length is known, so what follows it is read as if it had been kept.
-    Drop,
+    /// It is thrown away as it arrives, there being no room for it or no use. Its length is known, so what follows it is
+    /// read as if it had been kept.
+    Drop(Option<Full>),
     /// It is handed on in pieces as they arrive, each a message with the same tag.
     Pieces,
 }
@@ -163,6 +164,8 @@ pub(crate) struct Incoming {
     /// The bytes of a large one, header included.
     pub(crate) memory: Option<Reservation>,
     pub(crate) dropped: bool,
+    /// Why, if there was no room.
+    pub(crate) full: Option<Full>,
 }
 
 /// The large message being read, and how many of its bytes are still to come.
@@ -176,6 +179,7 @@ enum Large {
     Dropped {
         tag: u8,
         left: usize,
+        full: Option<Full>,
     },
     Pieces {
         tag: u8,
@@ -317,6 +321,7 @@ impl FrontendReader {
                     msg,
                     memory: None,
                     dropped: false,
+                    full: None,
                 };
                 return Ok(self.try_next(max)?.map(whole));
             };
@@ -336,7 +341,11 @@ impl FrontendReader {
                         memory,
                     }
                 }
-                Admission::Drop => Large::Dropped { tag, left: size },
+                Admission::Drop(full) => Large::Dropped {
+                    tag,
+                    left: size,
+                    full,
+                },
                 Admission::Pieces => {
                     self.buf.advance(5);
                     Large::Pieces {
@@ -367,11 +376,12 @@ impl FrontendReader {
                     msg,
                     memory: Some(memory),
                     dropped: false,
+                    full: None,
                 };
                 (Some(whole), None)
             }
             kept @ Large::Kept { .. } => (None, Some(kept)),
-            Large::Dropped { tag, left } => {
+            Large::Dropped { tag, left, full } => {
                 let here = left.min(self.buf.len());
                 self.buf.advance(here);
                 let left = left - here;
@@ -383,11 +393,12 @@ impl FrontendReader {
                     msg,
                     memory: None,
                     dropped: true,
+                    full,
                 };
                 if left == 0 {
                     (Some(gone), None)
                 } else {
-                    (None, Some(Large::Dropped { tag, left }))
+                    (None, Some(Large::Dropped { tag, left, full }))
                 }
             }
             Large::Pieces { tag, left } => {
@@ -400,6 +411,7 @@ impl FrontendReader {
                     msg,
                     memory: None,
                     dropped: false,
+                    full: None,
                 };
                 let left = left - here;
                 let rest = (left > 0).then_some(Large::Pieces { tag, left });
@@ -568,7 +580,7 @@ mod tests {
             }
             tx
         });
-        let none = |_, _| Admission::Drop;
+        let none = |_, _| Admission::Drop(None);
         let m = r.read_within(&mut rx, 1024, limit, none).await.unwrap();
         assert_eq!(&m.unwrap().unwrap().msg.payload[..], b"select 42\0");
         let _tx = sender.await.unwrap();
@@ -611,7 +623,7 @@ mod tests {
                         "keep" => {
                             Admission::Keep(budget.reserve(&Budget::new(), size, 4 * MAX).unwrap())
                         }
-                        "drop" => Admission::Drop,
+                        "drop" => Admission::Drop(None),
                         _ => Admission::Pieces,
                     }
                 };
@@ -664,7 +676,7 @@ mod tests {
             let mut r = FrontendReader::new();
             let admit = |_, size| match keep {
                 true => Admission::Keep(budget.reserve(&Budget::new(), size, usize::MAX).unwrap()),
-                false => Admission::Drop,
+                false => Admission::Drop(None),
             };
             let end = r.read_within(&mut data, 1 << 20, None, admit).await;
             assert!(matches!(end, Ok(Err(CodecError::Io(_)))));
@@ -719,7 +731,7 @@ mod tests {
                 }
                 let admit = |_, size| match keep {
                     true => Admission::Keep(budget.reserve(&Budget::new(), size, 1 << 30).unwrap()),
-                    false => Admission::Drop,
+                    false => Admission::Drop(None),
                 };
                 let read = r.read_within(&mut rx, 1 << 26, silence, admit).await;
                 if arrives {
@@ -750,7 +762,7 @@ mod tests {
             let mut r = FrontendReader::new();
             let admit = |_, _| match pieces {
                 true => Admission::Pieces,
-                false => Admission::Drop,
+                false => Admission::Drop(None),
             };
             for (silence, late) in [
                 (10, Late::Silent),

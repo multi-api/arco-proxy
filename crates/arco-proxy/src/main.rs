@@ -67,6 +67,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     log::init(level, Box::new(std::io::stdout()));
+    log_panics();
     let code = start(path);
     log::flush(LOG_FLUSH);
     code
@@ -95,6 +96,21 @@ fn start(path: PathBuf) -> ExitCode {
         }
         Err(Failed) => ExitCode::FAILURE,
     }
+}
+
+/// From here on a panic leaves a line in the log besides what it prints to stderr: where, but not its message, which can
+/// carry data.
+fn log_panics() {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let mut fields = vec![("reason", Value::Str("panic"))];
+        if let Some(at) = panic.location() {
+            fields.push(("file", Value::Str(at.file())));
+            fields.push(("line", Value::U64(at.line().into())));
+        }
+        log::event(Level::Error, "internal", &fields);
+        print(panic);
+    }));
 }
 
 /// The process could not start; the log says why, or stderr.
@@ -340,6 +356,39 @@ async fn all_gone(shared: &Shared<UpstreamConnector>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// What the process logs in these tests.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A panic is in the log with the place it comes from, and its message is not: it may show data of a client.
+    #[test]
+    fn a_panic_is_logged_without_its_message() {
+        let lines = Lines::default();
+        log::init(Level::Info, Box::new(lines.clone()));
+        log_panics();
+        let ended = std::thread::spawn(|| panic!("hunter2")).join();
+        assert!(ended.is_err());
+        assert!(log::flush(Duration::from_secs(5)));
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let found = text.lines().any(|line| {
+            line.contains("\"event\":\"internal\",\"reason\":\"panic\"") && line.contains("main.rs")
+        });
+        assert!(found, "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
 
     #[tokio::test]
     async fn a_panic_is_noticed_and_dropping_stops_the_work() {

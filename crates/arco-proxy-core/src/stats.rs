@@ -407,7 +407,8 @@ pub struct NodeSnapshot {
     pub max_clients: usize,
     /// Accepted sockets that have not finished authentication.
     pub unauthenticated: usize,
-    /// Bytes of client data held now: batches not yet sent and stored prepared statements.
+    /// Bytes of client data reserved now, by all pools: messages longer than 64 KiB, extended-protocol batches until they are
+    /// written, what is kept of them until they are answered, and stored prepared statements.
     pub memory_used: usize,
     /// The setting `memory_limit`, in bytes.
     pub memory_limit: usize,

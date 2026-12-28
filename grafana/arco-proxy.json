@@ -718,7 +718,7 @@
       "id": 13,
       "type": "timeseries",
       "title": "Memory for client data",
-      "description": "Batches not yet sent and stored prepared statements, against memory_limit.",
+      "description": "Bytes that clients have reserved against memory_limit: long messages, batches, what is kept of them until they are answered, and stored prepared statements.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -772,7 +772,7 @@
       "id": 14,
       "type": "timeseries",
       "title": "Refusals per second",
-      "description": "Connections refused, by reason, and batches refused for memory_limit.",
+      "description": "Connections refused, by reason, and messages and batches refused for memory_limit.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -909,6 +909,60 @@
           },
           "expr": "arco_proxy_config_error{instance=~\"$instance\"}",
           "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Memory for client data, by pool",
+      "description": "Bytes that the clients of each pool have reserved against memory_limit. Each pool can have at most half of the limit; beyond that its clients get 53200.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 64
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "arco_proxy_pool_memory_bytes{instance=~\"$instance\",upstream=~\"$upstream\",database=~\"$database\"}",
+          "legendFormat": "{{database}}/{{user}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "arco_proxy_memory_limit{instance=~\"$instance\"} / 2",
+          "legendFormat": "{{instance}} half of memory_limit"
         }
       ]
     }

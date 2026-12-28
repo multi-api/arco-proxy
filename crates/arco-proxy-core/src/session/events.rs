@@ -18,6 +18,7 @@ use super::{
 };
 use crate::config::{Config, ConfigDiff, ConfigError, PoolKey};
 use crate::log::{self, Level, Throttle, Value};
+use crate::memory::Full;
 use crate::server::ServerError;
 use crate::stats::{self, Refusal, TimeoutKind};
 
@@ -51,7 +52,7 @@ pub(super) struct Events {
     login_limited: Throttle<LoginKey>,
     refused: Throttle<Refusal>,
     startup_timeout: Throttle<()>,
-    memory: Throttle<()>,
+    memory: Throttle<(PoolKey, Option<Full>)>,
     connect_failed: Throttle<ConnectKey>,
     wait_timeout: Throttle<PoolKey>,
     server_lost: Throttle<(PoolKey, &'static str)>,
@@ -136,8 +137,11 @@ fn write_startup_timeout(peer: Option<SocketAddr>, count: u64) {
     log::event(Level::Warn, "client_timeout", &fields);
 }
 
-fn write_memory_limit(count: u64) {
-    log::event(Level::Warn, "memory_limit", &[("count", Value::U64(count))]);
+fn write_memory_limit(pool: &PoolKey, full: Option<Full>, count: u64) {
+    let mut fields = pool_fields(pool).to_vec();
+    fields.extend(full.map(|full| ("full", Value::Str(full.name()))));
+    fields.push(("count", Value::U64(count)));
+    log::event(Level::Warn, "memory_limit", &fields);
 }
 
 /// `kind`, the name of a variant of `io::ErrorKind` (written into `buf`), and `errno` if there is one.
@@ -399,10 +403,11 @@ impl Events {
         }
     }
 
-    pub(super) fn memory_limit(&self) {
+    /// A message or batch of a client of `pool` was refused; `full`: what had no room for it.
+    pub(super) fn memory_limit(&self, pool: &stats::Pool, full: Option<Full>) {
         self.node.memory_refusals.inc();
-        if let Some((_, count)) = self.memory.hit(()) {
-            write_memory_limit(count);
+        if let Some((_, count)) = self.memory.hit((pool.key.clone(), full)) {
+            write_memory_limit(&pool.key, full, count);
         }
     }
 
@@ -520,8 +525,10 @@ impl Events {
                 write_accept_failed(cause, count);
             }
         }
-        for (_, count) in self.memory.drain(all) {
-            write_memory_limit(count);
+        for (key, count) in self.memory.drain(all) {
+            if let Some((pool, full)) = key {
+                write_memory_limit(&pool, full, count);
+            }
         }
         for (key, count) in self.wait_timeout.drain(all) {
             if let Some(pool) = key {

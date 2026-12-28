@@ -96,7 +96,7 @@ use zeroize::Zeroizing;
 use crate::admin;
 use crate::cancel::{CancelKey, CancelRegistry};
 use crate::config::{ClientTls, Config, ConfigDiff, ConfigError};
-use crate::memory::{Budget, OUT_OF_MEMORY, Reservation};
+use crate::memory::{Budget, Full, OUT_OF_MEMORY, Reservation};
 use crate::pool::{Checkout, CheckoutError, Connector, DERIVING_FAILED, Pool, Registry};
 use crate::protocol::{
     CodecError, MAX_MESSAGE_LEN, Message, backend_key_data, command_complete, error_response,
@@ -329,7 +329,7 @@ impl<C: Connector> Shared<C> {
     }
 
     /// Reserves `bytes` for the data of a client of `pool`, if they fit in `memory_limit` and in the pool's share of it.
-    fn reserve(&self, pool: &stats::Pool, bytes: usize) -> Option<Reservation> {
+    fn reserve(&self, pool: &stats::Pool, bytes: usize) -> Result<Reservation, Full> {
         let limit = self.config().node.memory_limit;
         self.memory.reserve(&pool.memory, bytes, limit)
     }
@@ -789,12 +789,11 @@ where
                     b'd' | b'c' | b'f' => skipping || idle,
                     _ => skipping,
                 };
-                let memory = if ignored {
-                    None
-                } else {
-                    shared.reserve(&counters, size)
-                };
-                memory.map_or(Admission::Drop, Admission::Keep)
+                if ignored {
+                    return Admission::Drop(None);
+                }
+                let memory = shared.reserve(&counters, size);
+                memory.map_or_else(|full| Admission::Drop(Some(full)), Admission::Keep)
             };
             // Each read has its own clock: time in the pool's queue or waiting for the server is not client silence.
             let read = if self.checkout.is_none() {
@@ -834,7 +833,9 @@ where
             };
             match incoming.msg.tag {
                 b'X' => return Ok(()),
-                b'Q' if idle && incoming.dropped => self.refuse_for_memory(b'Q').await?,
+                b'Q' if idle && incoming.dropped => {
+                    self.refuse_for_memory(b'Q', incoming.full).await?
+                }
                 b'Q' if idle => self.query(incoming).await?,
                 b'P' | b'B' | b'D' | b'E' | b'C' => self.buffer(incoming).await?,
                 b'S' | b'H' | b'Q' => {
@@ -1271,12 +1272,13 @@ where
             mut msg,
             memory,
             dropped,
+            full,
         } = incoming;
         if self.replies.discarding() && msg.tag != b'S' {
             return Ok(());
         }
         if dropped {
-            return self.refuse_for_memory(msg.tag).await;
+            return self.refuse_for_memory(msg.tag, full).await;
         }
         self.batch_bytes += batch_cost(&msg);
         if self.batch_bytes > MAX_BATCH_BYTES {
@@ -1290,13 +1292,14 @@ where
             // What was reserved to read it counts.
             let read = memory.as_ref().map_or(0, Reservation::bytes);
             let large = memory.is_some();
-            let Some(more) = self
-                .shared
-                .reserve(self.pool.counters(), memory_cost(&msg) - read)
-            else {
-                let tag = msg.tag;
-                drop((msg, memory));
-                return self.refuse_for_memory(tag).await;
+            let more = memory_cost(&msg) - read;
+            let more = match self.shared.reserve(self.pool.counters(), more) {
+                Ok(more) => more,
+                Err(full) => {
+                    let tag = msg.tag;
+                    drop((msg, memory));
+                    return self.refuse_for_memory(tag, Some(full)).await;
+                }
             };
             for memory in memory.into_iter().chain([more]) {
                 Reservation::add(&mut self.batch_memory, memory);
@@ -1312,9 +1315,10 @@ where
     /// The message `tag`, or a batch that ends with it, does not fit in `memory_limit`: the batch is dropped and
     /// `ERROR 53200` reported. A simple Query ends with ReadyForQuery, as any failed one, and so does a batch that ended
     /// with Sync; otherwise what follows is skipped up to `Sync`. A held connection is made to fail as well, so that its
-    /// transaction is aborted.
-    async fn refuse_for_memory(&mut self, tag: u8) -> Result<(), SessionError> {
-        self.shared.events.memory_limit();
+    /// transaction is aborted. `full`: what had no room.
+    async fn refuse_for_memory(&mut self, tag: u8, full: Option<Full>) -> Result<(), SessionError> {
+        let events = &self.shared.events;
+        events.memory_limit(self.pool.counters(), full);
         self.batch = Vec::new();
         self.batch_bytes = 0;
         self.batch_memory = None;
@@ -1351,18 +1355,20 @@ where
         let key = &self.shared.statement_key;
         let search_path = self.params.search_path();
         let search_path = search_path.map(|p| key.path(p).into_owned());
-        let mut refused = false;
+        let mut refused = None;
         for msg in std::mem::take(&mut self.batch) {
             match extended::decode(msg, &self.shared.statement_key, search_path.as_deref()) {
                 Ok(mut r) => {
                     if let Some(batch) = &mut memory {
                         let more = r.effect_cost();
                         if more > 0 {
-                            let Some(more) = self.shared.reserve(self.pool.counters(), more) else {
-                                refused = true;
-                                break;
-                            };
-                            batch.absorb(more);
+                            match self.shared.reserve(self.pool.counters(), more) {
+                                Ok(more) => batch.absorb(more),
+                                Err(full) => {
+                                    refused = Some(full);
+                                    break;
+                                }
+                            }
                         }
                         statements.extend(r.take_memory(batch));
                     }
@@ -1375,18 +1381,21 @@ where
                 }
             }
         }
-        if refused {
+        if refused.is_some() {
             drop((reqs, statements, memory));
-            return self.refuse_for_memory(last).await;
+            return self.refuse_for_memory(last, refused).await;
         }
         let mut unanswered = extended::unanswered_cost(&reqs);
         if reqs.len() > LONG_BATCH {
             let cache = self.shared.smallest_cache.load(Ordering::Relaxed);
             let more = extended::repreparing_cost(&reqs, &self.statements, cache);
             unanswered += more.unanswered;
-            let Some(more) = self.shared.reserve(self.pool.counters(), more.all) else {
-                drop((reqs, statements, memory));
-                return self.refuse_for_memory(last).await;
+            let more = match self.shared.reserve(self.pool.counters(), more.all) {
+                Ok(more) => more,
+                Err(full) => {
+                    drop((reqs, statements, memory));
+                    return self.refuse_for_memory(last, Some(full)).await;
+                }
             };
             Reservation::add(&mut memory, more);
         }
@@ -1763,7 +1772,7 @@ where
     async fn copy_in(&mut self) -> Result<(), SessionError> {
         let admit = |tag, _| match tag {
             b'd' => Admission::Pieces,
-            _ => Admission::Drop,
+            _ => Admission::Drop(None),
         };
         loop {
             let silence = self.shared.config().node.idle_in_transaction_timeout;

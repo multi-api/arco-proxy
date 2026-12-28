@@ -456,7 +456,11 @@ async fn memory_limit_refuses_with_53200() {
     let reply = c.exchange(&[big_parse("", 60), sync()]).await;
     assert_eq!(tags(&reply), "1Z");
     env.proxy
-        .expect_log(&["\"event\":\"memory_limit\"", "\"count\":1"])
+        .expect_log(&[
+            "\"event\":\"memory_limit\"",
+            &format!("\"database\":\"{0}\",\"user\":\"{0}\"", env.name),
+            "\"full\":\"pool\",\"count\":1",
+        ])
         .await;
 }
 

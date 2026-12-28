@@ -30,6 +30,7 @@ pub const EVENTS: &[&str] = &[
     "config_loaded",
     "config_rejected",
     "http_refused",
+    "internal",
     "listening",
     "log_dropped",
     "login_failed",

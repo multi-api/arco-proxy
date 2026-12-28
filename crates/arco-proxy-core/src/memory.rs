@@ -7,6 +7,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The text of the `53200` error a client gets when its data does not fit.
 pub(crate) const OUT_OF_MEMORY: &str = "out of memory: the proxy's memory_limit is reached";
 
+/// What had no room for a reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Full {
+    /// The pool's share, half of the limit.
+    Pool,
+    /// The node's budget.
+    Node,
+}
+
+impl Full {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Pool => "pool",
+            Self::Node => "node",
+        }
+    }
+}
+
 /// How many bytes are reserved: on the node, or by the clients of one pool. The limit can change, so each reservation is
 /// given the one in force.
 #[derive(Default)]
@@ -20,16 +38,16 @@ impl Budget {
     }
 
     /// Reserves `bytes` of the node's budget for a client of the pool whose budget is `pool`, until the reservation is
-    /// dropped. `None`, reserving nothing, if the node would pass `limit` or the pool its share, half of it: no pool can
+    /// dropped. An error, reserving nothing, if the node would pass `limit` or the pool its share, half of it: no pool can
     /// take what the others need.
-    pub fn reserve(&self, pool: &Budget, bytes: usize, limit: usize) -> Option<Reservation> {
+    pub fn reserve(&self, pool: &Budget, bytes: usize, limit: usize) -> Result<Reservation, Full> {
         // The pool first: what it is refused is never missing to another, not even for a moment.
-        pool.take(bytes, limit / 2)?;
+        pool.take(bytes, limit / 2).ok_or(Full::Pool)?;
         if self.take(bytes, limit).is_none() {
             give_back(&pool.used, bytes);
-            return None;
+            return Err(Full::Node);
         }
-        Some(Reservation {
+        Ok(Reservation {
             node: self.used.clone(),
             pool: pool.used.clone(),
             bytes,
@@ -114,8 +132,13 @@ mod tests {
         let used = || (node.used(), a.used(), b.used());
         let first = node.reserve(&a, 30, 100).expect("fits");
         let second = node.reserve(&a, 20, 100).expect("fills the share exactly");
-        assert!(node.reserve(&a, 1, 100).is_none(), "beyond the share");
-        assert!(node.reserve(&a, usize::MAX, 100).is_none(), "no overflow");
+        let refused = |r: Result<Reservation, Full>| r.err();
+        assert_eq!(
+            refused(node.reserve(&a, 1, 100)),
+            Some(Full::Pool),
+            "beyond the share"
+        );
+        assert!(node.reserve(&a, usize::MAX, 100).is_err(), "no overflow");
         assert_eq!(used(), (50, 50, 0), "a refusal reserves nothing");
         let third = node
             .reserve(&b, 50, 100)
@@ -124,10 +147,10 @@ mod tests {
         drop(first);
         assert_eq!(used(), (70, 20, 50));
         // Room on the node does not help the pool that has its share, nor room in the share if the node is full.
-        assert!(node.reserve(&b, 1, 100).is_none());
+        assert_eq!(refused(node.reserve(&b, 1, 100)), Some(Full::Pool));
         let full = Budget::new();
         let fourth = node.reserve(&full, 30, 100).expect("fits");
-        assert!(node.reserve(&a, 10, 100).is_none());
+        assert_eq!(refused(node.reserve(&a, 10, 100)), Some(Full::Node));
         assert_eq!(used(), (100, 20, 50), "nor is anything left in the pool's");
         drop((second, third, fourth));
         assert_eq!((used(), full.used()), ((0, 0, 0), 0));
@@ -168,7 +191,7 @@ mod tests {
                                 start.wait();
                                 (0..LIMIT)
                                     .filter_map(|_| {
-                                        let r = node.reserve(pool, 7, LIMIT);
+                                        let r = node.reserve(pool, 7, LIMIT).ok();
                                         assert!(node.used() <= most && pool.used() <= LIMIT / 2);
                                         r
                                     })
