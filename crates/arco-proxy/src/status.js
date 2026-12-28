@@ -22,7 +22,11 @@ function setText(e, text) {
   if (e.textContent !== text) e.textContent = text;
 }
 
-const count = (n) => n.toLocaleString("en-US");
+// One of each for the page: making them anew for every cell is what would take the time.
+const numbers = new Intl.NumberFormat("en-US");
+const collator = new Intl.Collator();
+
+const count = (n) => numbers.format(n);
 const some = (n, one, many) => `${count(n)} ${n === 1 ? one : many}`;
 
 function duration(seconds) {
@@ -79,16 +83,19 @@ function waitText(bound, pool) {
 // Tables.
 
 /**
- * A table whose header buttons sort it. A column: `title`, `value(row)` to sort by, and optionally `text(row)` to show,
+ * A table of at most `limit` rows whose header buttons sort it. A column: `title`, `value(row)` to sort by, and optionally `text(row)` to show,
  * `mark(row)`, a class for the cell, `words`, true if it is not a number, and `short`, true if those never wrap.
  */
 class Table {
-  constructor(table, columns) {
+  constructor(table, limit, columns) {
+    this.limit = limit;
     this.columns = columns;
     this.rows = [];
     this.sorted = null;
     this.descending = false;
     this.body = element("tbody");
+    /** For each row on the page, its element and its cells. */
+    this.drawn = [];
     this.heads = columns.map((column, i) => {
       const button = element("button", "", column.title, element("span", "arrow"));
       button.type = "button";
@@ -128,20 +135,31 @@ class Table {
         const [x, y] = [value(a), value(b)];
         // What there is no value for comes last either way.
         if (x === null || y === null) return (x === null) - (y === null);
-        if (typeof x === "string") return sign * x.localeCompare(y);
+        if (typeof x === "string") return sign * collator.compare(x, y);
         return x === y ? 0 : sign * (x < y ? -1 : 1);
       });
     }
-    this.body.replaceChildren(
-      ...rows.slice(0, MAX_ROWS).map((row) => {
-        const cells = this.columns.map(({ value, text, mark, words, short }) => {
-          const shown = text ? text(row) : words ? value(row) : count(value(row));
-          const className = [words ? "words" : "", short ? "short" : "", (mark && mark(row)) || ""].filter(Boolean).join(" ");
-          return element("td", className, shown);
-        });
-        return element("tr", "", ...cells);
-      }),
-    );
+    rows = rows.slice(0, this.limit);
+    for (const { line } of this.drawn.splice(rows.length)) line.remove();
+    rows.forEach((row, i) => {
+      if (i === this.drawn.length) this.addLine();
+      this.columns.forEach(({ value, text, mark, words, short }, at) => {
+        const shown = text ? text(row) : words ? value(row) : count(value(row));
+        const className = [words ? "words" : "", short ? "short" : "", (mark && mark(row)) || ""].filter(Boolean).join(" ");
+        // With thousands of pools most cells say what they said before. Those are not touched: that is far less work,
+        // and text someone has selected stays so.
+        const cell = this.drawn[i].cells[at];
+        if (cell.shown !== shown) cell.element.textContent = cell.shown = shown;
+        if (cell.className !== className) cell.element.className = cell.className = className;
+      });
+    });
+  }
+
+  addLine() {
+    const cells = this.columns.map(() => ({ element: element("td"), shown: "", className: "" }));
+    const line = element("tr", "", ...cells.map((cell) => cell.element));
+    this.drawn.push({ line, cells });
+    this.body.append(line);
   }
 }
 
@@ -150,7 +168,8 @@ const number = (title, value, more) => ({ title, value, ...more });
 const time = (title, value, more) => ({ title, value, text: (row) => duration(value(row)), ...more });
 const alarm = (value) => (row) => (value(row) > 0 ? "warn" : "");
 
-const poolsTable = new Table(byId("pools"), [
+// All of them: one that is paused or has clients waiting must not be missing without a word.
+const poolsTable = new Table(byId("pools"), Infinity, [
   words("Database", (p) => p.database),
   words("User", (p) => p.user),
   words("Upstream", (p) => p.upstream),
@@ -176,7 +195,7 @@ const stateColumn = words("State", (row) => STATES[row.state] || row.state, {
   mark: (row) => (row.state === "waiting" ? "warn" : ""),
 });
 
-const clientsTable = new Table(byId("clients"), [
+const clientsTable = new Table(byId("clients"), MAX_ROWS, [
   words("Database", (c) => c.database),
   words("User", (c) => c.user),
   words("Address", (c) => c.source, { short: true }),
@@ -187,7 +206,7 @@ const clientsTable = new Table(byId("clients"), [
   number("Process id", (c) => c.pid, { text: (c) => String(c.pid) }),
 ]);
 
-const serversTable = new Table(byId("servers"), [
+const serversTable = new Table(byId("servers"), MAX_ROWS, [
   words("Database", (s) => s.pool.database),
   words("User", (s) => s.pool.user),
   stateColumn,
@@ -298,11 +317,15 @@ function show(status) {
   last = status;
 }
 
-function showStale(why) {
-  const since = lastAt ? `No connection since ${clock(lastAt)}. What is shown below is from then.` : "No connection to the proxy yet.";
-  setText(byId("stale"), `${since} ${why}`);
+function showStale(text) {
+  setText(byId("stale"), text);
   byId("stale").hidden = false;
   document.body.classList.add("stale");
+}
+
+function showDisconnected(why) {
+  const since = lastAt ? `No connection since ${clock(lastAt)}. What is shown below is from then.` : "No connection to the proxy yet.";
+  showStale(`${since} ${why}`);
 }
 
 const REASONS = {
@@ -311,23 +334,34 @@ const REASONS = {
   503: "The proxy is shutting down or has too many connections to this page.",
 };
 
-async function update() {
+/** The status document; null, after saying why, if it could not be had. */
+async function load() {
   try {
     // From the origin: a page address with a password in it cannot be fetched from.
     const response = await fetch(new URL("/status", location.origin), {
       cache: "no-store",
       signal: AbortSignal.timeout(FETCH_LIMIT),
     });
-    if (response.ok) {
-      show(await response.json());
+    if (response.ok) return await response.json();
+    showDisconnected(REASONS[response.status] || `The proxy answered with status ${response.status}.`);
+  } catch {
+    showDisconnected("Trying again every 5 seconds.");
+  }
+  return null;
+}
+
+async function update() {
+  const status = await load();
+  if (status) {
+    try {
+      show(status);
       lastAt = new Date();
       byId("stale").hidden = true;
       document.body.classList.remove("stale");
-    } else {
-      showStale(REASONS[response.status] || `The proxy answered with status ${response.status}.`);
+    } catch (error) {
+      console.error(error);
+      showStale(`The proxy answers, but this page failed to show it: what is below may be old or incomplete. This is a fault of the page. ${error}`);
     }
-  } catch {
-    showStale("Trying again every 5 seconds.");
   }
   setTimeout(update, EVERY);
 }

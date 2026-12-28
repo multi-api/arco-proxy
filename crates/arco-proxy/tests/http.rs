@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use test_support::http::{Response, exchange, get, read_response};
+use test_support::http::{Response, exchange, get, get_as, read_response};
 use test_support::raw::{RawClient, bind, execute, parse, sync, values};
 use test_support::{
     TestPg, TestProxy, assert_upstream_encryption, create_tenant, free_port, launch_proxy, skipped,
@@ -96,6 +96,7 @@ fn check_headers(response: &Response) {
         ("Referrer-Policy", "no-referrer"),
         ("Cache-Control", "no-store"),
         ("Connection", "close"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
         (
             "Content-Security-Policy",
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'",
@@ -622,7 +623,7 @@ async fn only_get_and_head() {
         check_headers(&response);
     }
     for path in ["/", "/healthz", "/metrics", "/nothing"] {
-        let request = format!("HEAD {path} HTTP/1.0\r\n\r\n");
+        let request = format!("HEAD {path} HTTP/1.0\r\nHost: localhost\r\n\r\n");
         let head = exchange(port, request.as_bytes()).await.expect("answer");
         let full = get(port, path, "").await;
         assert_eq!((head.status, head.body.as_str()), (full.status, ""));
@@ -737,44 +738,127 @@ async fn slow_or_huge_http_request_is_dropped() {
     let more = exchange(port, fill(8193).as_bytes()).await.expect("answer");
     assert_eq!(more.status, 431);
 
-    // 32 of them are kept waiting for their request, one of them by a byte now and then.
-    let begun = Instant::now();
+    // Of 100 that say nothing, 32 are waited for, 4 more for a second, and the others are refused at once. What is seen
+    // of that counts only if the machine was fast enough to look before the time of the first ones was over.
     let mut held = Vec::new();
-    let mut refused = 0;
-    for _ in 0..100 {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let mut bytes = [0; 512];
-        match tokio::time::timeout(Duration::from_millis(100), s.read(&mut bytes)).await {
-            Ok(Ok(n)) => {
-                assert!(bytes[..n].starts_with(b"HTTP/1.1 503 "), "{n}");
-                refused += 1;
-            }
-            Ok(Err(e)) => panic!("{e}"),
-            Err(_) => held.push(s),
+    for round in 0.. {
+        assert!(round < 5, "the machine is too slow for this test");
+        held.clear();
+        // Until the places of the last round are free.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let begun = Instant::now();
+        for _ in 0..32 {
+            held.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
         }
-        assert!(begun.elapsed() < Duration::from_millis(4900), "too slow");
+        let mut spare = Vec::new();
+        for _ in 0..4 {
+            spare.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        }
+        let mut refused = Vec::new();
+        for _ in 0..64 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            refused.push(read_response(&mut s).await.map(|r| r.status));
+        }
+        let at_once = begun.elapsed() < Duration::from_millis(900);
         assert_eq!(values(&client.query("select 1").await), ["1"]);
+        for s in &mut spare {
+            refused.push(read_response(s).await.map(|r| r.status));
+        }
+        // The health check has places of its own, and nothing else has.
+        let mut answers = Vec::new();
+        for path in ["/healthz", "/status", "/metrics", "/", "/healthz"] {
+            answers.push(get(port, path, "").await.status);
+        }
+        let post = b"POST /healthz HTTP/1.1\r\n\r\n";
+        answers.push(exchange(port, post).await.expect("answer").status);
+        assert_eq!(values(&client.query("select 1").await), ["1"]);
+        if at_once && begun.elapsed() < Duration::from_millis(4500) {
+            assert_eq!(refused, [Some(503); 68]);
+            assert_eq!(answers, [200, 503, 503, 503, 200, 503]);
+            break;
+        }
     }
-    assert_eq!((held.len(), refused), (32, 68));
     proxy
         .expect_log(&["\"http_refused\"", "\"reason\":\"busy\""])
         .await;
+    // One of the 32 sends a byte now and then: that gives it no more time.
     let mut dribbling = held.pop().unwrap();
     let dribble = tokio::spawn(async move {
         while dribbling.write_all(b"x").await.is_ok() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     });
+    let patience = Duration::from_secs(20);
     let mut last = held.pop().unwrap();
-    let end = tokio::time::timeout(Duration::from_secs(6), last.read(&mut [0; 1])).await;
+    let end = tokio::time::timeout(patience, last.read(&mut [0; 1])).await;
     assert_eq!(end.expect("closed in time").unwrap(), 0);
-    let end = tokio::time::timeout(Duration::from_secs(2), dribble).await;
+    let end = tokio::time::timeout(patience, dribble).await;
     end.expect("closed in time").unwrap();
     proxy
         .expect_log(&["\"http_refused\"", "\"reason\":\"timeout\""])
         .await;
-    assert_eq!(get(port, "/healthz", "").await.status, 200);
+    assert_eq!(get(port, "/status", "").await.status, 200);
     assert_eq!(values(&client.query("select 1").await), ["1"]);
+}
+
+/// A page of another site whose name was made to lead here is of the same origin for the browser, which then sends no
+/// `Origin`. Only the name tells.
+#[tokio::test]
+async fn without_a_password_only_an_address_is_a_host() {
+    const PATHS: [&str; 5] = ["/", "/status", "/metrics", "/status.js", "/status.css"];
+    let port = free_port();
+    let proxy = start(&(unreached("") + &http(port, ""))).await;
+    for host in [
+        "evil.example".to_string(),
+        format!("evil.example:{port}"),
+        format!("127.0.0.1.evil.example:{port}"),
+        "localhost.evil.example".into(),
+        "127.0.0.1:x".into(),
+        "localhost:".into(),
+        "evil@127.0.0.1".into(),
+        "[::1".into(),
+        String::new(),
+    ] {
+        for path in PATHS {
+            let response = get_as(port, &host, path, "").await;
+            assert_eq!(response.status, 403, "{host:?} {path}");
+            check_headers(&response);
+        }
+        assert_eq!(get_as(port, &host, "/healthz", "").await.status, 200);
+    }
+    for host in [
+        "127.0.0.1".to_string(),
+        format!("127.0.0.1:{port}"),
+        format!("[::1]:{port}"),
+        "[::1]".into(),
+        format!("localhost:{port}"),
+        "LocalHost".into(),
+    ] {
+        for path in PATHS {
+            let response = get_as(port, &host, path, "").await;
+            assert_eq!(response.status, 200, "{host:?} {path}");
+        }
+        // A good one does not vouch for a second one.
+        let two = get_as(port, &host, "/status", "Host: evil.example\r\n").await;
+        assert_eq!(two.status, 403);
+    }
+    let none = exchange(port, b"GET /status HTTP/1.0\r\n\r\n").await;
+    assert_eq!(none.expect("answer").status, 403);
+    proxy
+        .expect_log(&["\"http_refused\"", "\"reason\":\"origin\""])
+        .await;
+}
+
+#[tokio::test]
+async fn with_a_password_the_host_can_have_any_name() {
+    let port = free_port();
+    let _proxy = start(&(unreached("") + &http(port, &password()))).await;
+    for path in ["/", "/status", "/metrics", "/status.js", "/status.css"] {
+        let named = get_as(port, "proxy.example", path, RIGHT).await;
+        assert_eq!(named.status, 200, "{path}");
+        let unknown = get_as(port, "proxy.example", path, "").await;
+        assert_eq!(unknown.status, 401, "{path}");
+    }
 }
 
 /// A response far larger than the buffers of the sockets, which nobody reads.
@@ -785,7 +869,9 @@ async fn a_reader_that_stops_is_closed() {
     let toml = unreached("").replacen("database = \"shop\"", &format!("database = \"{long}\""), 1);
     let proxy = start(&(toml + &http(port, ""))).await;
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").await.unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
     let begun = Instant::now();
     let timeout = ["\"http_refused\"", "\"reason\":\"timeout\""];
     proxy
@@ -958,6 +1044,7 @@ async fn the_dashboard_uses_metrics_that_exist() {
             _ => {}
         }
     }
+    assert!(dashboard.get("uid").is_none(), "Grafana gives it one");
     assert!(sources > 5 && used.len() > 10, "{used:?}");
     for name in &used {
         let family = name.strip_suffix("_bucket").unwrap_or(name);

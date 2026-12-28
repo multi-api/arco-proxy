@@ -10,8 +10,8 @@
 mod render;
 
 use std::borrow::Cow;
-use std::io::Write as _;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{self, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +31,11 @@ use zeroize::Zeroizing;
 const USER: &[u8] = b"arco";
 /// Connections served at once.
 const MAX_CONNECTIONS: usize = 32;
+/// Beyond those, so many at once are still read, and answered only if they ask for the health check: a load balancer has
+/// to get through when others hold every place.
+const SPARE_CONNECTIONS: usize = 4;
+/// Longest time for each of these to send the request, and then to read the answer.
+const SPARE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Largest request line and headers together.
 const MAX_HEAD: usize = 8 * 1024;
 /// Longest time to send them.
@@ -44,6 +49,8 @@ const MAX_LINGER_BYTES: u64 = 4 * 1024 * 1024;
 /// One line per window for each reason of `http_refused`.
 const REFUSED_EVERY: Duration = Duration::from_secs(1);
 
+const HEALTH: &[u8] = b"/healthz";
+
 const TEXT: &str = "text/plain; charset=utf-8";
 const HTML: &str = "text/html; charset=utf-8";
 const SCRIPT: &str = "text/javascript; charset=utf-8";
@@ -56,6 +63,7 @@ const HEADERS: &str = "Connection: close\r\n\
     Cache-Control: no-store\r\n\
     Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
     frame-ancestors 'none'\r\n\
+    Cross-Origin-Resource-Policy: same-origin\r\n\
     Referrer-Policy: no-referrer\r\n\
     X-Content-Type-Options: nosniff\r\n";
 
@@ -92,6 +100,7 @@ impl Endpoint {
 /// What is kept between connections.
 struct State {
     places: Arc<Semaphore>,
+    spare: Arc<Semaphore>,
     /// Failed passwords. Its own, so that nothing that happens here can touch the logins of clients.
     limiter: AuthLimiter,
     /// Held by the one snapshot in the making.
@@ -103,6 +112,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             places: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            spare: Arc::new(Semaphore::new(SPARE_CONNECTIONS)),
             limiter: AuthLimiter::new(),
             rendering: Arc::default(),
             refused: Throttle::new(REFUSED_EVERY, usize::MAX),
@@ -143,19 +153,23 @@ async fn run(
             _ = &mut stopped => break,
             Some(_) = connections.join_next() => {}
             accepted = listener.accept() => match accepted {
-                Ok((stream, peer)) => match state.places.clone().try_acquire_owned() {
-                    Ok(place) => {
-                        let (shared, state) = (shared.clone(), state.clone());
+                Ok((stream, peer)) => {
+                    let (shared, state) = (shared.clone(), state.clone());
+                    if let Ok(place) = state.places.clone().try_acquire_owned() {
                         connections.spawn(async move {
                             let _place = place;
                             serve(stream, peer, &shared, &state).await;
                         });
-                    }
-                    Err(_) => {
+                    } else if let Ok(place) = state.spare.clone().try_acquire_owned() {
+                        connections.spawn(async move {
+                            let _place = place;
+                            serve_health(stream, peer, &shared, &state).await;
+                        });
+                    } else {
                         state.refuse("busy", peer);
                         turn_away(stream);
                     }
-                },
+                }
                 // Out of file descriptors and the like: back off instead of spinning.
                 Err(e) => {
                     shared.accept_failed(&e);
@@ -172,7 +186,7 @@ async fn run(
 /// Says that there is no place, if that can be done without waiting, and closes the connection.
 fn turn_away(stream: TcpStream) {
     if let Ok(mut stream) = stream.into_std() {
-        let response = Response::text("503 Service Unavailable", "too many connections\n");
+        let response = Response::busy();
         let _ = stream.write(response.head().as_bytes());
         let _ = stream.write(&response.body);
     }
@@ -202,6 +216,10 @@ impl Response {
             status,
             ..Self::new(TEXT, body.as_bytes())
         }
+    }
+
+    fn busy() -> Self {
+        Self::text("503 Service Unavailable", "too many connections\n")
     }
 
     fn with(self, extra: &'static str) -> Self {
@@ -246,14 +264,8 @@ async fn serve(mut stream: TcpStream, peer: SocketAddr, shared: &Node, state: &S
         },
     };
     drop(head);
-    let written = tokio::time::timeout(WRITE_TIMEOUT, async {
-        stream.write_all(response.head().as_bytes()).await?;
-        if with_body {
-            stream.write_all(&response.body).await?;
-        }
-        stream.shutdown().await
-    });
-    match written.await {
+    let written = send(&mut stream, &response, with_body);
+    match tokio::time::timeout(WRITE_TIMEOUT, written).await {
         Err(_) => state.refuse("timeout", peer),
         Ok(Err(_)) => {}
         Ok(Ok(())) => {
@@ -261,6 +273,48 @@ async fn serve(mut stream: TcpStream, peer: SocketAddr, shared: &Node, state: &S
             linger(stream).await;
         }
     }
+}
+
+/// Serves a connection in one of the spare places: the health check, or a refusal.
+async fn serve_health(mut stream: TcpStream, peer: SocketAddr, shared: &Node, state: &State) {
+    let mut head = Zeroizing::new(vec![0; MAX_HEAD]);
+    let read = tokio::time::timeout(SPARE_TIMEOUT, read_head(&mut stream, &mut head)).await;
+    let request = match &read {
+        Ok(Head::Gone) => return,
+        Ok(Head::Complete(len)) => Request::parse(&head[..*len]),
+        Ok(Head::TooLarge) | Err(_) => None,
+    };
+    let (response, with_body) = match request {
+        Some(request) if request.reads() && request.path == HEALTH => {
+            (health(shared), request.method != b"HEAD")
+        }
+        _ => {
+            state.refuse("busy", peer);
+            (Response::busy(), true)
+        }
+    };
+    let written = send(&mut stream, &response, with_body);
+    let _ = tokio::time::timeout(SPARE_TIMEOUT, written).await;
+}
+
+async fn send(stream: &mut TcpStream, response: &Response, with_body: bool) -> io::Result<()> {
+    stream.write_all(response.head().as_bytes()).await?;
+    if with_body {
+        stream.write_all(&response.body).await?;
+    }
+    stream.shutdown().await
+}
+
+fn health(shared: &Node) -> Response {
+    if shared.shutting_down() {
+        shutting_down()
+    } else {
+        Response::text("200 OK", "ok\n")
+    }
+}
+
+fn shutting_down() -> Response {
+    Response::text("503 Service Unavailable", "shutting down\n")
 }
 
 async fn linger(stream: TcpStream) {
@@ -303,6 +357,7 @@ struct Request<'a> {
     method: &'a [u8],
     /// Without the query.
     path: &'a [u8],
+    hosts: Vec<&'a [u8]>,
     origins: Vec<&'a [u8]>,
     authorization: Option<&'a [u8]>,
 }
@@ -324,6 +379,7 @@ impl<'a> Request<'a> {
         let mut request = Self {
             method,
             path: target.split(|b| *b == b'?').next()?,
+            hosts: Vec::new(),
             origins: Vec::new(),
             authorization: None,
         };
@@ -333,13 +389,19 @@ impl<'a> Request<'a> {
             if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
                 return None;
             }
-            if name.eq_ignore_ascii_case(b"origin") {
+            if name.eq_ignore_ascii_case(b"host") {
+                request.hosts.push(value);
+            } else if name.eq_ignore_ascii_case(b"origin") {
                 request.origins.push(value);
             } else if name.eq_ignore_ascii_case(b"authorization") {
                 request.authorization = Some(value);
             }
         }
         Some(request)
+    }
+
+    fn reads(&self) -> bool {
+        matches!(self.method, b"GET" | b"HEAD")
     }
 }
 
@@ -350,19 +412,18 @@ async fn answer(
     shared: &Node,
     state: &State,
 ) -> Response {
-    if !matches!(request.method, b"GET" | b"HEAD") {
+    if !request.reads() {
         return Response::text("405 Method Not Allowed", "only GET and HEAD\n")
             .with("Allow: GET, HEAD\r\n");
     }
-    if shared.shutting_down() {
-        return Response::text("503 Service Unavailable", "shutting down\n");
+    if request.path == HEALTH {
+        return health(shared);
     }
-    if request.path == b"/healthz" {
-        return Response::text("200 OK", "ok\n");
+    if shared.shutting_down() {
+        return shutting_down();
     }
     if !request.origins.iter().all(|o| is_own_origin(o, local)) {
-        state.refuse("origin", peer);
-        return Response::text("403 Forbidden", "not for other sites\n");
+        return other_site(peer, state);
     }
     let config = shared.config();
     let Some(http) = &config.http else {
@@ -395,6 +456,10 @@ async fn answer(
                     .with("Retry-After: 60\r\n");
             }
         }
+    } else if request.hosts.is_empty() || !request.hosts.iter().all(|h| is_address(h)) {
+        // Anyone can make a name lead here, and for the browser a page under that name is of this very site. With a
+        // password that is of no use: the browser does not send it there.
+        return other_site(peer, state);
     }
     let status_page = http.status_page;
     // Not kept while waiting: it has passwords in it.
@@ -411,6 +476,11 @@ async fn answer(
         }
         _ => Response::text("404 Not Found", "not found\n"),
     }
+}
+
+fn other_site(peer: SocketAddr, state: &State) -> Response {
+    state.refuse("origin", peer);
+    Response::text("403 Forbidden", "not for other sites\n")
 }
 
 impl State {
@@ -445,6 +515,24 @@ fn credentials(header: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         .decode(encoded.trim_ascii())
         .ok()
         .map(Zeroizing::new)
+}
+
+/// Whether the value of a `Host` header is an IP address or `localhost`, with or without a port.
+fn is_address(host: &[u8]) -> bool {
+    let Ok(host) = std::str::from_utf8(host) else {
+        return false;
+    };
+    // An IPv6 address is in brackets, with colons of its own.
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) if !port.ends_with(']') => (name, Some(port)),
+        _ => (host, None),
+    };
+    let bracketed = name.strip_prefix('[').and_then(|n| n.strip_suffix(']'));
+    port.is_none_or(|p| p.parse::<u16>().is_ok())
+        && match bracketed {
+            Some(ip) => ip.parse::<Ipv6Addr>().is_ok(),
+            None => name.eq_ignore_ascii_case("localhost") || name.parse::<Ipv4Addr>().is_ok(),
+        }
 }
 
 /// Whether `origin` is this listener, as the socket has it: what the client calls it does not count. Browsers send none

@@ -57,7 +57,12 @@ pub async fn read_response(stream: &mut TcpStream) -> Option<Response> {
 
 /// `GET path` with the header lines `headers` (each ending in `\r\n`).
 pub async fn get(port: u16, path: &str, headers: &str) -> Response {
-    let request = format!("GET {path} HTTP/1.1\r\nHost: proxy.example\r\n{headers}\r\n");
+    get_as(port, &format!("127.0.0.1:{port}"), path, headers).await
+}
+
+/// [`get`] with `host` in the `Host` header.
+pub async fn get_as(port: u16, host: &str, path: &str, headers: &str) -> Response {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n");
     let response = exchange(port, request.as_bytes()).await;
     response.expect("an answer")
 }

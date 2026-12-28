@@ -308,13 +308,23 @@ status_page = true                           # the default; false leaves /status
   restart. **There is no TLS**: the password and what is shown can be read on the way, so listen on loopback or on a network that
   encrypts, such as Tailscale, and never on a public address.
 - On loopback the password is optional, but every user and program of the machine can then read the names of databases and
-  users and the addresses of clients. If you browse the web on that machine, set one: a site can point its own name at 127.0.0.1.
+  users and the addresses of clients.
+- Pages of other sites, open in a browser that can reach the listener, are kept from reading it in two ways; `/healthz` is exempt
+  from both. A request with an `Origin` that is not the listener's own address gets `403`. And as long as no password is set, so does
+  one whose `Host` is missing or is anything but an IP address or `localhost`, with or without a port: a site can make its own name
+  lead to 127.0.0.1, and then the browser takes the listener for a part of that site and sends no `Origin`. With a password `Host` is
+  not looked at, since a browser does not send the password to such a name. So **a listener reached by a name, through a reverse
+  proxy for example, needs a password**.
 - 10 wrong passwords in a minute from one address (an IPv6 one counts as its /64) get `429` for whatever comes from it, the right
-  password included, until the minute is over. This is apart from the logins of clients and from `/healthz`.
-- Requests with an `Origin` that is not the listener's own address get `403`: pages of other sites cannot read this one.
-- Only `GET` and `HEAD`, one request per connection. At most 32 connections at once (more are closed at once, with `503` if that
-  can still be sent, health checks included), 8 KiB for the request (`431`), 5 seconds to send it and 10 seconds to read the
-  whole response.
+  password included, until the minute is over. This is apart from the logins of clients and from `/healthz`. The address is that
+  of the connection: behind a reverse proxy everyone has the same one, so the wrong guesses of one person lock out all users and a
+  Prometheus that comes through it. Let Prometheus connect directly.
+- Only `GET` and `HEAD`, one request per connection. At most 32 connections at once, 8 KiB for the request (`431`), 5 seconds to
+  send it and 10 seconds to read the whole response. When all 32 are taken, 4 more are given 1 second to ask for `/healthz`, and
+  anything else gets `503`; beyond those, connections are closed at once, with `503` if that can still be sent.
+- A response is made in memory and kept until it is read. As an estimate, `/status` takes 0.7 KB per pool and 0.2 KB per client or
+  server connection, and `/metrics` 3 KB per pool, more with long names. Readers that stall can hold 32 responses for 10 seconds:
+  about 200 MB with 2,000 pools, 20 MB with 200. Only someone who has the password, or is on the machine if there is none, can do that.
 - No response has a password, a key, the text of a statement or a parameter value. While the proxy drains, every path answers `503`.
 
 `scripts/status-page.sh` starts a proxy with a sample configuration and some load, to look at the page.
@@ -415,7 +425,7 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 |---|---|---|
 | `config_loaded` | info | `generation` (1 at the start, one more for each reload), `pools`, `upstreams`; for a reload, the numbers of pools `added`, `removed` and `changed`, and if there are any, the names of the settings in `restart_required` (they keep their old value until a restart) and `new_connections` (only server connections opened from now on have them) |
 | `config_rejected` | error | `reason` (`unreadable`, `no_pools`, `syntax`, `invalid_setting`, `password`, `duplicate_pool`, `unknown_upstream`, `pool_larger_than_upstream`, `zero_limit`, `too_small`, `admin_not_local`, `admin_needs_password`, `http_needs_password`, `internal`: a fault of the proxy, which goes on serving); when there is one, `field` (the setting), `database` and `user` (the pool), `line`, `kind` and `errno`. Never a value |
-| `http_refused` | warn | The HTTP listener refused a request or closed a connection: `reason` (`auth`: a missing or wrong password, so the first visit of a browser as well, or too many wrong ones; `too_large`; `timeout`, for a request not sent or a response not read in time; `busy`: too many connections; `origin`), `count`, `peer`. Requests that are answered have no line |
+| `http_refused` | warn | The HTTP listener refused a request or closed a connection: `reason` (`auth`: a missing or wrong password, so the first visit of a browser as well, or too many wrong ones; `too_large`; `timeout`, for a request not sent or a response not read in time; `busy`: too many connections; `origin`: from a page of another site, or without a password under a name), `count`, `peer`. Requests that are answered have no line |
 | `listening` | info | `listen` |
 | `startup_failed` | error | `reason` (`runtime`, `listen`, `admin_listen`, `http_listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen` and `http_listen`, and for `admin_listen` if it is not a Unix socket |
 | `accept_failed` | error | `kind`, `errno`, `count` |
