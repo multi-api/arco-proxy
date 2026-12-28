@@ -528,6 +528,60 @@ fn a_batch_that_waits_takes_no_more_than_is_counted() {
     assert!(wrong.is_empty(), "not covered: {wrong:?}");
 }
 
+/// As many sessions as [`WAITING`] says, each with 2,000 statements of long names and short texts, send a batch that would
+/// close them all, but fails at its first message.
+#[test]
+#[ignore = "run by a_statement_not_closed_after_all_keeps_one_name"]
+fn closes_taken_back() {
+    const MANY: usize = 2000;
+    let waiting = std::env::var(WAITING)
+        .expect(WAITING)
+        .parse()
+        .expect(WAITING);
+    let name = |i: usize| format!("{i:01000}");
+    let parses = segments(
+        (0..MANY)
+            .map(|i| parse_named(&name(i), "select 1"))
+            .collect(),
+    );
+    let mut closes = vec![message(b'E', vec![0; 5])];
+    closes.extend((0..MANY).map(|i| message(b'C', format!("S{}\0", name(i)).into_bytes())));
+    let closes = segments(closes);
+    let mut sessions = Vec::new();
+    for _ in 0..waiting {
+        let mut t = Transaction::new();
+        t.batch(fuzzing::received(&parses));
+        sessions.push(t);
+    }
+    let grown = growth(|| {
+        for t in &mut sessions {
+            let unanswered = t.unanswered(fuzzing::received(&closes));
+            t.refuse(unanswered);
+        }
+    });
+    println!("\nresult: {grown} {}", MANY * 1000);
+}
+
+/// A name is part of the message it came with. The one of a `Close` that did not happen does not stay, or a client could
+/// hold twice what is counted for its statements, for as long as it likes.
+#[test]
+fn a_statement_not_closed_after_all_keeps_one_name() {
+    if peak().is_none() {
+        return println!("skipped: no /proc/self/status");
+    }
+    const MORE: usize = 8;
+    let run = |waiting: usize| {
+        let waiting = waiting.to_string();
+        alone("closes_taken_back", &[(WAITING, &waiting)])[..]
+            .try_into()
+            .expect("two numbers")
+    };
+    let ([one, names], [all, _]): ([usize; 2], [usize; 2]) = (run(1), run(1 + MORE));
+    let each = all.saturating_sub(one) / MORE;
+    println!("{each} bytes stay of {names} of names");
+    assert!(each < names / 20, "{each} bytes stay");
+}
+
 /// The proxy's records of a small message, and of a statement it keeps, count toward `memory_limit` by an estimate. It
 /// is no smaller than what they take, from the segments they come in to the plan of what is sent.
 #[test]

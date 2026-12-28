@@ -321,10 +321,12 @@ impl ClientStatements {
             && self.bytes + stored_cost(client_name, parse) <= MAX_CLIENT_STATEMENT_BYTES
     }
 
-    pub(crate) fn take(&mut self, client_name: &[u8]) -> Option<Entry> {
-        let entry = self.map.remove(client_name)?;
-        self.bytes -= client_name.len() + entry.1.cost();
-        Some(entry)
+    /// Removes `client_name`. Its entry comes with the name it was stored under, for [`Self::restore`]: that one shares the
+    /// buffer of the text, while `client_name` may keep another.
+    pub(crate) fn take(&mut self, client_name: &[u8]) -> Option<(Bytes, Entry)> {
+        let (name, entry) = self.map.remove_entry(client_name)?;
+        self.bytes -= name.len() + entry.1.cost();
+        Some((name, entry))
     }
 
     pub(crate) fn restore(&mut self, client_name: Bytes, entry: Entry) {
@@ -1225,9 +1227,9 @@ mod tests {
         assert!(c.remove(b"n1"));
         assert!(c.remove(b"n2"));
         assert_eq!(c.bytes(), 2 + body("select 1", &[]).tail.len());
-        let taken = c.take(b"n0").unwrap();
+        let (name, taken) = c.take(b"n0").unwrap();
         assert_eq!(c.bytes(), 0);
-        c.restore("n0".into(), taken);
+        c.restore(name, taken);
         assert_eq!(c.bytes(), 2 + body("select 1", &[]).tail.len());
         c.clear();
         assert_eq!(c.bytes(), 0);

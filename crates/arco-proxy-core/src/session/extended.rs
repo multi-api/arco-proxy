@@ -659,8 +659,8 @@ impl<'a> Planner<'a> {
             } if !name.is_empty() => {
                 let generation = self.client.generation();
                 let undo = match self.client.take(name) {
-                    Some(entry) => vec![Undo::ClientRemoved {
-                        name: name.clone(),
+                    Some((name, entry)) => vec![Undo::ClientRemoved {
+                        name,
                         entry,
                         generation,
                     }],

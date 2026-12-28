@@ -6,7 +6,7 @@ use std::io;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll, Waker};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, ReadBuf};
 
 pub(crate) use super::extended::Replies;
@@ -14,7 +14,7 @@ use super::extended::{self, Plan, Request};
 use super::params::{self, ServerSession, SessionParams};
 use super::statements::{self, ClientStatements, ServerStatements, StatementKey};
 use super::stream::FrontendReader;
-use crate::protocol::{CodecError, MAX_MESSAGE_LEN, Message};
+use crate::protocol::{CodecError, MAX_MESSAGE_LEN, Message, error_response};
 
 pub(crate) fn frontend_messages(bytes: &[u8], max: usize) -> (Vec<Message>, Option<CodecError>) {
     let mut reader = FrontendReader::holding(bytes);
@@ -170,6 +170,18 @@ impl Transaction {
         let mut replies = Replies::default();
         replies.push(self.plan(messages).slots);
         replies
+    }
+
+    /// The server refuses the first message of a batch that waits, so that all of it is taken back.
+    pub(crate) fn refuse(&mut self, mut replies: Replies) {
+        let error = error_response("ERROR", "22012", "division by zero");
+        let error = Message {
+            tag: b'E',
+            payload: error.slice(5..),
+        };
+        let (out, client) = (&mut BytesMut::new(), &mut self.client);
+        let event = replies.on_server(&error, out, client, &mut self.prepared);
+        assert!(event.is_ok() && !replies.awaiting());
     }
 
     /// Plans a batch as the session does, up to where it would be sent. Returns the number of replies awaited.
