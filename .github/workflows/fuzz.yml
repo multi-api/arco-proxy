@@ -1,0 +1,60 @@
+name: Fuzz
+
+# Each parser of untrusted input, fuzzed for ten minutes with the script a developer runs (scripts/fuzz.sh, see
+# fuzz/README.md). What one run finds worth keeping, the corpus, is cached for the next. An input that fails is attached
+# to the run as an artifact, fuzz-<target>.
+#
+# While the repository is private its minutes are counted, so this runs once a week. Once it is public, the line below
+# can take the place of the weekly one, to run every night:
+#     - cron: "23 3 * * *"
+
+on:
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    # Ten minutes of fuzzing, and the image and the build before it.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # scripts/fuzz.sh fails unless this names the files of fuzz/fuzz_targets.
+        target: [client_messages, server_messages, startup, scram_server, scram_client, statement, console, http]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A cache is never overwritten: each run saves one of its own and starts from the newest.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        run: scripts/fuzz.sh "$TARGET" 600
+      # Also after a crash: what was found on the way to it is as good as any.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
