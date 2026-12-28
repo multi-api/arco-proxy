@@ -12,7 +12,6 @@ workspace = true
 bytes = "1"
 tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = "0.26"
-webpki-roots = "1"
 base64 = "0.22"
 hmac = "0.12"
 md-5 = "0.10"

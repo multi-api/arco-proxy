@@ -227,13 +227,18 @@ async fn verify_full_checks_the_host_name() {
 
 #[tokio::test]
 async fn connect_timeout_fires() {
-    let Some(_pg) = test_pg() else {
-        println!("skipped: ARCO_TEST_PG is not set");
-        return;
-    };
+    // A local server that accepts and then never answers the startup packet.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
     let up = Upstream {
-        host: "10.255.255.1".into(),
-        port: 5432,
+        host: "127.0.0.1".into(),
+        port,
         upstream_max: 1,
         tls: UpstreamTls::Disable,
     };

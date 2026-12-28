@@ -274,10 +274,7 @@ async fn negotiate_tls(
     let provider = Arc::new(aws_lc_rs::default_provider());
     let config = match tls {
         UpstreamTls::VerifyFull { extra_ca_pem } => {
-            let mut roots = base_roots().clone();
-            if let Some(pem) = extra_ca_pem {
-                add_extra_roots(&mut roots, pem)?;
-            }
+            let roots = build_roots(extra_ca_pem.as_deref())?;
             ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .map_err(|e| ServerError::Tls(e.to_string()))?
@@ -315,18 +312,32 @@ async fn negotiate_tls(
         .map_err(|e| ServerError::Tls(e.to_string()))
 }
 
-/// Public web roots plus the Amazon RDS bundle, parsed once.
-fn base_roots() -> &'static RootCertStore {
-    static ROOTS: OnceLock<RootCertStore> = OnceLock::new();
-    ROOTS.get_or_init(|| {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let rds: Vec<_> = CertificateDer::pem_slice_iter(RDS_CA_BUNDLE)
-            .filter_map(Result::ok)
-            .collect();
-        roots.add_parsable_certificates(rds);
-        roots
-    })
+/// The embedded Amazon RDS bundle, parsed once. Loading is all or nothing: a certificate that does not parse is an
+/// error, never silently dropped.
+fn rds_roots() -> Result<&'static RootCertStore, ServerError> {
+    static ROOTS: OnceLock<Result<RootCertStore, String>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            for cert in CertificateDer::pem_slice_iter(RDS_CA_BUNDLE) {
+                let cert =
+                    cert.map_err(|_| "embedded RDS CA bundle is not valid PEM".to_string())?;
+                roots.add(cert).map_err(|_| {
+                    "embedded RDS CA bundle has an unusable certificate".to_string()
+                })?;
+            }
+            Ok(roots)
+        })
+        .as_ref()
+        .map_err(|m| ServerError::Tls(m.clone()))
+}
+
+fn build_roots(extra: Option<&[u8]>) -> Result<RootCertStore, ServerError> {
+    let mut roots = rds_roots()?.clone();
+    if let Some(pem) = extra {
+        add_extra_roots(&mut roots, pem)?;
+    }
+    Ok(roots)
 }
 
 fn add_extra_roots(roots: &mut RootCertStore, pem: &[u8]) -> Result<(), ServerError> {
@@ -521,11 +532,13 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
             }
             b'E' => {
                 let (sqlstate, message) = parse_error(&msg.payload);
-                return Err(if authenticated {
-                    ServerError::Fatal { sqlstate }
-                } else {
-                    // Authentication failures carry no password: only the server's code and message.
+                // Only class 28 (invalid authorization) before AuthenticationOk is a credential failure; its
+                // text carries no password, only the server's code and message. Anything else (too many clients,
+                // server starting up, ...) is a state of the server.
+                return Err(if !authenticated && sqlstate.starts_with("28") {
                     ServerError::Auth(format!("{sqlstate}: {message}"))
+                } else {
+                    ServerError::Fatal { sqlstate }
                 });
             }
             b'N' => {}
@@ -594,4 +607,224 @@ fn parse_error(payload: &[u8]) -> (String, String) {
         sqlstate = "XX000".into();
     }
     (sqlstate, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    use tokio::io::{DuplexStream, duplex};
+
+    use crate::Secret;
+    use crate::protocol::error_response;
+
+    fn bundle_len() -> usize {
+        std::str::from_utf8(RDS_CA_BUNDLE)
+            .unwrap()
+            .matches("-----BEGIN CERTIFICATE-----")
+            .count()
+    }
+
+    #[test]
+    fn embedded_bundle_yields_every_certificate() {
+        assert!(bundle_len() >= 114);
+        let roots = build_roots(None).unwrap();
+        assert_eq!(roots.len(), bundle_len());
+    }
+
+    #[test]
+    fn roots_are_the_rds_bundle_plus_the_extra_ca_only() {
+        // Two certificates of the bundle stand in for an extra CA of two certificates.
+        let pem = std::str::from_utf8(RDS_CA_BUNDLE).unwrap();
+        let end = "-----END CERTIFICATE-----";
+        let first_two: String = pem
+            .split_inclusive(end)
+            .take(2)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let roots = build_roots(Some(first_two.as_bytes())).unwrap();
+        assert_eq!(roots.len(), bundle_len() + 2);
+        assert!(build_roots(Some(b"not pem")).is_err());
+    }
+
+    fn pool() -> PoolConfig {
+        PoolConfig {
+            key: PoolKey {
+                database: "d".into(),
+                user: "u".into(),
+            },
+            upstream: "main".into(),
+            upstream_database: "d".into(),
+            password: Secret::new("pw".into()),
+            pool_size: 1,
+        }
+    }
+
+    fn framed(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = BytesMut::new();
+        write_message(&mut out, tag, payload);
+        out.to_vec()
+    }
+
+    fn auth(code: i32, rest: &[u8]) -> Vec<u8> {
+        let mut p = code.to_be_bytes().to_vec();
+        p.extend_from_slice(rest);
+        framed(b'R', &p)
+    }
+
+    /// Runs `authenticate` against a fake server that executes `script`.
+    async fn run<F, Fut>(script: F) -> Result<(), ServerError>
+    where
+        F: FnOnce(DuplexStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (mut client, server) = duplex(64 * 1024);
+        let task = tokio::spawn(script(server));
+        let mut buf = BytesMut::new();
+        let mut out = StartupResult::default();
+        let r = authenticate(&mut client, &mut buf, &pool(), &mut out).await;
+        task.abort();
+        r
+    }
+
+    /// Fake server side of SCRAM up to and including the server-first message.
+    async fn scram_until_client_final(server: &mut DuplexStream) {
+        let mut buf = BytesMut::new();
+        server
+            .write_all(&auth(10, b"SCRAM-SHA-256\0\0"))
+            .await
+            .unwrap();
+        let first = read_message(server, &mut buf).await.unwrap();
+        let data = &first.payload[first.payload.iter().position(|&b| b == 0).unwrap() + 5..];
+        let data = std::str::from_utf8(data).unwrap();
+        let nonce = data.split("r=").nth(1).unwrap();
+        let server_first = format!("r={nonce}srvpart,s={},i=4096", B64.encode(b"salt"));
+        server
+            .write_all(&auth(11, server_first.as_bytes()))
+            .await
+            .unwrap();
+        read_message(server, &mut buf).await.unwrap(); // client-final
+    }
+
+    #[tokio::test]
+    async fn auth_ok_before_scram_final_is_rejected() {
+        let r = run(|mut s| async move {
+            scram_until_client_final(&mut s).await;
+            s.write_all(&auth(0, b"")).await.unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(matches!(r, Err(ServerError::Auth(_))), "got {r:?}");
+    }
+
+    #[tokio::test]
+    async fn auth_ok_after_scram_first_is_rejected() {
+        let r = run(|mut s| async move {
+            s.write_all(&auth(10, b"SCRAM-SHA-256\0\0")).await.unwrap();
+            s.write_all(&auth(0, b"")).await.unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(matches!(r, Err(ServerError::Auth(_))), "got {r:?}");
+    }
+
+    #[tokio::test]
+    async fn cleartext_request_is_refused() {
+        let r = run(|mut s| async move {
+            s.write_all(&auth(3, b"")).await.unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(matches!(r, Err(ServerError::Auth(_))), "got {r:?}");
+    }
+
+    #[tokio::test]
+    async fn out_of_order_auth_message_is_rejected() {
+        // SASLContinue and SASLFinal without a SCRAM exchange, and a second MD5 request.
+        for msg in [auth(11, b"r=x,s=eA==,i=1"), auth(12, b"v=x")] {
+            let r = run(|mut s| async move {
+                s.write_all(&msg).await.unwrap();
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert!(matches!(r, Err(ServerError::Protocol(_))), "got {r:?}");
+        }
+        let r = run(|mut s| async move {
+            s.write_all(&auth(5, &[1, 2, 3, 4])).await.unwrap();
+            s.write_all(&auth(5, &[1, 2, 3, 4])).await.unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(matches!(r, Err(ServerError::Protocol(_))), "got {r:?}");
+    }
+
+    #[tokio::test]
+    async fn unsupported_sasl_mechanism_is_refused() {
+        let r = run(|mut s| async move {
+            s.write_all(&auth(10, b"SCRAM-SHA-256-PLUS\0\0"))
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(matches!(r, Err(ServerError::Auth(_))), "got {r:?}");
+    }
+
+    #[tokio::test]
+    async fn malformed_md5_salt_is_rejected() {
+        for salt in [&[1u8, 2, 3][..], &[1, 2, 3, 4, 5][..], &[][..]] {
+            let msg = auth(5, salt);
+            let r = run(|mut s| async move {
+                s.write_all(&msg).await.unwrap();
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert!(matches!(r, Err(ServerError::Protocol(_))), "got {r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn error_before_auth_ok_is_classified() {
+        // Class 28 (invalid authorization) is a credential failure.
+        let r = run(|mut s| async move {
+            s.write_all(&error_response(
+                "FATAL",
+                "28P01",
+                "password authentication failed",
+            ))
+            .await
+            .unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(matches!(r, Err(ServerError::Auth(_))), "got {r:?}");
+        // Anything else is a state of the server, not of the credentials.
+        for code in ["53300", "57P03"] {
+            let r = run(move |mut s| async move {
+                s.write_all(&error_response("FATAL", code, "busy"))
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert!(
+                matches!(&r, Err(ServerError::Fatal { sqlstate }) if sqlstate == code),
+                "got {r:?}"
+            );
+        }
+        // After AuthenticationOk any error is Fatal, class 28 included.
+        let r = run(|mut s| async move {
+            s.write_all(&auth(0, b"")).await.unwrap();
+            s.write_all(&error_response("FATAL", "28000", "role not permitted"))
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(
+            matches!(&r, Err(ServerError::Fatal { sqlstate }) if sqlstate == "28000"),
+            "got {r:?}"
+        );
+    }
 }
