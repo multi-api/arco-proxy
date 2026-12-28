@@ -34,7 +34,7 @@ client_image="${BENCH_CLIENT_IMAGE:-arco-proxy-dev}"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/arco-bench.XXXXXX")"
 client_container="arco-bench-client-$$"
-trap 'exec 3>&- 2>/dev/null || true; docker rm -f "$client_container" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+trap 'exec 3>&- 2>/dev/null || true; docker rm -f -v "$client_container" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM
 : >"$work/rows"
 

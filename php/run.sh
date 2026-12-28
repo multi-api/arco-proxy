@@ -23,7 +23,7 @@ work="$(mktemp -d)"
 started_pg=0
 
 cleanup() {
-  docker rm -f "$proxy" >/dev/null 2>&1 || true
+  docker rm -f -v "$proxy" >/dev/null 2>&1 || true
   if [ "$started_pg" = 1 ]; then "$root/scripts/test-pg.sh" down || true; fi
   rm -rf "$work"
 }
@@ -45,7 +45,7 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$pg"; then
   "$root/scripts/test-pg.sh" up
   started_pg=1
 fi
-docker rm -f "$proxy" >/dev/null 2>&1 || true
+docker rm -f -v "$proxy" >/dev/null 2>&1 || true
 
 echo "building $image"
 docker build -q -t "$image" --build-arg PHP_VERSION="$version" "$root/php" >/dev/null

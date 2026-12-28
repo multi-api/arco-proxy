@@ -25,7 +25,7 @@ net="${BENCH_NET:-host}"
 if [ -d /dev/shm ]; then dir=/dev/shm/arco-bench-server; else dir="${TMPDIR:-/tmp}/arco-bench-server"; fi
 
 down() {
-  docker rm -f arco-bench-proxy arco-bench-pgbouncer >/dev/null 2>&1 || true
+  docker rm -f -v arco-bench-proxy arco-bench-pgbouncer >/dev/null 2>&1 || true
   rm -rf "$dir"
 }
 

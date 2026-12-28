@@ -10,7 +10,7 @@ img="postgres:${PG_VERSION:-16}-alpine"
 case "${1:-}" in
   up)
     docker network inspect arco-test >/dev/null 2>&1 || docker network create arco-test >/dev/null
-    docker rm -f arco-test-pg arco-test-pg-tls >/dev/null 2>&1 || true
+    docker rm -f -v arco-test-pg arco-test-pg-tls >/dev/null 2>&1 || true
     # POSTGRES_HOST_AUTH_METHOD=md5 lets roles with SCRAM or MD5 verifiers log in with the method their verifier has.
     docker run -d --name arco-test-pg --network arco-test -p 127.0.0.1:55432:5432 \
       -e POSTGRES_PASSWORD=adminpw -e POSTGRES_HOST_AUTH_METHOD=md5 "$img" -c max_connections=60 >/dev/null
@@ -42,7 +42,7 @@ case "${1:-}" in
       [ "$ok" = 1 ] || { echo "$c did not become ready" >&2; exit 1; }
     done ;;
   down)
-    docker rm -f arco-test-pg arco-test-pg-tls >/dev/null 2>&1 || true
+    docker rm -f -v arco-test-pg arco-test-pg-tls >/dev/null 2>&1 || true
     rm -rf "$root/.test-certs" ;;
   *) echo "usage: $0 up|down" >&2; exit 2 ;;
 esac

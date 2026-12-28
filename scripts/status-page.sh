@@ -31,7 +31,7 @@ docker ps --format '{{.Names}}' | grep -qx arco-test-pg || { echo "run scripts/t
 "$root/scripts/dev" cargo build -q -p arco-proxy
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/arco-page.XXXXXX")"
-trap 'docker rm -f arco-page-proxy arco-page-load >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
+trap 'docker rm -f -v arco-page-proxy arco-page-load >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
 trap 'exit 0' INT TERM
 
 long="a_customer_with_a_name_that_is_as_long_as_postgresql_allows_it_"
@@ -70,7 +70,7 @@ TOML
   fi
 } >"$dir/arco-proxy.toml"
 
-docker rm -f arco-page-proxy arco-page-load >/dev/null 2>&1 || true
+docker rm -f -v arco-page-proxy arco-page-load >/dev/null 2>&1 || true
 docker run -d --name arco-page-proxy --network arco-test -p "127.0.0.1:$port:9187" \
   -v "$dir":/config:ro -v arco-proxy-target:/target:ro "${ARCO_RUST_IMAGE:-arco-proxy-dev}" \
   /target/debug/arco-proxy --config /config/arco-proxy.toml >/dev/null
