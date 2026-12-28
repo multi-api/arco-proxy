@@ -98,12 +98,12 @@ docker run -d --name "$proxy" --network arco-test \
   "$dev_image" /target/debug/arco-proxy --config /cfg/arco-proxy.toml >/dev/null
 listening=0
 for _ in $(seq 1 100); do
-  if docker logs "$proxy" 2>&1 | grep -q 'listening on'; then listening=1; break; fi
+  if docker logs "$proxy" 2>/dev/null | grep -q '"event":"listening"'; then listening=1; break; fi
   [ "$(docker inspect -f '{{.State.Running}}' "$proxy")" = true ] || break
   sleep 0.1
 done
 if [ "$listening" != 1 ]; then
-  echo "the proxy did not start (no 'listening on' within 10 s); its log:" >&2
+  echo "the proxy did not start (no 'listening' event within 10 s); its log:" >&2
   docker logs "$proxy" >&2 || true
   exit 1
 fi

@@ -269,6 +269,8 @@ fn undo(records: Vec<Undo>, client: &mut ClientStatements, server: &mut ServerSt
 pub(crate) struct Plan {
     pub(crate) out: Outgoing,
     pub(crate) slots: Vec<Slot>,
+    /// A statement was refused because it does not fit in `memory_limit`.
+    pub(crate) out_of_memory: bool,
 }
 
 impl Plan {
@@ -333,6 +335,7 @@ pub(crate) fn plan(
         shared_portals: HashSet::new(),
         out: Outgoing::new(),
         slots: Vec::with_capacity(reqs.len()),
+        out_of_memory: false,
     };
     for r in reqs {
         p.add(r);
@@ -340,6 +343,7 @@ pub(crate) fn plan(
     Plan {
         out: p.out.finish(),
         slots: p.slots,
+        out_of_memory: p.out_of_memory,
     }
 }
 
@@ -352,6 +356,7 @@ pub(crate) fn refuse_query(sqlstate: &str, message: &str) -> Plan {
     Plan {
         out: out.finish(),
         slots,
+        out_of_memory: false,
     }
 }
 
@@ -372,6 +377,7 @@ pub(crate) fn refuse_batch(sqlstate: &str, message: &str) -> Plan {
     Plan {
         out: out.finish(),
         slots,
+        out_of_memory: false,
     }
 }
 
@@ -411,6 +417,7 @@ struct Planner<'a> {
     shared_portals: HashSet<Vec<u8>>,
     out: Outgoing,
     slots: Vec<Slot>,
+    out_of_memory: bool,
 }
 
 impl Planner<'_> {
@@ -528,6 +535,7 @@ impl Planner<'_> {
                 self.prepare(id, parse, Kind::Server(Expect::Parse), undo);
             }
         } else {
+            self.out_of_memory = true;
             self.fail("53200", OUT_OF_MEMORY);
         }
     }

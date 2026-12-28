@@ -80,7 +80,7 @@ fn expire(failures: &mut VecDeque<Instant>, now: Instant) {
 }
 
 /// IPv6 clients usually own a whole /64, so the source is the /64. IPv4-mapped addresses are IPv4.
-fn source(addr: IpAddr) -> IpAddr {
+pub(super) fn source(addr: IpAddr) -> IpAddr {
     match addr {
         IpAddr::V4(_) => addr,
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

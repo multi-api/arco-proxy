@@ -164,6 +164,57 @@ show a password.
 of its result; a client that takes longer is disconnected. At the default, a client that reads a large result more
 slowly than a few tens of kilobytes per second can be cut. Raise the setting if you have such clients.
 
+## Logs
+
+After the configuration is loaded, the proxy writes one JSON object per line to stdout and nothing else there:
+
+```json
+{"ts":"2026-01-15T10:15:30.123Z","level":"warn","event":"login_failed","database":"app","user":"app","source":"10.0.0.7","reason":"wrong_password","count":1}
+```
+
+Every line starts with `ts` (UTC), `level` and `event`; the event's fields follow. Errors before the logger starts (bad
+arguments, an unreadable or invalid configuration) are plain text on stderr, and the process exits with a failure.
+`ARCO_LOG` sets the level: `error`, `warn`, `info` (default) or `debug`. At `info` nothing is printed per query or per
+connection while there are no errors.
+
+No password, key, statement text or parameter value is logged at any level. Fields are configured names, database and
+user names sent by clients (cut to 63 bytes and escaped), peer addresses, SQLSTATE codes, counts and words fixed in the
+code. The one piece of server text is `message` in `server_connect_failed`, when the server refuses the pool's
+credentials (class 28).
+
+Events that can repeat quickly are rate limited: one line per window, with `count` saying how many occurrences it
+stands for. The window is 1 second, and 10 seconds for failed logins per (database, user, source). Counts held back are
+written when the window ends. A line that sums up held occurrences may have fewer fields (no `peer`). At most 256 login
+keys are told apart at a time; the rest share a line that only has `count`.
+
+A log that is not read never slows a client: past 4096 waiting lines, lines are dropped and counted (`log_dropped`).
+
+| Event | Level | Fields |
+|---|---|---|
+| `config_loaded` | info | `pools`, `upstreams` |
+| `config_rejected` | error | `message` (names settings and pools, never a value) |
+| `listening` | info | `listen` |
+| `startup_failed` | error | `reason` (`runtime`, `listen`, `signal`), `kind` of the I/O error |
+| `accept_failed` | error | `kind`, `count` |
+| `client_connected` | debug | `peer`, `database`, `user` |
+| `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`), `database` and `user` once logged in |
+| `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer` |
+| `client_timeout` | warn; info for `idle_session` | `kind` (`write`, `idle_in_transaction`, `idle_session`, `startup`); `source`, `database` and `user`; for `startup`, `peer` and `count` instead. A client that stops reading while it holds no server connection counts as `idle_session` |
+| `login_failed` | warn | `database`, `user`, `source`, `reason` (`wrong_password`, `unknown_pool`), `count` |
+| `login_limited` | warn | `database`, `user`, `source` (an IPv6 source is its /64), `reason` (`too_many_failures`), `count` |
+| `server_connect_failed` | error | `database`, `user`, `upstream`, `reason` (`io`, `tls`, `tls_unknown_issuer`, `tls_name_mismatch`, `tls_expired`, `tls_not_supported`, `auth`, `auth_rejected`, `protocol`, `server_error`, `timeout`), `count`; `kind` (I/O), `sqlstate`, `message` or `detail` when there is one |
+| `server_lost` | warn | `database`, `user`, `reason` (`connection_failed`, `unexpected_reply`, `statements_changed`, `copy_both`), `count` |
+| `query_wait_timeout` | warn | `database`, `user`, `count` |
+| `memory_limit` | warn | `count` |
+| `pool_added` | info | reserved: not written yet |
+| `pool_changed` | info | reserved: not written yet |
+| `pool_removed` | info | reserved: not written yet |
+| `pool_paused` | info | reserved: not written yet |
+| `pool_resumed` | info | reserved: not written yet |
+| `shutdown_started` | info | `clients`, `unauthenticated` |
+| `shutdown_done` | info | `open` (client sockets still open when the grace time ran out) |
+| `log_dropped` | warn | `count` |
+
 ## Running the tests
 
 Everything runs in Docker; no local Rust or PHP is needed.

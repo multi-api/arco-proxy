@@ -40,6 +40,7 @@
 //! is cancel-safe by construction. A batch is written with `ServerConn::send_or_recv`, which reads the server's
 //! replies while the write is blocked, so a long pipeline cannot deadlock against the server.
 
+mod events;
 mod extended;
 mod limiter;
 pub mod params;
@@ -79,6 +80,7 @@ use crate::protocol::{
     parameter_status, ready_for_query, write_message,
 };
 use crate::server::{Outgoing, ServerConn, ServerError, WritePos};
+use events::Events;
 use extended::{Event, IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Replies, Request};
 use params::{PARAMS_REJECTED, RESET_SESSION, SessionParams, SetStmt};
 use statements::{
@@ -202,6 +204,7 @@ pub struct Shared<C: Connector> {
     clients: Arc<AtomicUsize>,
     /// `memory_limit`: unsynced batches and stored statements of every client.
     memory: Budget,
+    events: Events,
     shutdown: watch::Sender<bool>,
 }
 
@@ -248,6 +251,7 @@ impl<C: Connector> Shared<C> {
             unauthenticated: Arc::default(),
             clients: Arc::default(),
             memory,
+            events: Events::default(),
             shutdown: watch::channel(false).0,
         })
     }
@@ -258,10 +262,14 @@ impl<C: Connector> Shared<C> {
         self.shutdown.send_replace(true);
     }
 
-    /// Counts a socket just accepted against `max_unauthenticated` and starts its `startup_timeout`. `None`: the cap
-    /// is reached and the socket is to be closed at once.
-    pub fn admit(&self) -> Option<Unauthenticated> {
-        let place = Place::take(&self.unauthenticated, self.config.node.max_unauthenticated)?;
+    /// Counts the socket just accepted from `peer` against `max_unauthenticated` and starts its `startup_timeout`.
+    /// `None`: the cap is reached and the socket is to be closed at once.
+    pub fn admit(&self, peer: SocketAddr) -> Option<Unauthenticated> {
+        let max = self.config.node.max_unauthenticated;
+        let Some(place) = Place::take(&self.unauthenticated, max) else {
+            self.events.refused("max_unauthenticated", peer);
+            return None;
+        };
         Some(Unauthenticated {
             _place: place,
             since: Instant::now(),
@@ -281,6 +289,17 @@ impl<C: Connector> Shared<C> {
     /// Bytes of client data reserved against `memory_limit`.
     pub fn memory_used(&self) -> usize {
         self.memory.used()
+    }
+
+    /// Logs the counts that the rate limits of repeated events are holding back: those whose window has ended, or
+    /// `all` of them. To be called about once a second, and with `all` before the process ends.
+    pub fn report_held_events(&self, all: bool) {
+        self.events.report_held(all);
+    }
+
+    /// Logs that accepting a connection failed.
+    pub fn accept_failed(&self, e: &std::io::Error) {
+        self.events.accept_failed(e.kind());
     }
 
     /// Client sockets, authenticated or not. Zero only if there is none: one that logs in between the two reads is
@@ -394,14 +413,6 @@ pub struct Unauthenticated {
     since: Instant,
 }
 
-fn log_upstream(key: &PoolKey, e: &ServerError) {
-    // ServerError never carries a password or query text.
-    eprintln!(
-        "arco-proxy: pool {}/{}: cannot open a server connection: {e}",
-        key.database, key.user
-    );
-}
-
 /// Serves one client connection from the startup packet to the end. `admitted` is from [`Shared::admit`], called when
 /// the socket was accepted.
 pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
@@ -410,14 +421,30 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: Arc<Shared<impl Connector<Conn = ServerConn>>>,
     admitted: Unauthenticated,
 ) -> Result<(), SessionError> {
+    let mut pool = None;
+    let result = session(stream, peer, &shared, admitted, &mut pool).await;
+    shared.events.client_ended(peer, pool.as_ref(), &result);
+    result
+}
+
+/// [`serve_client`] without its last line in the log. Sets `pool` once the client has logged in.
+async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    stream: S,
+    peer: SocketAddr,
+    shared: &Arc<Shared<impl Connector<Conn = ServerConn>>>,
+    admitted: Unauthenticated,
+    pool: &mut Option<PoolKey>,
+) -> Result<(), SessionError> {
     let deadline = admitted.since + shared.config.node.startup_timeout;
-    let login = tokio::time::timeout_at(deadline, startup::login(stream, peer, &shared, admitted))
+    let login = tokio::time::timeout_at(deadline, startup::login(stream, peer, shared, admitted))
         .await
         .map_err(|_| SessionError::StartupTimeout)??;
     let Some(login) = login else {
         return Ok(());
     };
     let place = login.place;
+    *pool = Some(login.pool.key().clone());
+    shared.events.client_connected(peer, login.pool.key());
 
     let startup_params = params::startup_state(&login.params);
     let mut session = Session {
@@ -437,8 +464,10 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         poisoned: false,
         params: SessionParams::new(startup_params.clone().unwrap_or_default()),
         cancel_pid: 0,
+        peer,
     };
     if let Err(message) = startup_params {
+        shared.events.refused("protocol", peer);
         session.farewell("0A000", message).await;
         return Err(SessionError::Refused(message));
     }
@@ -498,6 +527,7 @@ struct Session<S, C: Connector> {
     params: SessionParams,
     /// The client's cancel pid, linked to the held connection (0 before it is issued: never registered).
     cancel_pid: i32,
+    peer: SocketAddr,
 }
 
 /// A batch that was sent and may be sent once more: nothing of it has run yet as far as the replies tell, and none of
@@ -707,12 +737,13 @@ where
                 Ok(true)
             }
             Err(CheckoutError::WaitTimeout) => {
+                self.shared.events.wait_timeout(self.pool.key());
                 self.out
                     .extend_from_slice(&error_response("ERROR", "53300", NO_CONNECTION));
                 Ok(false)
             }
             Err(CheckoutError::Connect(e)) => {
-                log_upstream(self.pool.key(), &e);
+                self.connect_failed(&e);
                 self.farewell("08006", UPSTREAM_UNAVAILABLE).await;
                 Err(SessionError::Server("could not open a server connection"))
             }
@@ -769,15 +800,23 @@ where
     async fn login_checkout_failed(&mut self, e: CheckoutError) -> SessionError {
         match e {
             CheckoutError::WaitTimeout => {
+                self.shared.events.wait_timeout(self.pool.key());
                 self.farewell("53300", NO_CONNECTION).await;
                 SessionError::Server("no server connection available")
             }
             CheckoutError::Connect(e) => {
-                log_upstream(self.pool.key(), &e);
+                self.connect_failed(&e);
                 self.farewell("08006", UPSTREAM_UNAVAILABLE).await;
                 SessionError::Server("could not open a server connection")
             }
         }
+    }
+
+    fn connect_failed(&self, e: &ServerError) {
+        let pool = self.pool.config();
+        self.shared
+            .events
+            .connect_failed(&pool.key, &pool.upstream, e);
     }
 
     /// The replay failed on `conn` (no longer held): always an error. A server that rejected it gets the
@@ -793,6 +832,7 @@ where
         };
         conn.session_mut().mark_dirty();
         put_back(conn).await;
+        self.shared.events.refused("protocol", self.peer);
         let valid = sqlstate.len() == 5 && sqlstate.bytes().all(|c| c.is_ascii_alphanumeric());
         self.farewell(if valid { &sqlstate } else { "XX000" }, PARAMS_REJECTED)
             .await;
@@ -940,6 +980,7 @@ where
     /// Query ends with ReadyForQuery, as any failed one; otherwise what follows is skipped up to `Sync`. A held
     /// connection is made to fail as well, so that its transaction is aborted.
     async fn refuse_for_memory(&mut self, tag: u8) -> Result<(), SessionError> {
+        self.shared.events.memory_limit();
         self.batch = Vec::new();
         self.batch_bytes = 0;
         self.batch_memory = None;
@@ -1015,6 +1056,9 @@ where
             failed_tx,
             &self.shared.memory,
         );
+        if plan.out_of_memory {
+            self.shared.events.memory_limit();
+        }
         plan.tag_executes(&sets);
         if !(fresh && plan.uses_shared() && extended::repeatable(&reqs)) {
             drop(reqs);
@@ -1083,6 +1127,9 @@ where
             false,
             &self.shared.memory,
         );
+        if plan.out_of_memory {
+            self.shared.events.memory_limit();
+        }
         plan.tag_executes(&sets);
         drop(reqs);
         self.send_plan(plan, memory).await
@@ -1294,12 +1341,7 @@ where
 
     /// The server sent a reply the batch does not allow: the connection is out of step and is closed.
     async fn desync(&mut self) -> Result<(), SessionError> {
-        eprintln!(
-            "arco-proxy: pool {}/{}: unexpected server reply in an extended query batch; connection closed",
-            self.pool.key().database,
-            self.pool.key().user
-        );
-        self.server_lost().await
+        self.lose_server("unexpected_reply").await
     }
 
     /// Flushes to the client. If that fails while a connection is held (the server may be mid-reply), the
@@ -1383,6 +1425,7 @@ where
     /// and ReadyForQuery(I) (true: no transaction survives the closed connection). A client that was inside one
     /// has lost it, so it gets `FATAL 0A000` and is closed rather than be told it is idle.
     async fn refuse_copy_both(&mut self, in_transaction: bool) -> Result<(), SessionError> {
+        self.shared.events.server_lost(self.pool.key(), "copy_both");
         self.drop_connection();
         if in_transaction {
             self.farewell("0A000", COPY_BOTH_UNSUPPORTED).await;
@@ -1438,7 +1481,9 @@ where
         };
         let unlinked = self.shared.cancels.unlink(self.cancel_pid);
         if std::mem::take(&mut self.poisoned) {
-            log_poisoned(self.pool.key());
+            self.shared
+                .events
+                .server_lost(self.pool.key(), "statements_changed");
             conn.discard();
         } else if unlinked.settled().await {
             put_back(conn).await;
@@ -1449,6 +1494,12 @@ where
     }
 
     async fn server_lost(&mut self) -> Result<(), SessionError> {
+        self.lose_server("connection_failed").await
+    }
+
+    /// Closes the held connection for `reason`; the client gets FATAL and its session ends.
+    async fn lose_server(&mut self, reason: &'static str) -> Result<(), SessionError> {
+        self.shared.events.server_lost(self.pool.key(), reason);
         self.drop_connection();
         self.farewell("08006", SERVER_LOST).await;
         Err(SessionError::Server("the server connection was lost"))
@@ -1463,7 +1514,9 @@ where
         };
         let unlinked = self.shared.cancels.unlink(self.cancel_pid);
         if std::mem::take(&mut self.poisoned) {
-            log_poisoned(self.pool.key());
+            self.shared
+                .events
+                .server_lost(self.pool.key(), "statements_changed");
             conn.discard();
             return;
         }
@@ -1538,13 +1591,6 @@ async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) {
         }
     }
     conn.release();
-}
-
-fn log_poisoned(key: &PoolKey) {
-    eprintln!(
-        "arco-proxy: pool {}/{}: a server connection's prepared statements changed outside the proxy or went stale; connection closed",
-        key.database, key.user
-    );
 }
 
 /// What a buffered extended-protocol message counts against [`MAX_BATCH_BYTES`]: its size on the wire plus
@@ -1739,7 +1785,7 @@ mod tests {
             server_side,
             "127.0.0.1:1".parse().unwrap(),
             shared.clone(),
-            shared.admit().unwrap(),
+            shared.admit("127.0.0.1:1".parse().unwrap()).unwrap(),
         ));
         tokio::time::timeout(Duration::from_secs(10), async {
             login(&mut c).await;
@@ -1798,7 +1844,9 @@ mod tests {
                     .map(|_| {
                         scope.spawn(|| {
                             start.wait();
-                            (0..CAP).filter_map(|_| shared.admit()).collect::<Vec<_>>()
+                            (0..CAP)
+                                .filter_map(|_| shared.admit("127.0.0.1:1".parse().unwrap()))
+                                .collect::<Vec<_>>()
                         })
                     })
                     .collect();
@@ -1892,7 +1940,7 @@ mod tests {
             server_side,
             "127.0.0.1:1".parse().unwrap(),
             shared.clone(),
-            shared.admit().unwrap(),
+            shared.admit("127.0.0.1:1".parse().unwrap()).unwrap(),
         ));
         login(&mut c).await;
         (c, session)
@@ -2375,7 +2423,7 @@ mod tests {
             server_side,
             "127.0.0.1:1".parse().unwrap(),
             shared.clone(),
-            shared.admit().unwrap(),
+            shared.admit("127.0.0.1:1".parse().unwrap()).unwrap(),
         ));
         login(&mut c).await;
         send(&mut c, b'Q', query).await;
@@ -2389,7 +2437,7 @@ mod tests {
             server_side,
             "127.0.0.1:2".parse().unwrap(),
             shared.clone(),
-            shared.admit().unwrap(),
+            shared.admit("127.0.0.1:1".parse().unwrap()).unwrap(),
         ));
         login(&mut c).await;
         send(&mut c, b'Q', b"SELECT 1\0").await;
@@ -2584,13 +2632,16 @@ mod tests {
         .await;
         let connect = || {
             let (c, server_side) = tokio::io::duplex(64 * 1024);
-            let admitted = shared.admit().unwrap();
+            let admitted = shared.admit("127.0.0.1:1".parse().unwrap()).unwrap();
             let peer = "127.0.0.1:1".parse().unwrap();
             let session = tokio::spawn(serve_client(server_side, peer, shared.clone(), admitted));
             (c, session)
         };
         let ((mut a, a_session), (mut b, b_session)) = (connect(), connect());
-        assert!(shared.admit().is_none(), "the cap is reached");
+        assert!(
+            shared.admit("127.0.0.1:1".parse().unwrap()).is_none(),
+            "the cap is reached"
+        );
         let proof_a = login_until_proof(&mut a).await;
         let proof_b = login_until_proof(&mut b).await;
         assert_eq!((shared.unauthenticated(), shared.clients()), (2, 0));
@@ -2598,7 +2649,10 @@ mod tests {
         send(&mut a, b'p', &proof_a).await;
         while recv(&mut a).await.tag != b'Z' {}
         assert_eq!((shared.unauthenticated(), shared.clients()), (1, 1));
-        assert!(shared.admit().is_some(), "the login made room");
+        assert!(
+            shared.admit("127.0.0.1:1".parse().unwrap()).is_some(),
+            "the login made room"
+        );
 
         send(&mut b, b'p', &proof_b).await;
         assert_eq!(
@@ -2625,7 +2679,7 @@ mod tests {
         let cancel = [0, 0, 0, 16, 0x04, 0xD2, 0x16, 0x2E, 0, 0, 0, 1, 0, 0, 0, 1];
         for (sent, leaves) in [(&[][..], false), (&[0, 0][..], true), (&cancel[..], false)] {
             let (mut c, server_side) = tokio::io::duplex(1024);
-            let admitted = shared.admit().unwrap();
+            let admitted = shared.admit("127.0.0.1:1".parse().unwrap()).unwrap();
             assert_eq!((shared.unauthenticated(), shared.clients()), (1, 0));
             c.write_all(sent).await.unwrap();
             let client = (!leaves).then_some(c);

@@ -6,6 +6,7 @@ pub mod raw;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -146,10 +147,83 @@ impl Drop for TempDir {
 pub struct TestProxy {
     pub port: u16,
     child: Child,
+    stdout: Lines,
+    stderr: Lines,
     _dir: TempDir,
 }
 
+/// The lines of one output of the proxy, collected by a thread of its own for as long as the pipe is open.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Captured>>);
+
+#[derive(Default)]
+struct Captured {
+    lines: Vec<String>,
+    closed: bool,
+}
+
+impl Lines {
+    fn read(pipe: impl std::io::Read + Send + 'static, echo: bool) -> Self {
+        let lines = Self::default();
+        let out = lines.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(pipe).lines() {
+                let Ok(line) = line else { break };
+                if echo {
+                    eprintln!("{line}");
+                }
+                out.lock().lines.push(line);
+            }
+            out.lock().closed = true;
+        });
+        lines
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Captured> {
+        self.0.lock().expect("capture lock")
+    }
+}
+
 impl TestProxy {
+    /// The lines the proxy has printed on stdout (its log) so far.
+    pub fn stdout_lines(&self) -> Vec<String> {
+        self.stdout.lock().lines.clone()
+    }
+
+    /// Waits up to 5 s for a log line that contains every one of `parts`; panics, showing the log, if none comes.
+    pub async fn expect_log(&self, parts: &[&str]) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let lines = self.stdout_lines();
+            if let Some(line) = lines.iter().find(|l| parts.iter().all(|p| l.contains(p))) {
+                return line.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no line with {parts:?} in {lines:#?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The lines the proxy has printed on stderr so far.
+    pub fn stderr_lines(&self) -> Vec<String> {
+        self.stderr.lock().lines.clone()
+    }
+
+    /// Waits up to `limit` for the process to exit and for both outputs to be read to their end.
+    pub async fn wait_exit(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if self.has_exited() && self.stdout.lock().closed && self.stderr.lock().closed {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
     /// Process id of the proxy, to send it signals.
     pub fn pid(&self) -> u32 {
         self.child.id()
@@ -169,10 +243,15 @@ impl Drop for TestProxy {
 }
 
 /// Starts the proxy binary `bin` (pass `env!("CARGO_BIN_EXE_arco-proxy")`) with `toml` as its configuration, on a free
-/// port of 127.0.0.1 (`node.listen` is set here; `toml` must not set it), and waits until the proxy reports that it
-/// listens. Readiness is read from its stderr rather than probed with a connection, so no extra client ever counts
+/// port of 127.0.0.1 (`node.listen` is set here; `toml` must not set it), and waits until the proxy logs the event
+/// `listening`. Readiness is read from its log rather than probed with a connection, so no extra client ever counts
 /// against `max_clients`. Set `ARCO_TEST_PROXY_LOG=1` to see the proxy's output.
 pub async fn spawn_proxy(bin: &Path, toml: &str) -> TestProxy {
+    spawn_proxy_with_env(bin, toml, &[]).await
+}
+
+/// [`spawn_proxy`] with `env` added to the proxy's environment.
+pub async fn spawn_proxy_with_env(bin: &Path, toml: &str, env: &[(&str, &str)]) -> TestProxy {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .expect("pick a free port")
@@ -187,39 +266,39 @@ pub async fn spawn_proxy(bin: &Path, toml: &str) -> TestProxy {
     let config = dir.path().join("arco-proxy.toml");
     std::fs::write(&config, toml).expect("write config");
 
-    let log = std::env::var_os("ARCO_TEST_PROXY_LOG").is_some();
+    let echo = std::env::var_os("ARCO_TEST_PROXY_LOG").is_some();
     let mut child = Command::new(bin)
         .arg("--config")
         .arg(&config)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
-        .stdout(if log { Stdio::inherit() } else { Stdio::null() })
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start the proxy binary");
 
-    // Drains stderr for the life of the process (a full pipe would block the proxy) and reports the listen line.
-    let stderr = child.stderr.take().expect("piped stderr");
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stderr).lines() {
-            let Ok(line) = line else { break };
-            if line.contains("listening on") {
-                let _ = ready_tx.send(());
-            }
-            if log {
-                eprintln!("{line}");
-            }
-        }
-    });
+    // Both pipes are drained for the life of the process: a full one would stall its writer.
+    let stdout = Lines::read(child.stdout.take().expect("piped stdout"), echo);
+    let stderr = Lines::read(child.stderr.take().expect("piped stderr"), echo);
 
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut seen = 0;
     loop {
-        if ready_rx.try_recv().is_ok() {
-            break;
+        {
+            let captured = stdout.lock();
+            if captured.lines[seen..]
+                .iter()
+                .any(|l| l.contains("\"event\":\"listening\""))
+            {
+                break;
+            }
+            seen = captured.lines.len();
         }
         if let Ok(Some(status)) = child.try_wait() {
-            panic!("the proxy exited before listening: {status}");
+            panic!(
+                "the proxy exited before listening: {status}; stderr: {:?}",
+                stderr.lock().lines
+            );
         }
         if Instant::now() > deadline {
             let _ = child.kill();
@@ -230,6 +309,66 @@ pub async fn spawn_proxy(bin: &Path, toml: &str) -> TestProxy {
     TestProxy {
         port,
         child,
+        stdout,
+        stderr,
         _dir: dir,
+    }
+}
+
+/// Strictly parses one log line: a flat JSON object whose values are strings, integers or booleans. Returns the
+/// members in order, strings unescaped and the other values as written; `None` if the line is anything else.
+pub fn parse_log_line(line: &str) -> Option<Vec<(String, String)>> {
+    fn string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+        if chars.next()? != '"' {
+            return None;
+        }
+        let mut s = String::new();
+        loop {
+            match chars.next()? {
+                '"' => return Some(s),
+                '\\' => match chars.next()? {
+                    c @ ('"' | '\\' | '/') => s.push(c),
+                    'n' => s.push('\n'),
+                    'r' => s.push('\r'),
+                    't' => s.push('\t'),
+                    'u' => {
+                        let hex: String = (0..4).map(|_| chars.next()).collect::<Option<_>>()?;
+                        s.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                    }
+                    _ => return None,
+                },
+                c if c < ' ' => return None,
+                c => s.push(c),
+            }
+        }
+    }
+    let mut chars = line.chars().peekable();
+    let mut members = Vec::new();
+    if chars.next()? != '{' {
+        return None;
+    }
+    loop {
+        let key = string(&mut chars)?;
+        if chars.next()? != ':' {
+            return None;
+        }
+        let value = if chars.peek() == Some(&'"') {
+            string(&mut chars)?
+        } else {
+            let mut raw = String::new();
+            while let Some(c) = chars.next_if(|c| !matches!(c, ',' | '}')) {
+                raw.push(c);
+            }
+            if !(raw == "true" || raw == "false" || raw.parse::<i128>().is_ok()) {
+                return None;
+            }
+            raw
+        };
+        members.push((key, value));
+        match chars.next()? {
+            ',' => {}
+            '}' => return chars.next().is_none().then_some(members),
+            _ => return None,
+        }
     }
 }

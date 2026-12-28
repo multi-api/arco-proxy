@@ -20,7 +20,7 @@ use crate::protocol::{Startup, error_response, read_startup, write_message};
 const MAX_AUTH_MESSAGE: usize = 8 * 1024;
 const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
 /// PostgreSQL truncates identifiers to this many bytes; the user name echoed in errors is bounded the same way.
-const MAX_SHOWN_NAME: usize = 63;
+pub(super) const MAX_SHOWN_NAME: usize = 63;
 /// Newest protocol minor version the proxy speaks toward clients (3.2: long cancel keys).
 const NEWEST_MINOR: u32 = 2;
 
@@ -65,7 +65,7 @@ fn auth_request(out: &mut BytesMut, code: i32, data: &[u8]) {
 }
 
 /// The longest prefix of `s` of at most `max` bytes that ends on a character boundary.
-fn truncate(s: &str, max: usize) -> &str {
+pub(super) fn truncate(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }
@@ -137,12 +137,14 @@ where
     // Spares a full proxy the SCRAM work. What enforces the cap is taking the place, once the proof is verified.
     let max_clients = shared.config.node.max_clients;
     if shared.clients() >= max_clients {
+        shared.events.refused("max_clients", peer);
         return too_many_clients(&mut stream).await;
     }
     if let Some(tls) = &shared.config.node.client_tls
         && tls.required
         && !stream.is_tls()
     {
+        shared.events.refused("tls_required", peer);
         return refuse(
             &mut stream,
             "28000",
@@ -202,6 +204,7 @@ where
 
     // Pre-check on recorded failures only: a key at its limit is refused before any SCRAM work.
     let Some(mut attempt) = shared.auth_limiter.begin(peer.ip(), database, user) else {
+        shared.events.login_limited(peer, database, user);
         return refuse(
             &mut stream,
             "53300",
@@ -260,10 +263,16 @@ where
     };
     // The verdict and the limit are decided together, so parallel attempts reveal at most ten verdicts per key.
     let proof_ok = server_final.is_some() && pool.is_some();
+    let why_not = if pool.is_some() {
+        "wrong_password"
+    } else {
+        "unknown_pool"
+    };
     match (attempt.judge(proof_ok), server_final, pool) {
         (Verdict::Accepted, Some(server_final), Some(pool)) => {
             // In this order the socket is never out of both counts.
             let Some(place) = Place::take(&shared.clients, max_clients) else {
+                shared.events.refused("max_clients", peer);
                 return too_many_clients(&mut stream).await;
             };
             drop(admitted);
@@ -280,6 +289,7 @@ where
             }))
         }
         (Verdict::Limited, _, _) => {
+            shared.events.login_limited(peer, database, user);
             refuse(
                 &mut stream,
                 "53300",
@@ -288,7 +298,10 @@ where
             )
             .await
         }
-        _ => refuse(&mut stream, "28P01", &failed, SessionError::AuthFailed).await,
+        _ => {
+            shared.events.login_failed(peer, database, user, why_not);
+            refuse(&mut stream, "28P01", &failed, SessionError::AuthFailed).await
+        }
     }
 }
 

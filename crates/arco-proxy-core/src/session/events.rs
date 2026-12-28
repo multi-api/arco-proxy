@@ -1,0 +1,418 @@
+//! The events of client sessions and their rate limits. Every field is a configured name, a client's database or user
+//! name cut to 63 bytes, a peer address, a SQLSTATE, a count or a word fixed here; the only server text is the message
+//! of a class-28 error at connect.
+
+use std::io::ErrorKind;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use super::limiter;
+use super::startup::{MAX_SHOWN_NAME, truncate};
+use super::{CLIENT_IDLE_TIMEOUT, CLIENT_WRITE_TIMEOUT, IDLE_IN_TRANSACTION_TIMEOUT, SessionError};
+use crate::config::PoolKey;
+use crate::log::{self, Level, Throttle, Value};
+use crate::server::ServerError;
+
+/// One line per window for what a client can repeat at will or an outage repeats for every query.
+const EVERY: Duration = Duration::from_secs(1);
+/// And for failed logins, per (database, user, source).
+const LOGIN_EVERY: Duration = Duration::from_secs(10);
+/// Login keys told apart at once. Their names are the client's to choose: the others share one line.
+const LOGIN_KEYS: usize = 256;
+/// Longest server message logged.
+const MAX_SERVER_TEXT: usize = 512;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LoginKey {
+    database: String,
+    user: String,
+    source: IpAddr,
+    reason: &'static str,
+}
+
+pub(super) struct Events {
+    login_failed: Throttle<LoginKey>,
+    login_limited: Throttle<LoginKey>,
+    refused: Throttle<&'static str>,
+    startup_timeout: Throttle<()>,
+    memory: Throttle<()>,
+    connect_failed: Throttle<(PoolKey, &'static str)>,
+    wait_timeout: Throttle<PoolKey>,
+    server_lost: Throttle<(PoolKey, &'static str)>,
+    accept_failed: Throttle<ErrorKind>,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        // Keys that are reasons or configured pools are few: no cap.
+        const ALL: usize = usize::MAX;
+        Self {
+            login_failed: Throttle::new(LOGIN_EVERY, LOGIN_KEYS),
+            login_limited: Throttle::new(LOGIN_EVERY, LOGIN_KEYS),
+            refused: Throttle::new(EVERY, ALL),
+            startup_timeout: Throttle::new(EVERY, ALL),
+            memory: Throttle::new(EVERY, ALL),
+            connect_failed: Throttle::new(EVERY, ALL),
+            wait_timeout: Throttle::new(EVERY, ALL),
+            server_lost: Throttle::new(EVERY, ALL),
+            accept_failed: Throttle::new(EVERY, ALL),
+        }
+    }
+}
+
+fn login_key(peer: SocketAddr, database: &str, user: &str, reason: &'static str) -> LoginKey {
+    LoginKey {
+        database: truncate(database, MAX_SHOWN_NAME).to_string(),
+        user: truncate(user, MAX_SHOWN_NAME).to_string(),
+        source: limiter::source(peer.ip()),
+        reason,
+    }
+}
+
+/// The fields of a login line: who, unless it stands for the keys beyond the cap, and how many.
+fn login_fields<'a>(
+    key: Option<&'a LoginKey>,
+    source: &'a str,
+    count: u64,
+) -> Vec<(&'static str, Value<'a>)> {
+    let mut fields = Vec::with_capacity(5);
+    if let Some(key) = key {
+        fields.extend([
+            ("database", Value::Str(&key.database)),
+            ("user", Value::Str(&key.user)),
+            ("source", Value::Str(source)),
+            ("reason", Value::Str(key.reason)),
+        ]);
+    }
+    fields.push(("count", Value::U64(count)));
+    fields
+}
+
+fn source_text(key: Option<&LoginKey>) -> String {
+    key.map(|k| k.source.to_string()).unwrap_or_default()
+}
+
+fn write_login_failed((key, count): (Option<LoginKey>, u64)) {
+    let source = source_text(key.as_ref());
+    let fields = login_fields(key.as_ref(), &source, count);
+    log::event(Level::Warn, "login_failed", &fields);
+}
+
+fn write_login_limited((key, count): (Option<LoginKey>, u64)) {
+    let source = source_text(key.as_ref());
+    let fields = login_fields(key.as_ref(), &source, count);
+    log::event(Level::Warn, "login_limited", &fields);
+}
+
+fn write_refused(reason: &str, peer: Option<SocketAddr>, count: u64) {
+    let mut fields = vec![("reason", Value::Str(reason)), ("count", Value::U64(count))];
+    fields.extend(peer.map(|p| ("peer", Value::Addr(p))));
+    log::event(Level::Warn, "client_refused", &fields);
+}
+
+fn write_startup_timeout(peer: Option<SocketAddr>, count: u64) {
+    let mut fields = vec![
+        ("kind", Value::Str("startup")),
+        ("count", Value::U64(count)),
+    ];
+    fields.extend(peer.map(|p| ("peer", Value::Addr(p))));
+    log::event(Level::Warn, "client_timeout", &fields);
+}
+
+fn write_memory_limit(count: u64) {
+    log::event(Level::Warn, "memory_limit", &[("count", Value::U64(count))]);
+}
+
+fn write_accept_failed(kind: ErrorKind, count: u64) {
+    // The name of a variant of `io::ErrorKind`.
+    let kind = format!("{kind:?}");
+    let fields = [("kind", Value::Str(&kind)), ("count", Value::U64(count))];
+    log::event(Level::Error, "accept_failed", &fields);
+}
+
+fn pool_fields(pool: &PoolKey) -> [(&'static str, Value<'_>); 2] {
+    [
+        ("database", Value::Str(&pool.database)),
+        ("user", Value::Str(&pool.user)),
+    ]
+}
+
+fn write_wait_timeout(pool: &PoolKey, count: u64) {
+    let [database, user] = pool_fields(pool);
+    let count = ("count", Value::U64(count));
+    log::event(Level::Warn, "query_wait_timeout", &[database, user, count]);
+}
+
+fn write_server_lost(pool: &PoolKey, reason: &str, count: u64) {
+    let [database, user] = pool_fields(pool);
+    let reason = ("reason", Value::Str(reason));
+    let count = ("count", Value::U64(count));
+    log::event(Level::Warn, "server_lost", &[database, user, reason, count]);
+}
+
+/// Why a server connection could not be opened, as words fixed here.
+fn connect_reason(e: &ServerError) -> &'static str {
+    match e {
+        ServerError::Connect(_) => "io",
+        // The TLS error is text of the library, which may quote the server's certificate: only its kind is kept.
+        ServerError::Tls(m) => {
+            let m = m.to_ascii_lowercase().replace(' ', "");
+            if m.contains("unknownissuer") {
+                "tls_unknown_issuer"
+            } else if m.contains("notvalidforname") {
+                "tls_name_mismatch"
+            } else if m.contains("expired") {
+                "tls_expired"
+            } else if m.contains("doesnotsupporttls") {
+                "tls_not_supported"
+            } else {
+                "tls"
+            }
+        }
+        ServerError::Auth(m) if class_28(m).is_some() => "auth_rejected",
+        ServerError::Auth(_) => "auth",
+        ServerError::Protocol(_) => "protocol",
+        ServerError::Fatal { .. } => "server_error",
+        ServerError::Timeout => "timeout",
+    }
+}
+
+/// The SQLSTATE and the server's message of an [`ServerError::Auth`] that carries the server's refusal.
+fn class_28(text: &str) -> Option<(&str, &str)> {
+    let (sqlstate, message) = text.split_once(": ")?;
+    (sqlstate.len() == 5
+        && sqlstate.starts_with("28")
+        && sqlstate.bytes().all(|b| b.is_ascii_alphanumeric()))
+    .then_some((sqlstate, message))
+}
+
+/// Whether a SQLSTATE a server sent has the shape of one.
+fn is_sqlstate(s: &str) -> bool {
+    s.len() == 5 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+impl Events {
+    pub(super) fn login_failed(
+        &self,
+        peer: SocketAddr,
+        database: &str,
+        user: &str,
+        reason: &'static str,
+    ) {
+        let key = login_key(peer, database, user, reason);
+        if let Some(line) = self.login_failed.hit(key) {
+            write_login_failed(line);
+        }
+    }
+
+    pub(super) fn login_limited(&self, peer: SocketAddr, database: &str, user: &str) {
+        let key = login_key(peer, database, user, "too_many_failures");
+        if let Some(line) = self.login_limited.hit(key) {
+            write_login_limited(line);
+        }
+    }
+
+    pub(super) fn refused(&self, reason: &'static str, peer: SocketAddr) {
+        if let Some((_, count)) = self.refused.hit(reason) {
+            write_refused(reason, Some(peer), count);
+        }
+    }
+
+    pub(super) fn accept_failed(&self, kind: ErrorKind) {
+        if let Some((_, count)) = self.accept_failed.hit(kind) {
+            write_accept_failed(kind, count);
+        }
+    }
+
+    pub(super) fn memory_limit(&self) {
+        if let Some((_, count)) = self.memory.hit(()) {
+            write_memory_limit(count);
+        }
+    }
+
+    pub(super) fn wait_timeout(&self, pool: &PoolKey) {
+        if let Some((_, count)) = self.wait_timeout.hit(pool.clone()) {
+            write_wait_timeout(pool, count);
+        }
+    }
+
+    /// A server connection was closed for `reason` while a client was using it.
+    pub(super) fn server_lost(&self, pool: &PoolKey, reason: &'static str) {
+        if let Some((_, count)) = self.server_lost.hit((pool.clone(), reason)) {
+            write_server_lost(pool, reason, count);
+        }
+    }
+
+    pub(super) fn connect_failed(&self, pool: &PoolKey, upstream: &str, e: &ServerError) {
+        let reason = connect_reason(e);
+        let Some((_, count)) = self.connect_failed.hit((pool.clone(), reason)) else {
+            return;
+        };
+        let [database, user] = pool_fields(pool);
+        let mut fields = vec![
+            database,
+            user,
+            ("upstream", Value::Str(upstream)),
+            ("reason", Value::Str(reason)),
+            ("count", Value::U64(count)),
+        ];
+        let kind;
+        match e {
+            ServerError::Connect(e) => {
+                // The name of a variant of `io::ErrorKind`.
+                kind = format!("{:?}", e.kind());
+                fields.push(("kind", Value::Str(&kind)));
+            }
+            ServerError::Auth(text) => {
+                if let Some((sqlstate, message)) = class_28(text) {
+                    let message = truncate(message, MAX_SERVER_TEXT);
+                    fields.push(("sqlstate", Value::Str(sqlstate)));
+                    fields.push(("message", Value::Str(message)));
+                }
+            }
+            // Fixed text of the proxy.
+            ServerError::Protocol(detail) => fields.push(("detail", Value::Str(detail))),
+            ServerError::Fatal { sqlstate } if is_sqlstate(sqlstate) => {
+                fields.push(("sqlstate", Value::Str(sqlstate)));
+            }
+            ServerError::Fatal { .. } | ServerError::Tls(_) | ServerError::Timeout => {}
+        }
+        log::event(Level::Error, "server_connect_failed", &fields);
+    }
+
+    pub(super) fn client_connected(&self, peer: SocketAddr, pool: &PoolKey) {
+        let [database, user] = pool_fields(pool);
+        let peer = ("peer", Value::Addr(peer));
+        log::event(Level::Debug, "client_connected", &[peer, database, user]);
+    }
+
+    /// The end of a connection, `pool` being known once the client has logged in.
+    pub(super) fn client_ended(
+        &self,
+        peer: SocketAddr,
+        pool: Option<&PoolKey>,
+        result: &Result<(), SessionError>,
+    ) {
+        let timeout = |level, kind| {
+            let source = limiter::source(peer.ip()).to_string();
+            let mut fields = vec![("kind", Value::Str(kind)), ("source", Value::Str(&source))];
+            if let Some(pool) = pool {
+                fields.extend(pool_fields(pool));
+            }
+            log::event(level, "client_timeout", &fields);
+        };
+        let reason = match result {
+            Ok(()) => "closed",
+            Err(SessionError::Client(_)) => "connection_error",
+            Err(SessionError::Protocol(_)) => {
+                self.refused("protocol", peer);
+                "protocol"
+            }
+            Err(SessionError::StartupTimeout) => {
+                if let Some((_, count)) = self.startup_timeout.hit(()) {
+                    write_startup_timeout(Some(peer), count);
+                }
+                "timeout"
+            }
+            Err(SessionError::ClientTimeout(setting)) => {
+                match *setting {
+                    CLIENT_WRITE_TIMEOUT => timeout(Level::Warn, "write"),
+                    IDLE_IN_TRANSACTION_TIMEOUT => timeout(Level::Warn, "idle_in_transaction"),
+                    CLIENT_IDLE_TIMEOUT => timeout(Level::Info, "idle_session"),
+                    // The settings above are all there are.
+                    _ => {}
+                }
+                "timeout"
+            }
+            Err(SessionError::Tls) => "tls_handshake",
+            Err(SessionError::AuthFailed) => "auth_failed",
+            Err(SessionError::Refused(_)) => "refused",
+            Err(SessionError::Server(_)) => "server",
+        };
+        let mut fields = vec![("peer", Value::Addr(peer)), ("reason", Value::Str(reason))];
+        if let Some(pool) = pool {
+            fields.extend(pool_fields(pool));
+        }
+        log::event(Level::Debug, "client_disconnected", &fields);
+    }
+
+    /// Writes the counts the rate limits are holding back: those whose window ended, or `all` of them.
+    pub(super) fn report_held(&self, all: bool) {
+        self.login_failed
+            .drain(all)
+            .into_iter()
+            .for_each(write_login_failed);
+        self.login_limited
+            .drain(all)
+            .into_iter()
+            .for_each(write_login_limited);
+        for (reason, count) in self.refused.drain(all) {
+            write_refused(reason.unwrap_or("other"), None, count);
+        }
+        for (_, count) in self.startup_timeout.drain(all) {
+            write_startup_timeout(None, count);
+        }
+        for (key, count) in self.accept_failed.drain(all) {
+            if let Some(kind) = key {
+                write_accept_failed(kind, count);
+            }
+        }
+        for (_, count) in self.memory.drain(all) {
+            write_memory_limit(count);
+        }
+        for (key, count) in self.wait_timeout.drain(all) {
+            if let Some(pool) = key {
+                write_wait_timeout(&pool, count);
+            }
+        }
+        for (key, count) in self.server_lost.drain(all) {
+            if let Some((pool, reason)) = key {
+                write_server_lost(&pool, reason, count);
+            }
+        }
+        for (key, count) in self.connect_failed.drain(all) {
+            if let Some((pool, reason)) = key {
+                // The cause of each was in the line that opened the window.
+                let [database, user] = pool_fields(&pool);
+                let fields = [
+                    database,
+                    user,
+                    ("reason", Value::Str(reason)),
+                    ("count", Value::U64(count)),
+                ];
+                log::event(Level::Error, "server_connect_failed", &fields);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_failures_are_reduced_to_fixed_words() {
+        let tls = |m: &str| connect_reason(&ServerError::Tls(m.to_string()));
+        assert_eq!(
+            tls("invalid peer certificate: UnknownIssuer"),
+            "tls_unknown_issuer"
+        );
+        assert_eq!(
+            tls("invalid peer certificate: certificate not valid for name \"a\""),
+            "tls_name_mismatch"
+        );
+        assert_eq!(
+            tls("invalid peer certificate: certificate expired"),
+            "tls_expired"
+        );
+        assert_eq!(tls("server does not support TLS"), "tls_not_supported");
+        assert_eq!(tls("something else"), "tls");
+        let refused = "28P01: password authentication failed";
+        assert_eq!(
+            class_28(refused),
+            Some(("28P01", "password authentication failed"))
+        );
+        assert_eq!(class_28("server offers no supported SASL mechanism"), None);
+        assert_eq!(class_28("53300: too many connections"), None);
+    }
+}

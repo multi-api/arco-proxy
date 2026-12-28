@@ -391,6 +391,9 @@ async fn memory_limit_refuses_with_53200() {
     assert_eq!(tags(&c.query("select 1").await), "TDCZ");
     let reply = c.exchange(&[big_parse("", 60), sync()]).await;
     assert_eq!(tags(&reply), "1Z");
+    env.proxy
+        .expect_log(&["\"event\":\"memory_limit\"", "\"count\":1"])
+        .await;
 }
 
 #[tokio::test]

@@ -146,6 +146,9 @@ async fn non_reading_client_is_cut(env: Env, sql: &str, expected: u8) {
     );
     assert_ne!(first, other, "a connection with an unread reply was reused");
     env.until_no_backend(&format!("pid = {first}")).await;
+    env.proxy
+        .expect_log(&["\"client_timeout\"", "\"kind\":\"write\""])
+        .await;
 
     let thawed = frozen.freeze(Duration::ZERO).await;
     assert!(thawed.closed, "the client's socket is closed");
