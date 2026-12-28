@@ -698,3 +698,31 @@ async fn set_committed_through_extended_commit_is_tracked() {
     assert_eq!(first(&y, "show lock_timeout").await, "0");
     assert_eq!(show(&mut x, "lock_timeout").await, "4343ms");
 }
+
+/// PostgreSQL reports that a parameter changed, whatever changed it: `set_config()` leaves nothing of it for the next
+/// client.
+#[tokio::test]
+async fn a_reported_parameter_set_by_a_function_reaches_nobody_else() {
+    let Some(env) = setup("setconfig").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    let call = "select set_config('datestyle', 'German, DMY', false)";
+    let by_protocol = [
+        parse("", call, &[]),
+        bind("", "", &[]),
+        execute("", 0),
+        sync(),
+    ];
+    let in_block = format!("begin; {call}; commit");
+    for how in ["query", "protocol", "transaction"] {
+        let reply = match how {
+            "query" => a.query(call).await,
+            "protocol" => a.exchange(&by_protocol).await,
+            _ => a.query(&in_block).await,
+        };
+        assert!(tags(&reply).ends_with("SZ"), "{how}: {}", tags(&reply));
+        assert_eq!(show(&mut b, "datestyle").await, "ISO, MDY", "{how}");
+        a.query("select 1").await;
+    }
+}

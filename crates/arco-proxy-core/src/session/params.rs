@@ -24,6 +24,10 @@
 //! dropped when it rolls back. After a `ROLLBACK` in a block that had a savepoint the proxy cannot tell which changes
 //! survived: the held changes are dropped and the connection is marked dirty.
 //!
+//! What a function changed (`set_config()`) has no `SET` tag. If PostgreSQL reports the parameter, it tells of the
+//! change all the same: a reported value that differs at the end of a transaction from the one before it, without a
+//! tracked statement of that name, marks the connection dirty.
+//!
 //! # What the client is told
 //!
 //! Client libraries base their quoting and decoding on the reported parameters (`standard_conforming_strings`,
@@ -41,7 +45,7 @@
 //!
 //! Nothing here logs or formats statement text or values: `Debug` shows names at most.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -509,6 +513,43 @@ pub(crate) struct SessionParams {
     portals: HashMap<Vec<u8>, Option<SetStmt>>,
     /// The last value the client was told for each reported parameter.
     told: BTreeMap<String, String>,
+    /// The reported parameters that changed in the current transaction, each with its value before.
+    changed: BTreeMap<String, Option<String>>,
+    /// The parameters that the statements committed in the current transaction set or reset.
+    tracked: Tracked,
+}
+
+#[derive(Default)]
+enum Tracked {
+    #[default]
+    None,
+    Names(BTreeSet<String>),
+    /// By `RESET ALL` or `DISCARD ALL`.
+    All,
+}
+
+impl Tracked {
+    fn add(&mut self, s: &SetStmt) {
+        match (s, self) {
+            (SetStmt::ResetAll, this) => *this = Self::All,
+            (_, Self::All) => {}
+            (SetStmt::Set { name, .. } | SetStmt::Reset { name }, Self::Names(names)) => {
+                names.insert(name.clone());
+            }
+            (SetStmt::Set { name, .. } | SetStmt::Reset { name }, this) => {
+                *this = Self::Names(BTreeSet::from([name.clone()]));
+            }
+            (SetStmt::Local | SetStmt::Unreadable, _) => {}
+        }
+    }
+
+    fn has(&self, reported: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::Names(names) => names.contains(&reported.to_ascii_lowercase()),
+            Self::All => true,
+        }
+    }
 }
 
 impl SessionParams {
@@ -523,6 +564,8 @@ impl SessionParams {
             unnamed: None,
             portals: HashMap::new(),
             told: BTreeMap::new(),
+            changed: BTreeMap::new(),
+            tracked: Tracked::None,
         }
     }
 
@@ -550,7 +593,8 @@ impl SessionParams {
         match pair {
             Some((name, value)) if self.told.get(name).map(String::as_str) == Some(value) => {}
             Some((name, value)) => {
-                self.told.insert(name.to_string(), value.to_string());
+                let before = self.told.insert(name.to_string(), value.to_string());
+                self.changed.entry(name.to_string()).or_insert(before);
                 out.extend_from_slice(&parameter_status(name, value));
             }
             // Not readable as text: passed on as it came.
@@ -679,6 +723,21 @@ impl SessionParams {
         self.failed = false;
         self.savepoint = false;
         self.portals.clear();
+        self.changed.clear();
+        self.tracked = Tracked::None;
+    }
+
+    /// The transaction ended. Whether a reported parameter keeps a value from it that no tracked statement set. The role
+    /// of the server is nothing a client changes.
+    fn left_changed(&mut self) -> bool {
+        let tracked = std::mem::take(&mut self.tracked);
+        std::mem::take(&mut self.changed)
+            .iter()
+            .any(|(name, before)| {
+                self.told.get(name) != before.as_ref()
+                    && name != "in_hot_standby"
+                    && !tracked.has(name)
+            })
     }
 
     /// `stmt`: what the statement that a CommandComplete `SET`/`RESET` answers does (`None` if unknown).
@@ -709,6 +768,7 @@ impl SessionParams {
                 b"DISCARD ALL" => {
                     self.held.clear();
                     self.client = self.startup.clone();
+                    self.tracked = Tracked::All;
                     server.clear();
                 }
                 _ => {}
@@ -721,6 +781,9 @@ impl SessionParams {
                         self.held.clear();
                     } else {
                         self.commit(server);
+                    }
+                    if self.left_changed() {
+                        server.mark_dirty();
                     }
                     self.savepoint = false;
                     self.portals.clear();
@@ -736,6 +799,7 @@ impl SessionParams {
             let mut next = self.client.clone();
             next.apply_over(&s, &self.startup);
             if next.within_limits() {
+                self.tracked.add(&s);
                 self.client = next;
                 server.state.apply(&s);
             } else {
@@ -1301,6 +1365,61 @@ mod tests {
         for m in replies {
             p.on_query_reply(m, server);
         }
+    }
+
+    /// Only what stays changed after a transaction and was not tracked costs a reset.
+    #[test]
+    fn a_reported_change_nobody_tracked_marks_the_connection() {
+        let status = |value: &str| Message {
+            tag: b'S',
+            payload: format!("TimeZone\0{value}\0").into_bytes().into(),
+        };
+        let mut p = SessionParams::new(ParamState::default());
+        p.told_at_login(&pairs(&[("TimeZone", "UTC")]));
+        let mut srv = ServerSession::default();
+        let mut step = |sql: &str, replies: &[Message]| {
+            p.start_query(sql.as_bytes());
+            for m in replies {
+                p.on_query_reply(m, &mut srv);
+                if m.tag == b'S' {
+                    p.relay_status(m, &mut BytesMut::new());
+                }
+            }
+            let dirty = srv.is_dirty();
+            srv.dirty = false;
+            dirty
+        };
+        let (idle, open) = (rfq(b'I'), rfq(b'T'));
+        // Tracked, whichever name the statement gives it.
+        for (sql, tag, value) in [
+            ("set timezone = 'Asia/Tokyo'", "SET", "Asia/Tokyo"),
+            ("set time zone 'Europe/Rome'", "SET", "Europe/Rome"),
+            ("reset timezone", "RESET", "UTC"),
+            ("set TimeZone to 'Asia/Tokyo'", "SET", "Asia/Tokyo"),
+            ("reset all", "RESET", "UTC"),
+            ("set TimeZone to 'Asia/Tokyo'", "SET", "Asia/Tokyo"),
+            ("discard all", "DISCARD ALL", "UTC"),
+        ] {
+            assert!(!step(sql, &[cc(tag), status(value), idle.clone()]), "{sql}");
+        }
+        // Undone by the end of the transaction.
+        assert!(!step("begin", &[cc("BEGIN"), open.clone()]));
+        let local = [cc("SET"), status("Asia/Tokyo"), open.clone()];
+        assert!(!step("set local timezone = 'Asia/Tokyo'", &local));
+        assert!(!step(
+            "commit",
+            &[cc("COMMIT"), status("UTC"), idle.clone()]
+        ));
+        // By a function, at once and in a block.
+        let call = "select set_config('timezone', 'Asia/Tokyo', false)";
+        assert!(step(
+            call,
+            &[cc("SELECT 1"), status("Asia/Tokyo"), idle.clone()]
+        ));
+        assert!(!step("begin", &[cc("BEGIN"), open.clone()]));
+        assert!(!step(call, &[cc("SELECT 1"), status("UTC"), open]));
+        assert!(step("commit", &[cc("COMMIT"), idle.clone()]));
+        assert!(!step("select 1", &[cc("SELECT 1"), idle]));
     }
 
     #[test]

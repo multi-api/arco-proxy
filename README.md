@@ -100,8 +100,11 @@ and 18.
   dollar quote or non-ASCII text in it) runs, but the server connection is reset after that transaction, so the
   client loses the setting after it. The same happens after a `ROLLBACK` in a transaction that used savepoints and
   changed settings.
-- **`set_config()`, and settings changed inside functions, are not detected.** A value set that way can stay on the
-  server connection and be seen by the next client of the same pool (never by another pool).
+- **`set_config()`, and settings changed inside functions, are detected only for the parameters PostgreSQL reports to
+  clients** (`TimeZone`, `DateStyle`, `client_encoding`, `application_name` and a few more; `search_path` from PostgreSQL
+  18). The server connection is then reset after that transaction, so the client loses the setting after it and nobody
+  else gets it. Any other value set that way can stay on the server connection and be seen by the next client of the
+  same pool (never by another pool).
 - **Failed logins are limited** to 10 wrong passwords per minute per (source address, database, user). A login with
   the right password never uses up that budget, but while a (source address, database, user) is at its limit, every
   login for it is refused with `53300`, including one with the right password. So a single stale deployment that
