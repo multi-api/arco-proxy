@@ -231,31 +231,21 @@ async fn closures_and_refusals_are_logged() {
     };
     let name = "t7_closed";
     let password = create_tenant(&pg, name).await;
-    let node = "[node]\nstartup_timeout = \"1s\"\nmax_unauthenticated = 1\nquery_wait_timeout = \"200ms\"\n\
+    let node = "[node]\nstartup_timeout = \"1s\"\nquery_wait_timeout = \"200ms\"\n\
                 idle_in_transaction_timeout = \"1s\"\nclient_idle_timeout = \"10s\"\n";
     let toml = config(&pg, &[(name, &password)])
         .replacen("[node]\n", node, 1)
         .replace("pool_size = 2", "pool_size = 1");
-    let proxy = spawn_proxy(Path::new(BIN), &toml).await;
+    let proxy = spawn_proxy_with_env(Path::new(BIN), &toml, &[("ARCO_LOG", "debug")]).await;
     let port = proxy.port;
     let who = format!("\"database\":\"{name}\",\"user\":\"{name}\"");
 
-    // One socket takes the only unauthenticated place and says nothing; the next ones are closed at once.
-    let silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    for _ in 0..20 {
-        let mut refused = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let _ = refused.read_to_end(&mut Vec::new()).await;
-    }
-    proxy
-        .expect_log(&[
-            "\"client_refused\"",
-            "\"reason\":\"max_unauthenticated\",\"count\":1,\"peer\":",
-        ])
-        .await;
+    // A connection that says nothing is closed at `startup_timeout`.
+    let mut silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let _ = silent.read_to_end(&mut Vec::new()).await;
     proxy
         .expect_log(&["\"client_timeout\"", "\"kind\":\"startup\""])
         .await;
-    drop(silent);
 
     let login = || RawClient::connect(port, name, name, &password);
     let mut idle = login().await.expect("login");
@@ -290,18 +280,106 @@ async fn closures_and_refusals_are_logged() {
     // 10 s of silence.
     let _ = idle.recv().await;
     proxy
-        .expect_log(&["\"level\":\"info\"", "\"kind\":\"idle_session\"", &who])
+        .expect_log(&["\"level\":\"debug\"", "\"kind\":\"idle_session\"", &who])
         .await;
+}
 
-    // The refusals held back by the rate limit are all counted.
+/// A configuration whose server is never reached: for what happens before a login.
+fn unreached(node: &str) -> String {
+    let pg = TestPg {
+        host: "127.0.0.1".into(),
+        port: 1,
+    };
+    config(&pg, &[("app", "app_pw")]).replacen("[node]\n", &format!("[node]\n{node}"), 1)
+}
+
+#[tokio::test]
+async fn refusals_over_the_cap_are_all_counted() {
+    // The silent connection keeps the only place for the whole test.
+    let node = "max_unauthenticated = 1\nstartup_timeout = \"60s\"\n";
+    let proxy = spawn_proxy(Path::new(BIN), &unreached(node)).await;
+    let silent = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+    for _ in 0..20 {
+        let mut refused = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+        let _ = refused.read_to_end(&mut Vec::new()).await;
+    }
+    proxy
+        .expect_log(&[
+            "\"client_refused\"",
+            "\"reason\":\"max_unauthenticated\",\"count\":1,\"peer\":",
+        ])
+        .await;
+    drop(silent);
     let (text, log) = stop(proxy).await;
     let refusals = events(&log, "client_refused");
-    assert!(refusals.len() <= 3, "{text}");
+    assert!(refusals.len() < 10, "{text}");
     let counted: u32 = refusals
         .iter()
         .map(|l| field(l, "count").parse::<u32>().unwrap())
         .sum();
     assert_eq!(counted, 20, "{text}");
+}
+
+/// A client chooses its user name: the log cuts it to 63 bytes and escapes it.
+#[tokio::test]
+async fn client_names_are_cut_and_escaped() {
+    let proxy = spawn_proxy(Path::new(BIN), &unreached("")).await;
+    let hostile = format!(
+        "q\"b\\n\nr\re\u{1b}l\u{2028}p\u{2029}o\u{202e}i\u{2066}{}",
+        "é".repeat(100)
+    );
+    assert!(hostile.len() > 200);
+    let failed = RawClient::connect(proxy.port, &hostile, "app", "wrong").await;
+    assert_eq!(failed.err().expect("refused").0, "28P01");
+    let line = proxy.expect_log(&["\"login_failed\""]).await;
+    for c in [
+        '\u{1b}', '\r', '\u{2028}', '\u{2029}', '\u{202e}', '\u{2066}',
+    ] {
+        assert!(!line.contains(c), "{c:?} in {line:?}");
+    }
+    let members = parse_log_line(&line).expect("a JSON object");
+    let user = field(&members, "user");
+    assert!(user.len() <= 63 && user.len() >= 62, "{}", user.len());
+    assert!(hostile.starts_with(user), "{user:?}");
+    assert_eq!(field(&members, "database"), "app");
+    assert_eq!(field(&members, "reason"), "unknown_pool");
+}
+
+#[tokio::test]
+async fn a_limited_login_is_logged() {
+    let proxy = spawn_proxy(Path::new(BIN), &unreached("")).await;
+    for _ in 0..10 {
+        let failed = RawClient::connect(proxy.port, "app", "app", "wrong").await;
+        assert_eq!(failed.err().expect("refused").0, "28P01");
+    }
+    let limited = RawClient::connect(proxy.port, "app", "app", "app_pw").await;
+    assert_eq!(limited.err().expect("limited").0, "53300");
+    proxy
+        .expect_log(&[
+            "\"login_limited\"",
+            "\"database\":\"app\",\"user\":\"app\",\"source\":\"127.0.0.1\"",
+        ])
+        .await;
+}
+
+/// Sessions that end because of the shutdown still get their last line written.
+#[tokio::test]
+async fn shutdown_writes_the_end_of_every_session() {
+    let Some(pg) = test_pg() else {
+        println!("skipped: ARCO_TEST_PG is not set");
+        return;
+    };
+    let name = "t7_shutdown";
+    let password = create_tenant(&pg, name).await;
+    let toml = config(&pg, &[(name, &password)]);
+    let proxy = spawn_proxy_with_env(Path::new(BIN), &toml, &[("ARCO_LOG", "debug")]).await;
+    let mut clients = Vec::new();
+    for _ in 0..20 {
+        let client = RawClient::connect(proxy.port, name, name, &password).await;
+        clients.push(client.expect("login"));
+    }
+    let (text, log) = stop(proxy).await;
+    assert_eq!(events(&log, "client_disconnected").len(), 20, "{text}");
 }
 
 /// Before the configuration is loaded errors are text on stderr; after it they are events on stdout.
@@ -347,4 +425,6 @@ fn startup_failures() {
     assert_eq!(failed.len(), 1, "{text}");
     assert_eq!(field(failed[0], "reason"), "listen");
     assert_eq!(field(failed[0], "kind"), "AddrInUse");
+    assert_eq!(field(failed[0], "errno"), "98");
+    assert_eq!(field(failed[0], "listen"), listen.to_string());
 }

@@ -2,7 +2,7 @@
 //! name cut to 63 bytes, a peer address, a SQLSTATE, a count or a word fixed here; the only server text is the message
 //! of a class-28 error at connect.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -12,6 +12,9 @@ use super::{CLIENT_IDLE_TIMEOUT, CLIENT_WRITE_TIMEOUT, IDLE_IN_TRANSACTION_TIMEO
 use crate::config::PoolKey;
 use crate::log::{self, Level, Throttle, Value};
 use crate::server::ServerError;
+
+/// What tells I/O errors apart: the kind, and the operating system's number for those that have no kind of their own.
+type Cause = (ErrorKind, Option<i32>);
 
 /// One line per window for what a client can repeat at will or an outage repeats for every query.
 const EVERY: Duration = Duration::from_secs(1);
@@ -39,7 +42,7 @@ pub(super) struct Events {
     connect_failed: Throttle<(PoolKey, &'static str)>,
     wait_timeout: Throttle<PoolKey>,
     server_lost: Throttle<(PoolKey, &'static str)>,
-    accept_failed: Throttle<ErrorKind>,
+    accept_failed: Throttle<Cause>,
 }
 
 impl Default for Events {
@@ -123,10 +126,26 @@ fn write_memory_limit(count: u64) {
     log::event(Level::Warn, "memory_limit", &[("count", Value::U64(count))]);
 }
 
-fn write_accept_failed(kind: ErrorKind, count: u64) {
-    // The name of a variant of `io::ErrorKind`.
-    let kind = format!("{kind:?}");
-    let fields = [("kind", Value::Str(&kind)), ("count", Value::U64(count))];
+/// `kind`, the name of a variant of `io::ErrorKind` (written into `buf`), and `errno` if there is one.
+fn cause_fields<'a>(
+    (kind, errno): Cause,
+    buf: &'a mut String,
+    fields: &mut Vec<(&'static str, Value<'a>)>,
+) {
+    *buf = format!("{kind:?}");
+    fields.push(("kind", Value::Str(buf)));
+    fields.extend(errno.map(|n| ("errno", Value::I64(n.into()))));
+}
+
+fn accept_fields(cause: Cause, count: u64, buf: &mut String) -> Vec<(&'static str, Value<'_>)> {
+    let mut fields = vec![("count", Value::U64(count))];
+    cause_fields(cause, buf, &mut fields);
+    fields
+}
+
+fn write_accept_failed(cause: Cause, count: u64) {
+    let mut kind = String::new();
+    let fields = accept_fields(cause, count, &mut kind);
     log::event(Level::Error, "accept_failed", &fields);
 }
 
@@ -153,6 +172,7 @@ fn write_server_lost(pool: &PoolKey, reason: &str, count: u64) {
 /// Why a server connection could not be opened, as words fixed here.
 fn connect_reason(e: &ServerError) -> &'static str {
     match e {
+        ServerError::Resolve(_) => "resolve",
         ServerError::Connect(_) => "io",
         // The TLS error is text of the library, which may quote the server's certificate: only its kind is kept.
         ServerError::Tls(m) => {
@@ -184,6 +204,45 @@ fn class_28(text: &str) -> Option<(&str, &str)> {
         && sqlstate.starts_with("28")
         && sqlstate.bytes().all(|b| b.is_ascii_alphanumeric()))
     .then_some((sqlstate, message))
+}
+
+/// The fields of a failed connect. `buf` holds the text one of them borrows.
+fn connect_fields<'a>(
+    pool: &'a PoolKey,
+    upstream: &'a str,
+    e: &'a ServerError,
+    count: u64,
+    buf: &'a mut String,
+) -> Vec<(&'static str, Value<'a>)> {
+    let [database, user] = pool_fields(pool);
+    let mut fields = vec![
+        database,
+        user,
+        ("upstream", Value::Str(upstream)),
+        ("reason", Value::Str(connect_reason(e))),
+        ("count", Value::U64(count)),
+    ];
+    match e {
+        ServerError::Connect(e) => cause_fields((e.kind(), e.raw_os_error()), buf, &mut fields),
+        ServerError::Auth(text) => {
+            if let Some((sqlstate, message)) = class_28(text) {
+                let message = truncate(message, MAX_SERVER_TEXT);
+                fields.push(("sqlstate", Value::Str(sqlstate)));
+                fields.push(("message", Value::Str(message)));
+            }
+        }
+        // Fixed text of the proxy.
+        ServerError::Protocol(detail) => fields.push(("detail", Value::Str(detail))),
+        ServerError::Fatal { sqlstate } if is_sqlstate(sqlstate) => {
+            fields.push(("sqlstate", Value::Str(sqlstate)));
+        }
+        // A failed lookup has nothing to add to its reason: its text is the system's.
+        ServerError::Resolve(_)
+        | ServerError::Fatal { .. }
+        | ServerError::Tls(_)
+        | ServerError::Timeout => {}
+    }
+    fields
 }
 
 /// Whether a SQLSTATE a server sent has the shape of one.
@@ -218,9 +277,10 @@ impl Events {
         }
     }
 
-    pub(super) fn accept_failed(&self, kind: ErrorKind) {
-        if let Some((_, count)) = self.accept_failed.hit(kind) {
-            write_accept_failed(kind, count);
+    pub(super) fn accept_failed(&self, e: &io::Error) {
+        let cause = (e.kind(), e.raw_os_error());
+        if let Some((_, count)) = self.accept_failed.hit(cause) {
+            write_accept_failed(cause, count);
         }
     }
 
@@ -248,35 +308,8 @@ impl Events {
         let Some((_, count)) = self.connect_failed.hit((pool.clone(), reason)) else {
             return;
         };
-        let [database, user] = pool_fields(pool);
-        let mut fields = vec![
-            database,
-            user,
-            ("upstream", Value::Str(upstream)),
-            ("reason", Value::Str(reason)),
-            ("count", Value::U64(count)),
-        ];
-        let kind;
-        match e {
-            ServerError::Connect(e) => {
-                // The name of a variant of `io::ErrorKind`.
-                kind = format!("{:?}", e.kind());
-                fields.push(("kind", Value::Str(&kind)));
-            }
-            ServerError::Auth(text) => {
-                if let Some((sqlstate, message)) = class_28(text) {
-                    let message = truncate(message, MAX_SERVER_TEXT);
-                    fields.push(("sqlstate", Value::Str(sqlstate)));
-                    fields.push(("message", Value::Str(message)));
-                }
-            }
-            // Fixed text of the proxy.
-            ServerError::Protocol(detail) => fields.push(("detail", Value::Str(detail))),
-            ServerError::Fatal { sqlstate } if is_sqlstate(sqlstate) => {
-                fields.push(("sqlstate", Value::Str(sqlstate)));
-            }
-            ServerError::Fatal { .. } | ServerError::Tls(_) | ServerError::Timeout => {}
-        }
+        let mut kind = String::new();
+        let fields = connect_fields(pool, upstream, e, count, &mut kind);
         log::event(Level::Error, "server_connect_failed", &fields);
     }
 
@@ -318,7 +351,8 @@ impl Events {
                 match *setting {
                     CLIENT_WRITE_TIMEOUT => timeout(Level::Warn, "write"),
                     IDLE_IN_TRANSACTION_TIMEOUT => timeout(Level::Warn, "idle_in_transaction"),
-                    CLIENT_IDLE_TIMEOUT => timeout(Level::Info, "idle_session"),
+                    // Routine for persistent connections: nothing per connection at the default level.
+                    CLIENT_IDLE_TIMEOUT => timeout(Level::Debug, "idle_session"),
                     // The settings above are all there are.
                     _ => {}
                 }
@@ -353,8 +387,8 @@ impl Events {
             write_startup_timeout(None, count);
         }
         for (key, count) in self.accept_failed.drain(all) {
-            if let Some(kind) = key {
-                write_accept_failed(kind, count);
+            if let Some(cause) = key {
+                write_accept_failed(cause, count);
             }
         }
         for (_, count) in self.memory.drain(all) {
@@ -389,6 +423,42 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line of a failed connect, as it would be logged.
+    fn connect_line(e: &ServerError) -> String {
+        let pool = PoolKey {
+            database: "d".into(),
+            user: "u".into(),
+        };
+        let mut kind = String::new();
+        let fields = connect_fields(&pool, "main", e, 1, &mut kind);
+        log::encode(Level::Error, "server_connect_failed", &fields)
+    }
+
+    #[test]
+    fn io_failures_keep_their_cause() {
+        let os = |n| ServerError::Connect(io::Error::from_raw_os_error(n));
+        let exhausted = connect_line(&os(24));
+        assert!(exhausted.contains("\"reason\":\"io\""), "{exhausted}");
+        assert!(exhausted.contains("\"errno\":24"), "{exhausted}");
+        let refused = connect_line(&os(111));
+        assert!(refused.contains("\"errno\":111"), "{refused}");
+        assert!(refused.contains("\"kind\":\"ConnectionRefused\""));
+        // A failed lookup has no errno and no kind of its own: the reason tells it apart.
+        let lookup = connect_line(&ServerError::Resolve(io::Error::other(
+            "failed to lookup address information: hostmarker",
+        )));
+        assert!(lookup.contains("\"reason\":\"resolve\""), "{lookup}");
+        assert!(!lookup.contains("errno") && !lookup.contains("hostmarker"));
+        let buffers = io::Error::from_raw_os_error(105);
+        let mut kind = String::new();
+        let line = log::encode(
+            Level::Error,
+            "accept_failed",
+            &accept_fields((buffers.kind(), buffers.raw_os_error()), 1, &mut kind),
+        );
+        assert!(line.contains("\"errno\":105"), "{line}");
+    }
 
     #[test]
     fn connect_failures_are_reduced_to_fixed_words() {

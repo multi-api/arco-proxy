@@ -6,6 +6,7 @@
 
 mod config_file;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -39,9 +40,11 @@ fn log_level() -> Option<Level> {
 }
 
 /// An error after which the process exits: `reason` is a fixed word, `kind` the kind of the I/O error behind it.
-fn startup_failed(reason: &str, e: &std::io::Error) {
+fn startup_failed(reason: &str, listen: Option<SocketAddr>, e: &std::io::Error) {
     let kind = format!("{:?}", e.kind());
-    let fields = [("reason", Value::Str(reason)), ("kind", Value::Str(&kind))];
+    let mut fields = vec![("reason", Value::Str(reason)), ("kind", Value::Str(&kind))];
+    fields.extend(e.raw_os_error().map(|n| ("errno", Value::I64(n.into()))));
+    fields.extend(listen.map(|addr| ("listen", Value::Addr(addr))));
     log::event(Level::Error, "startup_failed", &fields);
 }
 
@@ -74,7 +77,7 @@ fn start(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            startup_failed("runtime", &e);
+            startup_failed("runtime", None, &e);
             return ExitCode::FAILURE;
         }
     };
@@ -102,7 +105,7 @@ async fn run(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
     let listener = match TcpListener::bind(listen).await {
         Ok(listener) => listener,
         Err(e) => {
-            startup_failed("listen", &e);
+            startup_failed("listen", Some(listen), &e);
             return ExitCode::FAILURE;
         }
     };
@@ -111,7 +114,7 @@ async fn run(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
     let (mut sigterm, mut sigint) = match signals {
         Ok(signals) => signals,
         Err(e) => {
-            startup_failed("signal", &e);
+            startup_failed("signal", None, &e);
             return ExitCode::FAILURE;
         }
     };
@@ -153,7 +156,10 @@ async fn run(config: Arc<arco_proxy_core::config::Config>) -> ExitCode {
     ];
     log::event(Level::Info, "shutdown_started", &counts);
     let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
-    while shared.open_sockets() > 0 && tokio::time::Instant::now() < deadline {
+    // A socket is counted as open until its session serves it, and as served until its last line is logged.
+    while (shared.open_sockets() > 0 || shared.serving() > 0)
+        && tokio::time::Instant::now() < deadline
+    {
         tokio::time::sleep(Duration::from_millis(50)).await;
         shared.report_held_events(false);
     }

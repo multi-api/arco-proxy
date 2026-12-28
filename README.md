@@ -181,6 +181,9 @@ arguments, an unreadable or invalid configuration) are plain text on stderr, and
 `ARCO_LOG` sets the level: `error`, `warn`, `info` (default) or `debug`. At `info` nothing is printed per query or per
 connection while there are no errors.
 
+`kind` is the standard library's name for an I/O error and can be `Uncategorized`; `errno`, the operating system's number,
+is there to tell those apart.
+
 No password, key, statement text or parameter value is logged at any level. Fields are configured names, database and
 user names sent by clients (cut to 63 bytes and escaped), peer addresses, SQLSTATE codes, counts and words fixed in the
 code. The one piece of server text is `message` in `server_connect_failed`, when the server refuses the pool's
@@ -198,15 +201,15 @@ A log that is not read never slows a client: past 4096 waiting lines, lines are 
 | `config_loaded` | info | `pools`, `upstreams` |
 | `config_rejected` | error | `message` (names settings and pools, never a value) |
 | `listening` | info | `listen` |
-| `startup_failed` | error | `reason` (`runtime`, `listen`, `signal`), `kind` of the I/O error |
-| `accept_failed` | error | `kind`, `count` |
+| `startup_failed` | error | `reason` (`runtime`, `listen`, `signal`), `kind` and `errno` of the I/O error; `listen` (the address) for `listen` |
+| `accept_failed` | error | `kind`, `errno`, `count` |
 | `client_connected` | debug | `peer`, `database`, `user` |
 | `client_disconnected` | debug | `peer`, `reason` (`closed`, `connection_error`, `protocol`, `timeout`, `tls_handshake`, `auth_failed`, `refused`, `server`), `database` and `user` once logged in |
 | `client_refused` | warn | `reason` (`max_clients`, `max_unauthenticated`, `tls_required`, `protocol`), `count`, `peer` |
-| `client_timeout` | warn; info for `idle_session` | `kind` (`write`, `idle_in_transaction`, `idle_session`, `startup`); `source`, `database` and `user`; for `startup`, `peer` and `count` instead. A client that stops reading while it holds no server connection counts as `idle_session` |
+| `client_timeout` | warn; debug for `idle_session` | `kind` (`write`, `idle_in_transaction`, `idle_session`, `startup`); `source`, `database` and `user`; for `startup`, `peer` and `count` instead. A client that stops reading while it holds no server connection counts as `idle_session` |
 | `login_failed` | warn | `database`, `user`, `source`, `reason` (`wrong_password`, `unknown_pool`), `count` |
 | `login_limited` | warn | `database`, `user`, `source` (an IPv6 source is its /64), `reason` (`too_many_failures`), `count` |
-| `server_connect_failed` | error | `database`, `user`, `upstream`, `reason` (`io`, `tls`, `tls_unknown_issuer`, `tls_name_mismatch`, `tls_expired`, `tls_not_supported`, `auth`, `auth_rejected`, `protocol`, `server_error`, `timeout`), `count`; `kind` (I/O), `sqlstate`, `message` or `detail` when there is one |
+| `server_connect_failed` | error | `database`, `user`, `upstream`, `reason` (`resolve` when the host name cannot be resolved, `io`, `tls`, `tls_unknown_issuer`, `tls_name_mismatch`, `tls_expired`, `tls_not_supported`, `auth`, `auth_rejected`, `protocol`, `server_error`, `timeout`), `count`; `kind` and `errno` (I/O), `sqlstate`, `message` or `detail` when there is one |
 | `server_lost` | warn | `database`, `user`, `reason` (`connection_failed`, `unexpected_reply`, `statements_changed`, `copy_both`), `count` |
 | `query_wait_timeout` | warn | `database`, `user`, `count` |
 | `memory_limit` | warn | `count` |

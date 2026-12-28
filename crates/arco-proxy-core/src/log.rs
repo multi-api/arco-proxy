@@ -95,6 +95,7 @@ pub fn init(level: Level, out: Box<dyn Write + Send>) {
 
 /// Logs the event `name`, one of [`EVENTS`].
 pub fn event(level: Level, name: &'static str, fields: &[(&'static str, Value<'_>)]) {
+    debug_assert!(EVENTS.contains(&name), "{name} is not in EVENTS");
     if let Some(logger) = LOGGER.get() {
         logger.event(level, name, fields);
     }
@@ -211,7 +212,7 @@ fn write_lines(channel: &Channel, mut out: Box<dyn Write + Send>) {
 }
 
 /// The line of an event, newline included.
-fn encode(level: Level, name: &str, fields: &[(&'static str, Value<'_>)]) -> String {
+pub(crate) fn encode(level: Level, name: &str, fields: &[(&'static str, Value<'_>)]) -> String {
     let mut line = String::with_capacity(160);
     line.push_str("{\"ts\":\"");
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -243,7 +244,8 @@ fn encode(level: Level, name: &str, fields: &[(&'static str, Value<'_>)]) -> Str
     line
 }
 
-/// A JSON string. Every control character is escaped, so that a name cannot break a line or drive a terminal.
+/// A JSON string. Control characters, the line and paragraph separators and the bidirectional overrides and isolates
+/// are escaped, so that a name cannot break a line, drive a terminal or reorder what is shown.
 fn string(line: &mut String, s: &str) {
     line.push('"');
     for c in s.chars() {
@@ -253,7 +255,9 @@ fn string(line: &mut String, s: &str) {
             '\n' => line.push_str("\\n"),
             '\r' => line.push_str("\\r"),
             '\t' => line.push_str("\\t"),
-            c if c.is_control() => {
+            c if c.is_control()
+                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
                 let _ = write!(line, "\\u{:04x}", u32::from(c));
             }
             c => line.push(c),
@@ -395,7 +399,9 @@ mod tests {
     fn line_is_one_json_object() {
         let out = Out::default();
         let logger = Logger::new(Level::Info, Box::new(out.clone()));
-        let hostile = "a\"b\\c\nd\u{1}e\u{1b}f\u{7f}é";
+        // Controls, the line and paragraph separators and the bidirectional overrides and isolates.
+        let hostile =
+            "a\"b\\c\nd\u{1}e\u{1b}f\u{7f}é\u{2028}\u{2029}\u{202a}\u{202e}\u{2066}\u{2069}";
         logger.event(
             Level::Warn,
             "login_failed",
@@ -412,6 +418,15 @@ mod tests {
         assert!(text.ends_with('\n'));
         assert_eq!(text.matches('\n').count(), 1, "{text:?}");
         assert!(!text.trim_end().chars().any(char::is_control), "{text:?}");
+        for c in [
+            '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+        ] {
+            assert!(!text.contains(c), "{c:?} in {text:?}");
+            assert!(
+                text.contains(&format!("\\u{:04x}", u32::from(c))),
+                "{text:?}"
+            );
+        }
         let members = parse_log_line(text.trim_end()).expect("a JSON object");
         let keys: Vec<&str> = members.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(

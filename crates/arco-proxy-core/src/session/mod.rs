@@ -206,6 +206,8 @@ pub struct Shared<C: Connector> {
     /// `memory_limit`: unsynced batches and stored statements of every client.
     memory: Budget,
     events: Events,
+    /// Connections being served, from their first step until their last line is in the log.
+    serving: Arc<AtomicUsize>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -253,6 +255,7 @@ impl<C: Connector> Shared<C> {
             clients: Arc::default(),
             memory,
             events: Events::default(),
+            serving: Arc::default(),
             shutdown: watch::channel(false).0,
         })
     }
@@ -300,7 +303,13 @@ impl<C: Connector> Shared<C> {
 
     /// Logs that accepting a connection failed.
     pub fn accept_failed(&self, e: &std::io::Error) {
-        self.events.accept_failed(e.kind());
+        self.events.accept_failed(e);
+    }
+
+    /// Connections whose [`serve_client`] has started and not yet logged its end. A socket leaves
+    /// [`Self::open_sockets`] before that line, so a shutdown waits for both to be zero.
+    pub fn serving(&self) -> usize {
+        self.serving.load(Ordering::SeqCst)
     }
 
     /// Client sockets, authenticated or not. Zero only if there is none: one that logs in between the two reads is
@@ -422,6 +431,8 @@ pub async fn serve_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: Arc<Shared<impl Connector<Conn = ServerConn>>>,
     admitted: Unauthenticated,
 ) -> Result<(), SessionError> {
+    // Counted before anything gives back the socket's place, and until the last line is queued.
+    let _serving = Place::take(&shared.serving, usize::MAX);
     let mut pool = None;
     let result = session(stream, peer, &shared, admitted, &mut pool).await;
     shared.events.client_ended(peer, pool.as_ref(), &result);
@@ -2719,6 +2730,24 @@ mod tests {
         drop(a);
         a_session.await.unwrap().unwrap();
         assert_eq!(shared.open_sockets(), 0);
+    }
+
+    /// A session is counted as served after its socket's place is given back, so that a shutdown does not take the
+    /// socket's end for the session's.
+    #[tokio::test]
+    async fn a_session_is_served_until_it_ends() {
+        let (shared, _pool, _log) = stall_setup_with(|_| {}).await;
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (mut c, server_side) = tokio::io::duplex(64 * 1024);
+        let admitted = shared.admit(peer).unwrap();
+        let session = tokio::spawn(serve_client(server_side, peer, shared.clone(), admitted));
+        let proof = login_until_proof(&mut c).await;
+        send(&mut c, b'p', &proof).await;
+        while recv(&mut c).await.tag != b'Z' {}
+        assert_eq!((shared.open_sockets(), shared.serving()), (1, 1));
+        drop(c);
+        session.await.unwrap().unwrap();
+        assert_eq!((shared.open_sockets(), shared.serving()), (0, 0));
     }
 
     /// A socket that sends nothing, one that leaves and one with a CancelRequest all give their place back.

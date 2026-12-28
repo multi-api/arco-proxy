@@ -9,6 +9,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io::{self, Write as _};
 use std::mem::MaybeUninit;
+use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use bytes::{Buf, Bytes, BytesMut};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -119,6 +120,8 @@ const READ_CHUNK: usize = 64 * 1024;
 /// Why talking to an upstream server failed. Never carries a password or query text.
 #[derive(Debug)]
 pub enum ServerError {
+    /// The upstream's host name could not be resolved.
+    Resolve(io::Error),
     /// TCP connect or later I/O failure.
     Connect(io::Error),
     /// TLS could not be negotiated or the certificate was rejected.
@@ -136,6 +139,7 @@ pub enum ServerError {
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Resolve(e) => write!(f, "cannot resolve the upstream host: {e}"),
             Self::Connect(e) => write!(f, "upstream i/o error: {e}"),
             Self::Tls(m) => write!(f, "upstream TLS error: {m}"),
             Self::Auth(m) => write!(f, "upstream authentication failed: {m}"),
@@ -149,7 +153,7 @@ impl fmt::Display for ServerError {
 impl std::error::Error for ServerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Connect(e) => Some(e),
+            Self::Resolve(e) | Self::Connect(e) => Some(e),
             _ => None,
         }
     }
@@ -291,7 +295,13 @@ impl ServerConn {
         startup_params: &[(String, String)],
     ) -> Result<Self, ServerError> {
         let startup = startup_packet(&pool.key.user, &pool.upstream_database, startup_params)?;
-        let tcp = TcpStream::connect((upstream.host.as_str(), upstream.port))
+        // Resolved anew for every connection, so that a host that moves is followed; in a step of its own, so that a
+        // failed lookup is not mistaken for a failed connect.
+        let addrs: Vec<SocketAddr> = lookup_host((upstream.host.as_str(), upstream.port))
+            .await
+            .map_err(ServerError::Resolve)?
+            .collect();
+        let tcp = TcpStream::connect(&addrs[..])
             .await
             .map_err(ServerError::Connect)?;
         let _ = tcp.set_nodelay(true);
