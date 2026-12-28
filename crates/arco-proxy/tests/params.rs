@@ -1114,6 +1114,53 @@ async fn what_reset_does_not_undo_is_refused_at_login() {
     }
 }
 
+/// A `Bind` without a `Parse` finds the unnamed statement that the client before left. If that is a `SET`, it is not the one
+/// this client prepared in its last transaction: nobody is credited with that, and the next client has its own value.
+#[tokio::test]
+async fn an_unnamed_set_of_another_client_reaches_nobody_else() {
+    let Some(env) = setup("setunnamed").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    let mut plain = env.raw().await;
+    let run = [bind("", "", &[]), execute("", 0), sync()];
+    for name in ["statement_timeout", "search_path"] {
+        let set = |value: &str| parse("", &format!("set {name} = '{value}'"), &[]);
+        let default = show(&mut plain, name).await;
+        // Both clients have the same value, so nothing is replayed, which would drop the statement.
+        a.query(&format!("set {name} = '1234'")).await;
+        let own = show(&mut a, name).await;
+        let batch = [&[set("1234")][..], &run].concat();
+        assert_eq!(tags(&b.exchange(&batch).await), "12CZ");
+        assert_eq!(tags(&a.exchange(&[set("4321"), sync()]).await), "1Z");
+        let replies = tags(&b.exchange(&run).await);
+        // From PostgreSQL 18 on the client is told a search_path.
+        assert_eq!(replies.replace('S', ""), "2CZ", "{name}");
+        assert_eq!(
+            first_value(&mut a, name).await,
+            own,
+            "{name}, the other client"
+        );
+        assert_eq!(
+            first_value(&mut b, name).await,
+            own,
+            "{name}, the client itself"
+        );
+        assert_eq!(
+            first_value(&mut plain, name).await,
+            default,
+            "{name}, a third"
+        );
+        a.query(&format!("reset {name}")).await;
+        b.query(&format!("reset {name}")).await;
+    }
+}
+
+/// [`show`], whatever the client is told besides.
+async fn first_value(c: &mut RawClient, name: &str) -> String {
+    values(&c.query(&format!("show {name}")).await).remove(0)
+}
+
 /// A procedure that commits takes the `SET` before it along, though the batch fails after it and its ReadyForQuery tells
 /// of no commit.
 #[tokio::test]

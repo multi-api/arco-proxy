@@ -683,8 +683,9 @@ clients of the same (database, user) pool.
 - `SET SESSION AUTHORIZATION` and `SET ROLE` across transactions
 - SQL-level `PREPARE` / `EXECUTE` across transactions, and `DEALLOCATE` outside a transaction of a name made by SQL
   `PREPARE` (the proxy answers it `26000`)
-- the unnamed prepared statement across transactions: a `Bind` without a `Parse` since the last transaction may find
-  that of another client of the pool (drivers send both together)
+- the unnamed prepared statement across transactions: a `Bind` without a `Parse` in the same transaction gets `26000`, or runs
+  the one that another client of the pool left there (drivers send both together). If that is a `SET`, it holds up to the end
+  of the transaction: the proxy credits it to nobody and resets the server connection after it
 - replication connections (refused at login)
 - **a `SET` the proxy cannot read** (a value bound as a parameter, several statements in one query, a comment, a dollar
   quote, a backslash or non-ASCII text in it, or one that would take the client's recorded settings past 256 parameters

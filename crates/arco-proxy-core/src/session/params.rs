@@ -646,7 +646,8 @@ pub(crate) struct SessionParams {
     savepoint: bool,
     /// The simple Query being relayed.
     query: Option<Arc<SetStmt>>,
-    /// The unnamed prepared statement, classified.
+    /// The unnamed prepared statement of this transaction, classified. The next one may find another client's: a `SET` run
+    /// from it then is one the proxy does not know.
     unnamed: Option<Arc<SetStmt>>,
     /// The portals of a `SET` or `RESET`, and the bytes of their names and statements. However many share a statement, each
     /// counts it.
@@ -954,6 +955,7 @@ impl SessionParams {
         self.take_held();
         self.failed = false;
         self.savepoint = false;
+        self.unnamed = None;
         self.forget_portals();
         self.mixed = false;
         self.restored = false;
@@ -1078,6 +1080,7 @@ impl SessionParams {
                         self.client.0.insert("datestyle".into(), whole);
                     }
                     self.savepoint = false;
+                    self.unnamed = None;
                     self.forget_portals();
                 }
                 self.failed = false;
