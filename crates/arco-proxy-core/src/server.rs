@@ -102,7 +102,8 @@ pub struct WritePos {
     offset: usize,
 }
 
-/// Amazon RDS / Aurora CA bundle, trusted next to the public roots. See `NOTICE` for its source.
+/// Amazon RDS / Aurora CA bundle. It and the optional extra CA are the only trusted roots; no public roots are
+/// loaded. See `NOTICE` for its source.
 static RDS_CA_BUNDLE: &[u8] = include_bytes!("../certs/rds-global-bundle.pem");
 
 /// Largest message accepted while connecting; startup-phase messages are tiny.

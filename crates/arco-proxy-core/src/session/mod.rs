@@ -73,6 +73,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on writing a final error to a client that is going away.
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on flushing a reply to the client before its dirty connection is reset; past it the client is closed.
+const RESET_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Relay output is flushed to the client at this size (and at ReadyForQuery, COPY starts, notices).
 const FLUSH_AT: usize = 64 * 1024;
 /// Bound on the extended-protocol messages buffered until `Sync` or `Flush`: one message of the largest size the
@@ -735,13 +737,10 @@ where
             write_message(&mut self.out, msg.tag, &msg.payload);
             match msg.tag {
                 b'Z' => {
-                    // The client has its reply before a dirty connection is reset.
-                    let idle = conn.tx_status() == b'I';
-                    let flushed = self.flush_or_drop().await;
-                    if idle {
-                        self.release().await;
+                    if conn.tx_status() == b'I' {
+                        return self.release_and_flush().await;
                     }
-                    return flushed;
+                    return self.flush_or_drop().await;
                 }
                 b'G' => {
                     self.flush_or_drop().await?;
@@ -906,11 +905,10 @@ where
                 if !self.replies.is_empty() {
                     return self.desync().await.map(|()| false);
                 }
-                // The client has its reply before a dirty connection is reset.
-                let idle = conn.tx_status() == b'I';
-                self.flush_or_drop().await?;
-                if idle {
-                    self.release().await;
+                if conn.tx_status() == b'I' {
+                    self.release_and_flush().await?;
+                } else {
+                    self.flush_or_drop().await?;
                 }
                 Ok(false)
             }
@@ -1021,6 +1019,28 @@ where
     /// Returns the held connection to its pool at the end of a transaction (see [`put_back`]) once the client's cancels
     /// in flight to it have completed, or closes it if they do not within 2 s or if its prepared statements are out of
     /// step with the proxy's record.
+    /// Ends a cycle that left the connection idle. A connection that needs no reset goes back to its pool before the
+    /// reply is flushed, so a client that does not read never holds it. A dirty one is reset only once the client has
+    /// its reply (ParameterStatus included), and that flush is bounded by [`RESET_FLUSH_TIMEOUT`]: if it fails or
+    /// expires the client is closed, and the connection is still reset and returned. Either way the reply, with the
+    /// ParameterStatus values told, is already in the client's output buffer.
+    async fn release_and_flush(&mut self) -> Result<(), SessionError> {
+        let dirty = self
+            .checkout
+            .as_ref()
+            .is_some_and(|conn| conn.session().is_dirty());
+        if !dirty {
+            self.release().await;
+            return self.flush().await;
+        }
+        let flushed = match tokio::time::timeout(RESET_FLUSH_TIMEOUT, self.flush()).await {
+            Ok(r) => r,
+            Err(_) => Err(SessionError::Client(std::io::ErrorKind::TimedOut)),
+        };
+        self.release().await;
+        flushed
+    }
+
     async fn release(&mut self) {
         let Some(conn) = self.checkout.take() else {
             return;
@@ -1341,6 +1361,181 @@ mod tests {
         .expect("the session must not hang on CopyBothResponse");
         let _ = session.await.unwrap();
         assert_eq!(pool.stats().active + pool.stats().idle, 0);
+    }
+
+    /// Size of the large replies of [`stall_server`]: far beyond the client buffer of [`stalled_client`], far below
+    /// [`FLUSH_AT`], so the whole reply up to ReadyForQuery is buffered and first written at the release-time flush.
+    const BIG: usize = 16 * 1024;
+
+    /// A scripted PostgreSQL that logs every simple query it gets: trust login; each `;`-separated statement
+    /// answers its CommandComplete, `SELECT big` after one DataRow of [`BIG`] bytes. Every reply ends idle.
+    async fn stall_server(listener: TcpListener, log: Arc<Mutex<Vec<String>>>) {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let log = log.clone();
+            tokio::spawn(async move {
+                read_startup(&mut s).await.unwrap();
+                let mut out = BytesMut::new();
+                write_message(&mut out, b'R', &0i32.to_be_bytes());
+                out.extend_from_slice(&parameter_status("server_version", "16.0"));
+                out.extend_from_slice(&backend_key_data(1, &[0; 4]));
+                out.extend_from_slice(&ready_for_query(b'I'));
+                s.write_all(&out).await.unwrap();
+                let mut buf = BytesMut::new();
+                while let Ok(m) = read_message(&mut s, &mut buf).await {
+                    if m.tag != b'Q' {
+                        continue;
+                    }
+                    let q = String::from_utf8_lossy(&m.payload)
+                        .trim_end_matches('\0')
+                        .to_string();
+                    log.lock().unwrap().push(q.clone());
+                    let mut r = BytesMut::new();
+                    for stmt in q.split(';').map(str::trim) {
+                        if stmt == "SELECT big" {
+                            let mut row = 1i16.to_be_bytes().to_vec();
+                            row.extend_from_slice(&(BIG as i32).to_be_bytes());
+                            row.extend_from_slice(&vec![b'x'; BIG]);
+                            write_message(&mut r, b'D', &row);
+                            r.extend_from_slice(&command_complete("SELECT 1"));
+                        } else if stmt.starts_with("SET") {
+                            r.extend_from_slice(&command_complete("SET"));
+                        } else if stmt.starts_with("RESET") {
+                            r.extend_from_slice(&command_complete("RESET"));
+                        } else {
+                            r.extend_from_slice(&command_complete("SELECT 0"));
+                        }
+                    }
+                    r.extend_from_slice(&ready_for_query(b'I'));
+                    if s.write_all(&r).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// A proxy with one pool of size 1 on [`stall_server`]; returns it, the pool and the server's query log.
+    async fn stall_setup() -> (
+        Arc<Shared<UpstreamConnector>>,
+        Arc<Pool<UpstreamConnector>>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn(stall_server(listener, log.clone()));
+        let cfg = Arc::new(config(port));
+        let shared = Arc::new(
+            Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
+                .await
+                .unwrap(),
+        );
+        let pool = shared
+            .registry
+            .pool(&PoolKey {
+                database: "d".into(),
+                user: "u".into(),
+            })
+            .unwrap();
+        (shared, pool, log)
+    }
+
+    /// A logged-in client whose stream holds only a few hundred bytes and that sends `query` and never reads
+    /// again: the proxy's write of a large reply never completes. Returns the client end and the session task.
+    async fn stalled_client(
+        shared: &Arc<Shared<UpstreamConnector>>,
+        query: &[u8],
+    ) -> (
+        DuplexStream,
+        tokio::task::JoinHandle<Result<(), SessionError>>,
+    ) {
+        let (mut c, server_side) = tokio::io::duplex(512);
+        let session = tokio::spawn(serve_client(
+            server_side,
+            "127.0.0.1:1".parse().unwrap(),
+            shared.clone(),
+        ));
+        login(&mut c).await;
+        send(&mut c, b'Q', query).await;
+        (c, session)
+    }
+
+    /// Logs in a second client and runs one query to its ReadyForQuery.
+    async fn second_client_query(shared: &Arc<Shared<UpstreamConnector>>) {
+        let (mut c, server_side) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve_client(
+            server_side,
+            "127.0.0.1:2".parse().unwrap(),
+            shared.clone(),
+        ));
+        login(&mut c).await;
+        send(&mut c, b'Q', b"SELECT 1\0").await;
+        loop {
+            let m = recv(&mut c).await;
+            assert_ne!(m.tag, b'E', "the second client's query failed");
+            if m.tag == b'Z' {
+                return;
+            }
+        }
+    }
+
+    /// The release-time flush of a connection that needs no reset must not hold it: a client that stops reading
+    /// its socket keeps only its own session, never a server connection (nor the slot of a pool of size 1).
+    #[tokio::test]
+    async fn non_reading_client_does_not_pin_a_backend() {
+        let (shared, pool, log) = stall_setup().await;
+        let (_stalled, _session) = stalled_client(&shared, b"SELECT big\0").await;
+        tokio::time::timeout(Duration::from_secs(3), second_client_query(&shared))
+            .await
+            .expect("a client that does not read must not keep the server connection");
+        assert_eq!(pool.stats().active, 0);
+        assert!(
+            !log.lock().unwrap().iter().any(|q| q.starts_with("RESET")),
+            "a clean connection is not reset"
+        );
+    }
+
+    /// A dirty connection keeps the flush-then-reset order, but that flush is bounded: within about 5 s the
+    /// client that does not read is closed, the connection is reset and another client gets it.
+    #[tokio::test]
+    async fn dirty_reset_flush_is_bounded() {
+        let (shared, pool, log) = stall_setup().await;
+        let start = tokio::time::Instant::now();
+        let (mut stalled, session) =
+            stalled_client(&shared, b"SET TIME ZONE -8; SELECT big\0").await;
+        tokio::time::timeout(Duration::from_secs(8), second_client_query(&shared))
+            .await
+            .expect("the dirty connection must be reset and returned within the flush bound");
+        assert!(
+            start.elapsed() >= Duration::from_secs(4),
+            "the client had its full write bound before the reset"
+        );
+        let queries = log.lock().unwrap().clone();
+        let reset = queries
+            .iter()
+            .position(|q| q.starts_with("RESET"))
+            .expect("reset ran");
+        let second = queries
+            .iter()
+            .position(|q| q == "SELECT 1")
+            .expect("second query ran");
+        assert!(reset < second, "reset before reuse: {queries:?}");
+        assert_eq!(pool.stats().active, 0);
+        // The stalled session ended with an error and closed its side: draining what was buffered reaches EOF.
+        let ended = tokio::time::timeout(Duration::from_secs(1), session)
+            .await
+            .expect("the stalled client session is closed")
+            .unwrap();
+        assert!(ended.is_err());
+        let mut sink = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::io::AsyncReadExt::read_to_end(&mut stalled, &mut sink),
+        )
+        .await
+        .expect("EOF after the buffered bytes")
+        .unwrap();
     }
 
     #[test]
