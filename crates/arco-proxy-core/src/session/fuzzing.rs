@@ -10,9 +10,11 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, ReadBuf};
 
 pub(crate) use super::extended::Replies;
-use super::extended::{self, Plan, Request};
-use super::params::{self, ServerSession, SessionParams, Tags};
-use super::statements::{self, ClientStatements, ServerStatements, StatementKey};
+use super::extended::{self, Plan, Request, Start};
+use super::params::{self, ServerSession, SessionParams};
+use super::statements::{
+    self, BatchPath, ClientStatements, PathInForce, ServerStatements, StatementKey,
+};
 use super::stream::FrontendReader;
 use crate::protocol::{CodecError, MAX_MESSAGE_LEN, Message, error_response};
 
@@ -65,7 +67,9 @@ pub(crate) fn client_message(msg: &Message) {
     statement(extended::query_text(msg));
     extended::parse_any(msg);
     let key = StatementKey::from_bytes([7; 32]);
-    if let Ok(Request::Parse { body, .. }) = extended::decode(msg.clone(), &key, None) {
+    if let Ok(Request::Parse { body, .. }) =
+        extended::decode(msg.clone(), &key, PathInForce::Default)
+    {
         statement(body.query());
         body.message("name");
     }
@@ -73,7 +77,7 @@ pub(crate) fn client_message(msg: &Message) {
 
 pub(crate) fn startup_parameters(params: &[(String, String)]) {
     if let Ok(state) = params::startup_state(params) {
-        SessionParams::new(state).search_path();
+        SessionParams::new(state).search_path(None);
     }
 }
 
@@ -142,10 +146,14 @@ impl Transaction {
         }
     }
 
+    fn batch_path(&self, key: &StatementKey) -> BatchPath {
+        BatchPath::new(key, self.path.as_deref().into(), false)
+    }
+
     fn decode(&self, messages: Vec<Message>) -> Vec<Request> {
         let key = StatementKey::from_bytes([7; 32]);
-        let path = self.path.as_deref().map(|p| key.path(p));
-        let decode = |m| extended::decode(m, &key, path.as_deref()).expect("a valid message");
+        let path = self.batch_path(&key);
+        let decode = |m| extended::decode(m, &key, path.now()).expect("a valid message");
         messages.into_iter().map(decode).collect()
     }
 
@@ -157,8 +165,8 @@ impl Transaction {
     }
 
     fn repreparing(&self, reqs: &[Request]) -> extended::PlanCost {
-        let clears = self.params.may_clear_statements();
-        extended::repreparing_cost(reqs, &self.client, 200, clears)
+        let unsettled = self.params.may_unsettle();
+        extended::repreparing_cost(reqs, &self.client, 200, unsettled)
     }
 
     /// The part of [`Self::counted`] that stays until the batch is answered.
@@ -208,10 +216,16 @@ impl Transaction {
 
     fn plan(&mut self, messages: Vec<Message>) -> Plan {
         let reqs = self.decode(messages);
-        let Tags { sets, acts } = self.params.tag_batch(&reqs, &self.client);
+        let key = StatementKey::from_bytes([7; 32]);
+        let start = Start {
+            failed_tx: false,
+            key: &key,
+            path: self.batch_path(&key),
+        };
+        let tags = self.params.tag_batch(&reqs, &self.client);
         let (client, prepared) = (&mut self.client, &mut self.prepared);
-        let mut plan = extended::plan(&reqs, client, prepared, false, &acts, false);
-        plan.tag_executes(sets);
+        let mut plan = extended::plan(&reqs, client, prepared, start, &tags, false);
+        plan.tag_executes(tags.sets);
         plan
     }
 

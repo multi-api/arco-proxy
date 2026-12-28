@@ -48,7 +48,7 @@ mod request;
 #[cfg(doc)]
 use plan::Slot;
 pub(crate) use plan::{
-    IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, plan, refuse_batch, refuse_query, repeatable,
+    IN_FAILED_TRANSACTION, Plan, RESERVED_NAME, Start, plan, refuse_batch, refuse_query, repeatable,
 };
 pub(crate) use replies::{Event, Replies, shown};
 pub(crate) use request::{
@@ -63,7 +63,9 @@ mod tests {
     use super::*;
     use crate::protocol::{Message, error_response, ready_for_query};
     use crate::session::params::{ParamState, SessionParams};
-    use crate::session::statements::{ClientStatements, ParseBody, ServerStatements, StatementKey};
+    use crate::session::statements::{
+        ClientStatements, ParseBody, PathInForce, ServerStatements, StatementKey,
+    };
 
     pub(super) fn m(tag: u8, payload: &[u8]) -> Message {
         Message {
@@ -104,7 +106,7 @@ mod tests {
     }
 
     pub(super) fn body(sql: &str) -> ParseBody {
-        ParseBody::decode(&parse("x", sql).payload, &key(), None)
+        ParseBody::decode(&parse("x", sql).payload, &key(), PathInForce::Default)
             .unwrap()
             .1
     }
@@ -176,7 +178,7 @@ mod tests {
     }
 
     pub(super) fn decode_test(msg: Message) -> Result<Request, &'static str> {
-        decode(msg, &key(), None)
+        decode(msg, &key(), PathInForce::Default)
     }
 
     pub(super) struct World {
@@ -207,14 +209,14 @@ mod tests {
         pub(super) fn send(&mut self, msgs: Vec<Message>) -> Vec<(char, String)> {
             let reqs: Vec<Request> = msgs.into_iter().map(|m| decode_test(m).unwrap()).collect();
             let tags = self.params.tag_batch(&reqs, &self.client);
-            let plan = plan(
-                &reqs,
-                &mut self.client,
-                &mut self.server,
-                self.failed_tx,
-                &tags.acts,
-                self.arm,
-            );
+            let key = key();
+            let start = Start {
+                failed_tx: self.failed_tx,
+                path: self.params.batch_path(&key, None),
+                key: &key,
+            };
+            let (client, server) = (&mut self.client, &mut self.server);
+            let plan = plan(&reqs, client, server, start, &tags, self.arm);
             if self.arm {
                 self.replies.arm(plan.described);
             }

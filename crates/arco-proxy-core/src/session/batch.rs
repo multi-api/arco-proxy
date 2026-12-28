@@ -10,8 +10,8 @@ use crate::protocol::{Message, error_response, ready_for_query, write_message};
 use crate::server::{Outgoing, ServerConn, ServerError, WritePos};
 
 use super::error::SessionError;
-use super::extended::{Event, Plan, Request, memory_cost};
-use super::params::{Act, SetStmt, Tags};
+use super::extended::{Event, Plan, Request, Start, memory_cost};
+use super::params::Tags;
 use super::simple::clears_statements;
 use super::statements::StatementId;
 use super::stream::Incoming;
@@ -24,9 +24,8 @@ use super::{
 /// its replies was written to the client. Dropped as soon as that is no longer so.
 pub(super) struct Retry {
     reqs: Vec<Request>,
-    /// What each `Execute` does to session parameters.
-    sets: Vec<Option<Arc<SetStmt>>>,
-    acts: Vec<Act>,
+    /// What each `Execute` does.
+    tags: Tags,
     /// Shared with [`Session::exchange`], which holds the messages as well until they are written: the bytes are given
     /// back when both are done.
     memory: Option<Arc<Reservation>>,
@@ -151,11 +150,11 @@ where
         let mut reqs = Vec::with_capacity(self.batch.len());
         let last = self.batch.last().expect("not empty").tag;
         let key = &self.shared.statement_key;
-        let search_path = self.params.search_path();
-        let search_path = search_path.map(|p| key.path(p).into_owned());
+        let held = self.checkout.as_ref().map(|conn| conn.session());
+        let path = self.params.batch_path(key, held);
         let mut refused = None;
         for msg in std::mem::take(&mut self.batch) {
-            match extended::decode(msg, &self.shared.statement_key, search_path.as_deref()) {
+            match extended::decode(msg, &self.shared.statement_key, path.now()) {
                 Ok(mut r) => {
                     if let Some(batch) = &mut memory {
                         let more = r.effect_cost();
@@ -186,8 +185,8 @@ where
         let mut unanswered = extended::unanswered_cost(&reqs);
         if reqs.len() > LONG_BATCH {
             let cache = self.shared.smallest_cache.load(Ordering::Relaxed);
-            let clears = self.params.may_clear_statements();
-            let more = extended::repreparing_cost(&reqs, &self.statements, cache, clears);
+            let unsettled = self.params.may_unsettle();
+            let more = extended::repreparing_cost(&reqs, &self.statements, cache, unsettled);
             unanswered += more.unanswered;
             let more = match self.shared.reserve(self.pool.counters(), more.all) {
                 Ok(more) => more,
@@ -228,14 +227,19 @@ where
         let conn = self.checkout.as_mut().expect("checked out above");
         // The status is of the last ReadyForQuery, and a Flush brings none.
         let failed_tx = conn.tx_status() == b'E' && !self.replies.block_ended();
-        let Tags { sets, acts } = self.params.tag_batch(&reqs, &self.statements);
+        let start = Start {
+            failed_tx,
+            key: &self.shared.statement_key,
+            path,
+        };
+        let tags = self.params.tag_batch(&reqs, &self.statements);
         let may_repeat = fresh && extended::repeatable(&reqs);
         let mut plan = extended::plan(
             &reqs,
             &mut self.statements,
             conn.statements_mut(),
-            failed_tx,
-            &acts,
+            start,
+            &tags,
             may_repeat,
         );
         if let Some(mut owed) = owed {
@@ -253,16 +257,15 @@ where
         // Here and not where a batch is sent: it may be sent twice.
         self.pool.counters().queries.add(plan.queries);
         if plan.described.is_empty() {
-            plan.tag_executes(sets);
+            plan.tag_executes(tags.sets);
             drop(reqs);
             return self.send_plan(plan, memory).await;
         }
-        plan.tag_executes(sets.iter().cloned());
+        plan.tag_executes(tags.sets.iter().cloned());
         self.replies.arm(std::mem::take(&mut plan.described));
         self.retry = Some(Retry {
             reqs,
-            sets,
-            acts,
+            tags,
             memory: memory.clone(),
             start: self.out.len(),
             stale: None,
@@ -286,8 +289,7 @@ where
     async fn send_again(&mut self, retry: Retry) -> Result<(), SessionError> {
         let Retry {
             reqs,
-            sets,
-            acts,
+            tags,
             memory,
             start,
             stale,
@@ -307,6 +309,9 @@ where
             return self.give_up(error, at, ready).await;
         }
         let conn = self.checkout.as_mut().expect("a retry needs a connection");
+        let key = &self.shared.statement_key;
+        // As the first time: nothing has run.
+        let path = self.params.batch_path(key, Some(conn.session()));
         let server = conn.statements_mut();
         server.remove(statement);
         if self.replies.rewind(&mut self.statements, server).is_err() {
@@ -316,15 +321,14 @@ where
         let later = self.out.split_off(at);
         self.out.truncate(start);
         self.out.unsplit(later);
-        let mut plan = extended::plan(
-            &reqs,
-            &mut self.statements,
-            conn.statements_mut(),
-            false,
-            &acts,
-            false,
-        );
-        plan.tag_executes(sets);
+        let start = Start {
+            failed_tx: false,
+            key,
+            path,
+        };
+        let (client, server) = (&mut self.statements, conn.statements_mut());
+        let mut plan = extended::plan(&reqs, client, server, start, &tags, false);
+        plan.tag_executes(tags.sets);
         drop(reqs);
         self.pool.counters().reprepared.inc();
         self.send_plan(plan, memory).await

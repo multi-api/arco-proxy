@@ -252,6 +252,11 @@ pub fn is_transaction_exit(sql: &[u8]) -> Option<bool> {
     Some(exit)
 }
 
+/// Whether statement text begins with one of `words`, comments and semicolons skipped.
+pub(crate) fn first_word_is(sql: &[u8], words: &[&str]) -> bool {
+    matches!(statement(sql).next(), Some(Ok(t)) if words.iter().any(|w| t.is(w)))
+}
+
 /// Whether statement text is a `ROLLBACK TO [SAVEPOINT]`.
 pub(crate) fn rolls_back_to(sql: &[u8]) -> bool {
     let mut toks = statement(sql);

@@ -11,6 +11,7 @@ use rand::rngs::OsRng;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use super::path::PathInForce;
 use super::rewrite::{put_cstr, split_cstr};
 use crate::memory::Reservation;
 use crate::session::params::Effect;
@@ -37,13 +38,17 @@ impl StatementKey {
         Self(Zeroizing::new(key))
     }
 
+    fn hmac(&self) -> Hmac<Sha256> {
+        <Hmac<Sha256> as Mac>::new_from_slice(&self.0[..]).expect("HMAC takes any key length")
+    }
+
     /// What stands for the `search_path` of a client in the ids of its statements: a long one is read once for a batch, not
     /// for each `Parse`. The digest is longer than any path that stands for itself.
     pub(crate) fn path<'a>(&self, search_path: &'a str) -> Cow<'a, str> {
         if search_path.len() <= 64 {
             return Cow::Borrowed(search_path);
         }
-        let mut h = Hmac::<Sha256>::new_from_slice(&self.0[..]).expect("HMAC takes any key length");
+        let mut h = self.hmac();
         h.update(search_path.as_bytes());
         let mut out = String::from("digest");
         for b in h.finalize().into_bytes() {
@@ -59,54 +64,63 @@ impl fmt::Debug for StatementKey {
     }
 }
 
+/// The digest of a statement's query text and parameter type OIDs.
+fn content(key: &StatementKey, query: &[u8], param_types: &[u32]) -> [u8; 32] {
+    let mut h = key.hmac();
+    // The length keeps (text, types) pairs from colliding by concatenation.
+    h.update(&(query.len() as u64).to_be_bytes());
+    h.update(query);
+    for t in param_types {
+        h.update(&t.to_be_bytes());
+    }
+    h.finalize().into_bytes().into()
+}
+
 /// Identifies a statement by its content: HMAC-SHA-256 under the process's [`StatementKey`] over the query text, the
-/// parameter type OIDs and the client's `search_path` when it prepared the statement, truncated to 64 bits. The same
+/// parameter type OIDs and the `search_path` in force where it is prepared, truncated to 64 bits. The same
 /// text under the same search path gives the same id for every client of the process; clients with different search
 /// paths, whose names may resolve to differently shaped tables, never share a server-side statement. Without the key
 /// nobody can predict the id, or the server-side name, of a statement.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct StatementId(u64);
+pub struct StatementId {
+    hash: u64,
+    /// The path was not known: nobody else gets this id.
+    unshared: bool,
+}
 
 impl StatementId {
-    fn of(
-        key: &StatementKey,
-        query: &[u8],
-        param_types: &[u32],
-        search_path: Option<&str>,
-    ) -> Self {
-        let mut h =
-            <Hmac<Sha256> as Mac>::new_from_slice(&key.0[..]).expect("HMAC takes any key length");
-        // Length prefixes keep (text, types, path) triples from colliding by concatenation.
-        h.update(&(query.len() as u64).to_be_bytes());
-        h.update(query);
-        h.update(&(param_types.len() as u64).to_be_bytes());
-        for t in param_types {
-            h.update(&t.to_be_bytes());
-        }
-        // No tracked value (the server's default) is told apart from every value, the empty one included.
+    /// `content`: [`content`] of the statement. So its text is not read again when only the path is another.
+    fn of(key: &StatementKey, content: &[u8; 32], search_path: PathInForce<'_>) -> Self {
+        let mut h = key.hmac();
+        h.update(content);
+        // The server's default is told apart from every value, the empty one included.
         match search_path {
-            None => h.update(&[0]),
-            Some(path) => {
+            PathInForce::Default => h.update(&[0]),
+            PathInForce::Is(path) => {
                 h.update(&[1]);
-                h.update(&(path.len() as u64).to_be_bytes());
                 h.update(path.as_bytes());
+            }
+            PathInForce::Unknown(n) => {
+                h.update(&[2]);
+                h.update(&n.to_be_bytes());
             }
         }
         let d = h.finalize().into_bytes();
-        Self(u64::from_be_bytes([
-            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-        ]))
+        Self {
+            hash: u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]),
+            unshared: matches!(search_path, PathInForce::Unknown(_)),
+        }
     }
 
     /// The statement's name on the server: `ARCO_` and 16 lowercase hex digits.
     pub fn server_name(&self) -> String {
-        format!("ARCO_{:016x}", self.0)
+        format!("ARCO_{:016x}", self.hash)
     }
 }
 
 impl fmt::Debug for StatementId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "StatementId({:016x})", self.0)
+        write!(f, "StatementId({:016x})", self.hash)
     }
 }
 
@@ -114,6 +128,7 @@ impl fmt::Debug for StatementId {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ParseBody {
     id: StatementId,
+    content: [u8; 32],
     /// The payload after the name: query, NUL, parameter count, OIDs.
     tail: Bytes,
     /// Of a named statement, which is bound again and again.
@@ -122,13 +137,13 @@ pub struct ParseBody {
 
 impl ParseBody {
     /// Splits a `Parse` payload into the statement name (raw bytes, as on the wire) and the body; `None` if it is
-    /// malformed. `search_path`: the client's value in force (as SQL text), `None` if it never set one.
+    /// malformed. `search_path`: the one in force where the statement is prepared.
     ///
     /// The parts are slices of `payload`, so what is stored keeps its whole buffer: it must hold nothing else.
     pub fn decode(
         payload: &Bytes,
         key: &StatementKey,
-        search_path: Option<&str>,
+        search_path: PathInForce<'_>,
     ) -> Option<(Bytes, ParseBody)> {
         let (name, rest) = split_cstr(payload)?;
         let (query, after) = split_cstr(rest)?;
@@ -143,12 +158,22 @@ impl ParseBody {
             .iter()
             .map(|c| u32::from_be_bytes(*c))
             .collect();
+        let content = content(key, query, &oids);
         let body = ParseBody {
-            id: StatementId::of(key, query, &oids, search_path),
+            id: StatementId::of(key, &content, search_path),
+            content,
             tail: payload.slice_ref(rest),
             effect: (!name.is_empty()).then(|| Effect::of(query)),
         };
         Some((payload.slice_ref(name), body))
+    }
+
+    /// The same statement, prepared under `search_path`.
+    pub(crate) fn under(&self, key: &StatementKey, search_path: PathInForce<'_>) -> Self {
+        Self {
+            id: StatementId::of(key, &self.content, search_path),
+            ..self.clone()
+        }
     }
 
     pub fn id(&self) -> StatementId {
@@ -334,6 +359,18 @@ impl ClientStatements {
         Some((name, entry))
     }
 
+    /// `client_name` stands for `parse` from now on, the same statement under another path. Returns what it stood for, for
+    /// [`Self::restore`].
+    pub(crate) fn replace(
+        &mut self,
+        client_name: &[u8],
+        parse: ParseBody,
+    ) -> Option<(Bytes, Entry)> {
+        let (name, was) = self.take(client_name)?;
+        self.insert_reserved(name.clone(), parse, was.1._memory.clone());
+        Some((name, was))
+    }
+
     pub(crate) fn restore(&mut self, client_name: Bytes, entry: Entry) {
         let name_len = client_name.len();
         self.bytes += name_len + entry.1.cost();
@@ -371,6 +408,8 @@ pub struct ServerStatements {
     /// Bumped by `clear`, so that undo records taken before it are ignored.
     generation: u64,
     distrusted: bool,
+    /// There may be some that are nobody else's.
+    unshared: bool,
 }
 
 impl fmt::Debug for ServerStatements {
@@ -392,6 +431,7 @@ impl ServerStatements {
             by_age: BTreeMap::new(),
             generation: 0,
             distrusted: false,
+            unshared: false,
         }
     }
 
@@ -421,7 +461,26 @@ impl ServerStatements {
         self.clock += 1;
         self.last_use.insert(id, self.clock);
         self.by_age.insert(self.clock, id);
+        self.unshared |= id.unshared;
         evicted
+    }
+
+    /// Whether some were prepared under a path that was not known. They are of no use once their transaction is over.
+    pub(crate) fn has_unshared(&self) -> bool {
+        self.unshared && self.last_use.keys().any(|id| id.unshared)
+    }
+
+    /// Forgets those of [`Self::has_unshared`]; the caller must close them on the server.
+    pub(crate) fn take_unshared(&mut self) -> Vec<StatementId> {
+        if !std::mem::take(&mut self.unshared) {
+            return Vec::new();
+        }
+        let all = self.last_use.keys().copied();
+        let ids: Vec<StatementId> = all.filter(|id| id.unshared).collect();
+        for id in &ids {
+            self.remove(*id);
+        }
+        ids
     }
 
     pub fn clear(&mut self) {
@@ -429,6 +488,7 @@ impl ServerStatements {
         self.by_age.clear();
         self.generation += 1;
         self.distrusted = false;
+        self.unshared = false;
     }
 
     /// The connection may have others besides, until the next [`Self::clear`]. It is not for another transaction.
@@ -596,6 +656,50 @@ mod tests {
         let other = parse_payload("s", "select * from t where id = $1a", &[]);
         let shifted = decode_bytes(&other, &key(), Some("")).unwrap().1.id();
         assert_ne!(id(Some("a")), shifted);
+    }
+
+    /// Two clients, or two transactions of one, whose path is not known: neither has the statement of the other, nor of anyone
+    /// who has a path.
+    #[test]
+    fn an_unknown_path_is_nobody_elses() {
+        let payload = parse_payload("s", "select * from t", &[]);
+        let id = |path: PathInForce<'_>| {
+            let body = ParseBody::decode(&payload.clone().into(), &key(), path);
+            body.unwrap().1.id()
+        };
+        let (one, two) = (PathInForce::unknown(), PathInForce::unknown());
+        assert_ne!(one, two);
+        let ids = [one, two, PathInForce::Default, PathInForce::Is("a")].map(id);
+        let names: std::collections::HashSet<_> = ids.iter().map(|i| i.server_name()).collect();
+        assert_eq!(names.len(), 4);
+        assert_eq!(id(one), ids[0]);
+    }
+
+    #[test]
+    fn unshared_statements_are_handed_out_once() {
+        let of = |path| {
+            let payload = parse_payload("s", "select 1", &[]);
+            let body = ParseBody::decode(&payload.into(), &key(), path);
+            body.unwrap().1.id()
+        };
+        let shared = of(PathInForce::Default);
+        let own = [(); 3].map(|()| of(PathInForce::unknown()));
+        let mut s = ServerStatements::new(4);
+        s.insert(shared);
+        assert!(!s.has_unshared());
+        for id in own {
+            assert_eq!(s.insert(id), None);
+        }
+        assert!(s.has_unshared());
+        s.remove(own[2]);
+        let mut taken = s.take_unshared();
+        taken.sort_unstable();
+        let mut want = own[..2].to_vec();
+        want.sort_unstable();
+        assert_eq!(taken, want);
+        assert!(!s.has_unshared() && s.take_unshared().is_empty());
+        assert_eq!(s.len(), 1);
+        assert!(s.contains(shared));
     }
 
     #[test]

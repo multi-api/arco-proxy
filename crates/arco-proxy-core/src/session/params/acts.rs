@@ -33,10 +33,10 @@ impl Acts {
         self.portals.get(cut(portal)).copied().unwrap_or_default()
     }
 
-    /// Whether any of them clears the statements.
+    /// Whether any of them clears the statements, or may.
     pub(super) fn may_clear(&self) -> bool {
         let mut all = self.portals.values().chain([&self.unnamed]);
-        all.any(|a| *a == Act::ClearsStatements)
+        all.any(|a| a.clears() || *a == Act::Unforeseen)
     }
 }
 

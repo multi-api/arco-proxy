@@ -14,8 +14,8 @@ use crate::session::params::{Act, Effect, SetStmt};
 #[cfg(doc)]
 use crate::session::startup::MAX_SHOWN_NAME;
 use crate::session::statements::{
-    ClientStatements, ParseBody, STATEMENT_OVERHEAD, ServerStatements, StatementId, StatementKey,
-    kept_cost, split_cstr,
+    ClientStatements, ParseBody, PathInForce, STATEMENT_OVERHEAD, ServerStatements, StatementId,
+    StatementKey, kept_cost, split_cstr,
 };
 
 /// A decoded frontend message of a batch.
@@ -165,15 +165,15 @@ pub(crate) struct PlanCost {
 /// The [`PlanCost`] of the `Parse`s, `Bind`s and `Describe`s of named statements. Those of a name that is in use, or of none,
 /// are answered with an error. If the connection lacks the statement, it is prepared first, and another closed for it. A
 /// connection keeps the `cache` statements it used last, so one batch prepares each of its statements at most once, unless
-/// there are more, or something in the batch clears them all: then it can happen at every message. `clears`: a statement or
-/// portal of an earlier batch may do that.
+/// there are more, or something in the batch clears them all or moves the `search_path`: then it can happen at every
+/// message. `unsettled`: a statement or portal of an earlier batch may do that.
 pub(crate) fn repreparing_cost(
     reqs: &[Request],
     client: &ClientStatements,
     cache: usize,
-    clears: bool,
+    unsettled: bool,
 ) -> PlanCost {
-    if clears || reqs.iter().any(|r| clears_statements(r, client)) {
+    if unsettled || reqs.iter().any(|r| unsettles(r, client)) {
         return clearing_cost(reqs);
     }
     // The names this batch changes.
@@ -224,17 +224,17 @@ pub(crate) fn repreparing_cost(
     }
 }
 
-/// Whether the message brings a statement that clears all statements, or binds one the client has.
-fn clears_statements(r: &Request, client: &ClientStatements) -> bool {
-    let act = match r {
+/// Whether the message brings a statement that [unsettles](Effect::unsettles) what comes behind it, or binds one the client
+/// has.
+fn unsettles(r: &Request, client: &ClientStatements) -> bool {
+    match r {
         Request::Parse { body, .. } => match body.effect() {
-            Some(effect) => effect.act,
-            None => Act::of(body.query()),
+            Some(effect) => effect.unsettles(),
+            None => Effect::of(body.query()).unsettles(),
         },
-        Request::Bind { stmt, .. } => client.effect(stmt).map_or(Act::Other, |e| e.act),
-        _ => Act::Other,
-    };
-    act == Act::ClearsStatements
+        Request::Bind { stmt, .. } => client.effect(stmt).is_some_and(Effect::unsettles),
+        _ => false,
+    }
 }
 
 /// [`repreparing_cost`] of a batch that clears the statements on its way, not looked at closely: every message that names
@@ -259,11 +259,12 @@ fn clearing_cost(reqs: &[Request]) -> PlanCost {
 }
 
 /// Decodes a message of a batch. Messages whose names the proxy reads are checked in full. Names stay bytes, as
-/// PostgreSQL compares them, and are slices of the message, which has a buffer of its own ([`detached`]). `search_path`: the client's value in force, part of a statement's identity.
+/// PostgreSQL compares them, and are slices of the message, which has a buffer of its own ([`detached`]). `search_path`: the one in
+/// force, part of a statement's identity.
 pub(crate) fn decode(
     msg: Message,
     key: &StatementKey,
-    search_path: Option<&str>,
+    search_path: PathInForce<'_>,
 ) -> Result<Request, &'static str> {
     Ok(match msg.tag {
         b'P' => {

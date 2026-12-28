@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-use super::super::statements::{self, Lexer, MAX_NAME_BYTES, Tok, Token};
+use super::super::statements::{self, Lexer, MAX_NAME_BYTES, PathInForce, Tok, Token};
 use super::MAX_PARAM_BYTES;
 
 /// What a statement does to the session's parameters. `Debug` shows no value.
@@ -32,6 +32,22 @@ impl SetStmt {
             Self::Reset { name } => name.len(),
             Self::ResetAll | Self::Local | Self::Unreadable | Self::TooMany => 0,
         }
+    }
+
+    /// The `search_path` it leaves in force on its connection, if it changes that. A `RESET` gives the server's, also to a
+    /// client that gave another at login.
+    pub(crate) fn path(&self) -> Option<PathInForce<'_>> {
+        match self {
+            Self::Set { name, value } if name == "search_path" => Some(PathInForce::Is(value)),
+            Self::Reset { name } if name == "search_path" => Some(PathInForce::Default),
+            Self::ResetAll => Some(PathInForce::Default),
+            _ => None,
+        }
+    }
+
+    /// Whether the `search_path` can be another after it.
+    pub(super) fn moves_path(&self) -> bool {
+        matches!(self, Self::Unreadable | Self::TooMany) || self.path().is_some()
     }
 
     /// Its record. There is one for all of a kind that has neither name nor value.
@@ -71,25 +87,48 @@ impl fmt::Debug for SetStmt {
 pub(crate) enum Act {
     #[default]
     Other,
-    /// `DISCARD ALL` or `DEALLOCATE ALL`: no prepared statement is left.
+    /// `DEALLOCATE ALL`: no prepared statement is left.
     ClearsStatements,
-    /// `ROLLBACK`, `COMMIT` and the like: a failed transaction block is failed no more.
+    /// `DISCARD ALL`: the same, and the settings are the server's.
+    DiscardsAll,
+    /// `ROLLBACK` and the like: a failed transaction block is failed no more.
     EndsFailedBlock,
+    /// So it is after a `COMMIT`. What was set in a block that had not failed stays.
+    Commits,
     /// So it is after a `ROLLBACK TO SAVEPOINT`, but the block goes on.
     RollsBackTo,
+    /// `CALL` or `DO`, which may commit or roll back what came before it.
+    Calls,
+    /// Nobody knows: it is run through a portal that is not remembered, or is the unnamed statement of an earlier
+    /// transaction.
+    Unforeseen,
 }
 
 impl Act {
     pub(crate) fn of(sql: &[u8]) -> Self {
+        let begins = |words| statements::first_word_is(sql, words);
         if statements::clears_all(sql) {
-            Self::ClearsStatements
+            match begins(&["discard"]) {
+                true => Self::DiscardsAll,
+                false => Self::ClearsStatements,
+            }
         } else if statements::rolls_back_to(sql) {
             Self::RollsBackTo
         } else if statements::is_transaction_exit(sql) == Some(true) {
-            Self::EndsFailedBlock
+            match begins(&["commit", "end"]) {
+                true => Self::Commits,
+                false => Self::EndsFailedBlock,
+            }
+        } else if begins(&["call", "do"]) {
+            Self::Calls
         } else {
             Self::Other
         }
+    }
+
+    /// Whether no prepared statement is left.
+    pub(crate) fn clears(self) -> bool {
+        matches!(self, Self::ClearsStatements | Self::DiscardsAll)
     }
 }
 
@@ -111,6 +150,17 @@ impl Effect {
             set: set.map(SetStmt::record),
             act: Act::of(sql),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&self) -> Option<&SetStmt> {
+        self.set.as_deref()
+    }
+
+    /// Whether what a batch prepares behind it is not what it would be without it: it clears the statements, or moves the
+    /// `search_path`.
+    pub(crate) fn unsettles(&self) -> bool {
+        self.act.clears() || self.set.as_ref().is_some_and(|s| s.moves_path())
     }
 
     /// Bytes it takes beyond its own size.

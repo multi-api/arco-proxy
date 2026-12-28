@@ -432,7 +432,7 @@ async fn replay(params: &SessionParams, conn: &mut ServerConn) -> Result<(), Ser
 async fn put_back<C: Connector<Conn = ServerConn>>(mut conn: Checkout<C>) -> Instant {
     conn.compare_session();
     if conn.session().is_dirty() {
-        match tokio::time::timeout(ROLLBACK_TIMEOUT, conn.simple(RESET_SESSION)).await {
+        match tokio::time::timeout(ROLLBACK_TIMEOUT, conn.reset(RESET_SESSION)).await {
             Ok(Ok(())) if conn.tx_status() == b'I' => conn.session_mut().clear(),
             _ => {
                 conn.discard();

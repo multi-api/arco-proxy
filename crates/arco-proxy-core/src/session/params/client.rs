@@ -4,7 +4,9 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 
 use super::super::extended::{Replies, Request, query_text};
-use super::super::statements::{ClientStatements, split_cstr};
+use super::super::statements::{
+    BatchPath, ClientStatements, PathInForce, StatementKey, split_cstr,
+};
 use super::acts::Acts;
 use super::ask::{Known, answer};
 use super::classify::tracks;
@@ -72,6 +74,8 @@ pub(crate) struct SessionParams {
     doubt: bool,
     /// A `SET` that the proxy cannot read ran in this transaction.
     unreadable: bool,
+    /// So did one of another client, which was the unnamed statement: see `foreign`.
+    foreign_set: bool,
     /// The names this transaction's statements may have set, run or not.
     touched: Touched,
     /// `client` as it was before this transaction first changed it.
@@ -126,6 +130,7 @@ impl SessionParams {
             restored: false,
             doubt: false,
             unreadable: false,
+            foreign_set: false,
             touched: Touched::default(),
             before: None,
             told_before: Some(BTreeMap::new()),
@@ -232,20 +237,37 @@ impl SessionParams {
         }
     }
 
-    /// The client's `search_path` in force (SQL text), counting changes held by the open transaction; `None` if
-    /// it has none, so the server's default applies.
-    pub(crate) fn search_path(&self) -> Option<&str> {
-        for h in self.held.iter().rev() {
-            match &*h.stmt {
-                SetStmt::Set { name, value } if name == "search_path" => return Some(value),
-                SetStmt::Reset { name } if name == "search_path" => {
-                    return self.startup.get("search_path");
-                }
-                SetStmt::ResetAll => return self.startup.get("search_path"),
-                _ => {}
-            }
+    /// The `search_path` in force on `server`, the connection the client holds, counting changes held by the open transaction;
+    /// without one, that of its next transaction. Each time it is not known it is another.
+    pub(crate) fn search_path<'a>(&'a self, server: Option<&'a ServerSession>) -> PathInForce<'a> {
+        if self.path_unknown() {
+            return PathInForce::unknown();
         }
-        self.client.get("search_path")
+        let held = self.held.iter().rev().find_map(|h| h.stmt.path());
+        // Not the client's record: after a `RESET` that was committed `AND CHAIN` it has the value of the login.
+        let record = server.map_or(&self.client, |s| &s.state);
+        held.unwrap_or_else(|| record.get("search_path").into())
+    }
+
+    /// Whether the transaction may have changed the `search_path` in a way the proxy cannot follow. Up to its end: what is
+    /// set after that can be undone as well. The connection is marked.
+    fn path_unknown(&self) -> bool {
+        let touched = self.touched.over || self.touched.touches("search_path");
+        self.unreadable || self.foreign_set || (self.doubt && touched)
+    }
+
+    /// Whether going back in the transaction can bring another `search_path`.
+    fn path_changed(&self) -> bool {
+        self.path_unknown() || self.held.iter().any(|h| h.stmt.path().is_some())
+    }
+
+    /// [`Self::search_path`] at the start of a batch, to be followed through it.
+    pub(crate) fn batch_path(
+        &self,
+        key: &StatementKey,
+        server: Option<&ServerSession>,
+    ) -> BatchPath {
+        BatchPath::new(key, self.search_path(server), self.path_changed())
     }
 
     /// The SQL that brings `server` to the client's parameters, `None` if nothing differs.
@@ -356,6 +378,7 @@ impl SessionParams {
         self.doubt = false;
         self.unreadable = false;
         self.foreign = false;
+        self.foreign_set = false;
     }
 
     /// What this transaction does to the settings is no longer known. The server is asked when it ends, and the
@@ -449,7 +472,11 @@ impl SessionParams {
                     let (s, act) = if stmt.is_empty() {
                         self.mixed |= !tracks(self.unnamed.as_deref()) && !begins;
                         self.foreign |= !self.unnamed_ours;
-                        (self.unnamed.clone(), self.acts.unnamed)
+                        let act = match self.unnamed_ours {
+                            true => self.acts.unnamed,
+                            false => Act::Unforeseen,
+                        };
+                        (self.unnamed.clone(), act)
                     } else {
                         let effect = parsed.get(&stmt[..]).copied();
                         let effect = effect.or_else(|| statements.effect(stmt));
@@ -462,7 +489,10 @@ impl SessionParams {
                     if let Some(stmt) = &s {
                         self.touched.add(stmt);
                     }
-                    self.remember_portal(portal, s);
+                    let act = match self.remember_portal(portal, s) {
+                        true => act,
+                        false => Act::Unforeseen,
+                    };
                     self.acts.bind(portal, act);
                 }
                 Request::Close {
@@ -501,23 +531,26 @@ impl SessionParams {
         }
     }
 
-    /// Whether an `Execute` of the next batch can run a statement of an earlier one that clears the statements.
-    pub(crate) fn may_clear_statements(&self) -> bool {
-        self.acts.may_clear()
+    /// Whether an `Execute` of the next batch can run a statement of an earlier one that [unsettles](Effect::unsettles) what
+    /// comes behind it, or go back to before such a one.
+    pub(crate) fn may_unsettle(&self) -> bool {
+        let mut sets = self.portals.values().chain(&self.unnamed);
+        self.acts.may_clear() || self.path_changed() || sets.any(|s| s.moves_path())
     }
 
-    /// `portal` was bound to a statement that does `stmt`.
-    fn remember_portal(&mut self, portal: &[u8], stmt: Option<Arc<SetStmt>>) {
+    /// `portal` was bound to a statement that does `stmt`. Returns whether that will be known.
+    fn remember_portal(&mut self, portal: &[u8], stmt: Option<Arc<SetStmt>>) -> bool {
         self.forget_portal(portal);
-        let Some(stmt) = stmt else { return };
+        let Some(stmt) = stmt else { return true };
         let bytes = self.portal_bytes + portal.len() + stmt.len();
-        if portal.len() <= MAX_PORTAL_NAME
+        let fits = portal.len() <= MAX_PORTAL_NAME
             && self.portals.len() < MAX_PORTALS
-            && bytes <= MAX_PARAM_BYTES
-        {
+            && bytes <= MAX_PARAM_BYTES;
+        if fits {
             self.portals.insert(portal.to_vec(), stmt);
             self.portal_bytes = bytes;
         }
+        fits
     }
 
     /// `portal` is no more, or another.
@@ -653,7 +686,10 @@ impl SessionParams {
                             self.lose_track(server);
                         }
                         // Nothing says that the value is the client's to keep.
-                        None if self.foreign => server.mark_dirty(),
+                        None if self.foreign => {
+                            self.foreign_set = true;
+                            server.mark_dirty();
+                        }
                         None => {
                             self.touched.mask();
                             self.lose_track(server);
@@ -668,7 +704,8 @@ impl SessionParams {
                     }
                     b"ROLLBACK" => {
                         // A ROLLBACK TO SAVEPOINT has the same tag and leaves the block open.
-                        if act == Act::EndsFailedBlock || !self.savepoint {
+                        let ends = matches!(act, Act::EndsFailedBlock | Act::Commits);
+                        if ends || !self.savepoint {
                             self.touched.back_to_begin();
                         } else {
                             self.touched.back_to_savepoint();
@@ -697,6 +734,7 @@ impl SessionParams {
                         self.touched.committed();
                         self.doubt = false;
                         self.unreadable = false;
+                        self.foreign_set = false;
                         server.state = ParamState::default();
                         server.dirty = false;
                         // For the values it leaves.

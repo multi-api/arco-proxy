@@ -354,7 +354,12 @@ impl ServerConn {
 
     /// Outside a transaction: marks the session parameters unless what the server last reported goes with their record.
     /// Returns the names of those that do not.
+    ///
+    /// It is marked as well if it has statements that were for the transaction only: they are closed with the reset.
     pub(crate) fn compare_session(&mut self) -> Vec<String> {
+        if self.statements.has_unshared() {
+            self.session.mark_dirty();
+        }
         self.session.compare(&self.params)
     }
 
@@ -596,6 +601,20 @@ impl ServerConn {
     /// ReadyForQuery (so it stays usable) and `Fatal { sqlstate }` is returned afterwards.
     pub async fn simple(&mut self, sql: &str) -> Result<(), ServerError> {
         self.query(sql, |_| {}).await
+    }
+
+    /// [`Self::simple`], and closes the statements that nobody can use after their transaction, in the same round trip.
+    pub(crate) async fn reset(&mut self, sql: &str) -> Result<(), ServerError> {
+        let mut out = BytesMut::new();
+        for id in self.statements.take_unshared() {
+            let target = [b"S", id.server_name().as_bytes(), b"\0"].concat();
+            write_message(&mut out, b'C', &target);
+        }
+        if !out.is_empty() {
+            // The query flushes the replies, and they are passed over with its own.
+            self.send(&out).await?;
+        }
+        self.simple(sql).await
     }
 
     /// Runs `sql`, a query of the proxy's own, as [`Self::simple`] does, and returns the rows of all its statements in

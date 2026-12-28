@@ -1,6 +1,7 @@
 use super::super::tests::{pairs, state};
 use super::super::{MAX_PARAMS, startup_state};
 use super::*;
+use crate::session::statements::PathInForce;
 
 fn cc(tag: &str) -> Message {
     let mut p = tag.as_bytes().to_vec();
@@ -302,7 +303,12 @@ fn search_path_is_the_effective_value() {
     let startup = state(&[("search_path", "E'app'")]);
     let mut p = SessionParams::new(startup);
     let mut srv = ServerSession::default();
-    assert_eq!(p.search_path(), Some("E'app'"), "from the startup packet");
+    assert_eq!(
+        p.search_path(None),
+        PathInForce::Is("E'app'"),
+        "from the startup packet"
+    );
+    p.replayed(&mut srv);
     run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
     run(
         &mut p,
@@ -310,14 +316,22 @@ fn search_path_is_the_effective_value() {
         "set search_path = a",
         &[cc("SET"), rfq(b'T')],
     );
-    assert_eq!(p.search_path(), Some("a"), "held inside the transaction");
+    assert_eq!(
+        p.search_path(Some(&srv)),
+        PathInForce::Is("a"),
+        "held inside the transaction"
+    );
     run(
         &mut p,
         &mut srv,
         "set statement_timeout = 1",
         &[cc("SET"), rfq(b'T')],
     );
-    assert_eq!(p.search_path(), Some("a"), "other settings do not count");
+    assert_eq!(
+        p.search_path(Some(&srv)),
+        PathInForce::Is("a"),
+        "other settings do not count"
+    );
     run(
         &mut p,
         &mut srv,
@@ -325,9 +339,9 @@ fn search_path_is_the_effective_value() {
         &[cc("RESET"), rfq(b'T')],
     );
     assert_eq!(
-        p.search_path(),
-        Some("E'app'"),
-        "RESET returns to the startup value"
+        p.search_path(Some(&srv)),
+        PathInForce::Default,
+        "the server's, up to the end of the transaction"
     );
     run(
         &mut p,
@@ -336,21 +350,97 @@ fn search_path_is_the_effective_value() {
         &[cc("SET"), rfq(b'T')],
     );
     run(&mut p, &mut srv, "ROLLBACK", &[cc("ROLLBACK"), rfq(b'I')]);
-    assert_eq!(p.search_path(), Some("E'app'"), "rolled back");
+    assert_eq!(
+        p.search_path(None),
+        PathInForce::Is("E'app'"),
+        "rolled back"
+    );
     run(
         &mut p,
         &mut srv,
         "set search_path = c",
         &[cc("SET"), rfq(b'I')],
     );
-    assert_eq!(p.search_path(), Some("c"), "committed");
+    assert_eq!(p.search_path(None), PathInForce::Is("c"), "committed");
     run(&mut p, &mut srv, "BEGIN", &[cc("BEGIN"), rfq(b'T')]);
     run(&mut p, &mut srv, "RESET ALL", &[cc("RESET"), rfq(b'T')]);
-    assert_eq!(p.search_path(), Some("E'app'"), "RESET ALL held");
     assert_eq!(
-        SessionParams::new(ParamState::default()).search_path(),
-        None
+        p.search_path(Some(&srv)),
+        PathInForce::Default,
+        "RESET ALL held"
     );
+    // Its commit does not bring the value of the login back on this connection.
+    let chain = [cc("COMMIT"), rfq(b'T')];
+    run(&mut p, &mut srv, "COMMIT AND CHAIN", &chain);
+    assert_eq!(p.search_path(Some(&srv)), PathInForce::Default);
+    assert_eq!(p.search_path(None), PathInForce::Is("E'app'"));
+    assert_eq!(
+        SessionParams::new(ParamState::default()).search_path(None),
+        PathInForce::Default
+    );
+}
+
+/// From where the proxy lost sight of it up to the end of the transaction.
+#[test]
+fn a_path_is_known_again_after_the_transaction() {
+    let unknown = |p: &SessionParams, srv: &ServerSession| {
+        matches!(p.search_path(Some(srv)), PathInForce::Unknown(_))
+    };
+    let open = |tag: &str| [cc(tag), rfq(b'T')];
+    // Each statement with its tag, and whether the path is unknown after it.
+    let ways: [&[(&str, &str, bool)]; 7] = [
+        &[
+            ("set search_path = a", "SET", false),
+            ("savepoint s", "SAVEPOINT", false),
+            ("set search_path = b", "SET", false),
+            ("rollback to s", "ROLLBACK", true),
+            ("set search_path = c", "SET", true),
+            ("commit and chain", "COMMIT", true),
+        ],
+        &[
+            ("savepoint s", "SAVEPOINT", false),
+            ("reset all", "RESET", false),
+            ("rollback to s", "ROLLBACK", true),
+        ],
+        &[("set search_path = a -- c", "SET", true)],
+        &[("select 1; set search_path = a", "SET", true)],
+        &[
+            ("set search_path = a", "SET", false),
+            ("call p()", "CALL", true),
+        ],
+        // The path was not touched.
+        &[
+            ("savepoint s", "SAVEPOINT", false),
+            ("set statement_timeout = 1", "SET", false),
+            ("rollback to s", "ROLLBACK", false),
+        ],
+        &[
+            ("set search_path = a", "SET", false),
+            ("commit and chain", "COMMIT", false),
+            ("rollback and chain", "ROLLBACK", false),
+        ],
+    ];
+    for statements in ways {
+        for (end, tag) in [("commit", "COMMIT"), ("rollback", "ROLLBACK")] {
+            let mut p = SessionParams::new(ParamState::default());
+            let mut srv = ServerSession::default();
+            run(&mut p, &mut srv, "begin", &open("BEGIN"));
+            for (sql, tag, want) in statements {
+                run(&mut p, &mut srv, sql, &open(tag));
+                assert_eq!(unknown(&p, &srv), *want, "{sql}");
+                // It is closed along with the reset.
+                assert!(!want || srv.is_dirty(), "{sql}");
+            }
+            if unknown(&p, &srv) {
+                let twice = [p.search_path(Some(&srv)), p.search_path(Some(&srv))];
+                assert_ne!(twice[0], twice[1], "it may have changed in between");
+            }
+            run(&mut p, &mut srv, end, &[cc(tag), rfq(b'I')]);
+            // The session does it when the server was asked.
+            p.transaction_over();
+            assert!(!unknown(&p, &srv) && !matches!(p.search_path(None), PathInForce::Unknown(_)));
+        }
+    }
 }
 
 #[test]
@@ -504,9 +594,13 @@ fn executes_are_tagged_from_the_parse_behind_their_portal() {
         msg(b'E', v)
     };
     let mut statements = ClientStatements::new();
-    let body = ParseBody::decode(&parse("old", "set lock_timeout = 1").payload, &key, None)
-        .unwrap()
-        .1;
+    let body = ParseBody::decode(
+        &parse("old", "set lock_timeout = 1").payload,
+        &key,
+        PathInForce::Default,
+    )
+    .unwrap()
+    .1;
     statements.insert(b"old", body);
     let reqs: Vec<Request> = [
         parse("", "set statement_timeout = 1"),
@@ -520,7 +614,7 @@ fn executes_are_tagged_from_the_parse_behind_their_portal() {
         exec("nope"),
     ]
     .into_iter()
-    .map(|m| decode(m, &key, None).unwrap())
+    .map(|m| decode(m, &key, PathInForce::Default).unwrap())
     .collect();
     let mut p = SessionParams::new(ParamState::default());
     let lock = SetStmt::Set {
@@ -534,7 +628,7 @@ fn executes_are_tagged_from_the_parse_behind_their_portal() {
     // The unnamed statement carries over to the next batch.
     let next: Vec<Request> = [bind("", ""), exec("")]
         .into_iter()
-        .map(|m| decode(m, &key, None).unwrap())
+        .map(|m| decode(m, &key, PathInForce::Default).unwrap())
         .collect();
     assert_eq!(
         p.tag_batch(&next, &statements).sets,
@@ -568,7 +662,8 @@ fn a_batch_keeps_no_more_of_its_sets_than_a_transaction() {
         let mut stored = ClientStatements::new();
         for i in 0..many {
             let name = format!("s{i}");
-            let body = ParseBody::decode(&parse(&name, &sql(i)).payload, &key, None);
+            let body =
+                ParseBody::decode(&parse(&name, &sql(i)).payload, &key, PathInForce::Default);
             stored.insert(name.as_bytes(), body.unwrap().1);
         }
         let each = |f: &dyn Fn(usize) -> Vec<Message>| (0..many).flat_map(f).collect();
@@ -593,7 +688,7 @@ fn a_batch_keeps_no_more_of_its_sets_than_a_transaction() {
         for (kind, batch) in batches {
             let reqs: Vec<Request> = batch
                 .into_iter()
-                .map(|m| decode(m, &key, None).unwrap())
+                .map(|m| decode(m, &key, PathInForce::Default).unwrap())
                 .collect();
             let mut p = SessionParams::new(ParamState::default());
             let sets = p.tag_batch(&reqs, &stored).sets;
@@ -615,7 +710,7 @@ fn run_batch(
     sql: &[String],
     status: &[Message],
 ) {
-    use crate::session::extended::{decode, plan};
+    use crate::session::extended::{Start, decode, plan};
     use crate::session::statements::{ServerStatements, StatementKey};
     let key = StatementKey::from_bytes([1; 32]);
     let message = |tag, parts: &[&[u8]]| Message {
@@ -639,12 +734,17 @@ fn run_batch(
     reqs.push(message(b'S', &[]));
     let reqs: Vec<Request> = reqs
         .into_iter()
-        .map(|m| decode(m, &key, None).unwrap())
+        .map(|m| decode(m, &key, PathInForce::Default).unwrap())
         .collect();
     let mut client = ClientStatements::new();
     let mut prepared = ServerStatements::new(sql.len());
+    let start = Start {
+        failed_tx: false,
+        key: &key,
+        path: p.batch_path(&key, None),
+    };
     let tags = p.tag_batch(&reqs, &client);
-    let mut plan = plan(&reqs, &mut client, &mut prepared, false, &tags.acts, false);
+    let mut plan = plan(&reqs, &mut client, &mut prepared, start, &tags, false);
     plan.tag_executes(tags.sets);
     let mut replies = Replies::default();
     replies.push(plan.slots);
@@ -760,7 +860,7 @@ fn a_portal_with_a_long_name_is_not_known() {
     let mut tag = |messages: Vec<Message>| {
         let reqs: Vec<Request> = messages
             .into_iter()
-            .map(|m| decode(m, &key, None).unwrap())
+            .map(|m| decode(m, &key, PathInForce::Default).unwrap())
             .collect();
         p.tag_batch(&reqs, &ClientStatements::new()).sets
     };
@@ -929,7 +1029,7 @@ fn tag(p: &mut SessionParams, messages: Vec<Message>) {
     let key = StatementKey::from_bytes([1; 32]);
     let reqs: Vec<Request> = messages
         .into_iter()
-        .map(|m| decode(m, &key, None).unwrap())
+        .map(|m| decode(m, &key, PathInForce::Default).unwrap())
         .collect();
     p.tag_batch(&reqs, &ClientStatements::new());
 }
@@ -1555,9 +1655,13 @@ fn names_of_a_query_in_a_batch_and_of_a_stored_statement() {
     assert_eq!(asked(&p), ["x.a"]);
 
     let mut stored = ClientStatements::new();
-    let body = ParseBody::decode(&parse_of("s", "reset x.b").payload, &key, None);
+    let body = ParseBody::decode(
+        &parse_of("s", "reset x.b").payload,
+        &key,
+        PathInForce::Default,
+    );
     stored.insert(b"s", body.unwrap().1);
-    let bind = decode(bind_of("", "s"), &key, None).unwrap();
+    let bind = decode(bind_of("", "s"), &key, PathInForce::Default).unwrap();
     p.tag_batch(&[bind], &stored);
     assert_eq!(asked(&p), ["x.a", "x.b"]);
 }

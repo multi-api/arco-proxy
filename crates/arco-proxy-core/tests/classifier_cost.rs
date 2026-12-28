@@ -664,6 +664,20 @@ fn a_batch_reads_what_is_stored_once() {
         println!("{TIMES} Binds of {start}: {took:?}, of a short one {short:?}");
         assert!(took < 5 * short + Duration::from_millis(50), "{took:?}");
     }
+    // More than a connection keeps, so that each has to be prepared again.
+    let again = |comment: &str| {
+        let mut t = Transaction::new();
+        let name = |i: usize| format!("s{}", i % 250);
+        t.batch(
+            (0..250)
+                .map(|i| parse_named(&name(i), &format!("/*{comment}*/select {i}")))
+                .collect(),
+        );
+        time(&mut t, (0..TIMES).map(|i| bind_named(&name(i))).collect())
+    };
+    let (short, took) = (again(""), again(&comment[..200_000]));
+    println!("{TIMES} Binds that prepare again: {took:?}, of a short one {short:?}");
+    assert!(took < 5 * short + Duration::from_millis(50), "{took:?}");
     let parses = |mut t: Transaction| {
         let parse = |i| parse_named(&format!("s{i}"), "select 1");
         time(&mut t, (0..TIMES).map(parse).collect())

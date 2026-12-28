@@ -10,10 +10,11 @@ use super::request::{Request, query_text};
 use crate::memory::Reservation;
 use crate::protocol::{Message, close_complete, error_response, parse_complete};
 use crate::server::Outgoing;
-use crate::session::params::{Act, SetStmt};
+use crate::session::params::{Act, SetStmt, Tags};
 use crate::session::statements::{
-    ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, ServerStatements, StatementId, Stored,
-    is_transaction_exit, rewrite_bind_parts, rewrite_describe, touches_server_names,
+    BatchPath, ClientStatements, MAX_CLIENT_STATEMENTS, ParseBody, ServerStatements, StatementId,
+    StatementKey, Stored, is_transaction_exit, rewrite_bind_parts, rewrite_describe,
+    touches_server_names,
 };
 
 /// The portal the proxy executes to make the server fail at a given position. Nothing creates it.
@@ -73,6 +74,7 @@ pub(super) enum Undo {
         name: Bytes,
         generation: u64,
     },
+    /// Or it has another id now.
     ClientRemoved {
         name: Bytes,
         entry: (StatementId, Arc<Stored>),
@@ -171,24 +173,35 @@ pub(crate) fn repeatable(reqs: &[Request]) -> bool {
             })
 }
 
+/// What a batch finds where it runs.
+pub(crate) struct Start<'a> {
+    /// The connection's transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`.
+    pub(crate) failed_tx: bool,
+    pub(crate) key: &'a StatementKey,
+    /// The one its messages were decoded with, unless that was not known.
+    pub(crate) path: BatchPath,
+}
+
 /// Plans `reqs` against the client's statements and those of the server connection that will run them. Changes both
-/// maps as if every message succeeds; [`Replies`] undoes what fails or is skipped. `failed_tx`: the connection's
-/// transaction is aborted (status `E`), where PostgreSQL refuses every `Parse`. `acts`: what each `Execute` does, in
-/// order: the messages after it are planned for that. `may_repeat`: the batch can be sent
+/// maps as if every message succeeds; [`Replies`] undoes what fails or is skipped. `tags`: what each
+/// `Execute` does, in order: the messages after it are planned for that. `may_repeat`: the batch can be sent
 /// again, so [`Plan::described`] is wanted; it is empty otherwise.
 pub(crate) fn plan(
     reqs: &[Request],
     client: &mut ClientStatements,
     server: &mut ServerStatements,
-    failed_tx: bool,
-    acts: &[Act],
+    start: Start<'_>,
+    tags: &Tags,
     may_repeat: bool,
 ) -> Plan {
     let mut p = Planner {
         client,
         server,
-        failed_tx,
-        acts: acts.iter(),
+        failed_tx: start.failed_tx,
+        key: start.key,
+        path: start.path,
+        acts: tags.acts.iter(),
+        sets: tags.sets.iter(),
         may_repeat,
         shared_portals: HashMap::new(),
         described: Vec::new(),
@@ -289,7 +302,11 @@ struct Planner<'a> {
     client: &'a mut ClientStatements,
     server: &'a mut ServerStatements,
     failed_tx: bool,
+    key: &'a StatementKey,
+    /// Where the next message runs.
+    path: BatchPath,
     acts: std::slice::Iter<'a, Act>,
+    sets: std::slice::Iter<'a, Option<Arc<SetStmt>>>,
     may_repeat: bool,
     /// Portals this batch bound from a shared statement, and which: their `Execute` runs the proxy's statement.
     shared_portals: HashMap<&'a [u8], Named<'a>>,
@@ -322,7 +339,7 @@ impl<'a> Planner<'a> {
             }
             Request::Bind { stmt, msg } => {
                 self.shared_portals.remove(portal_name(msg));
-                if let Some(id) = self.statement(stmt) {
+                if let Some((id, undo)) = self.statement(stmt) {
                     self.shared_portals.insert(portal_name(msg), (id, stmt));
                     if self.may_repeat {
                         self.bound.push((id, stmt));
@@ -331,7 +348,7 @@ impl<'a> Planner<'a> {
                     for part in rewrite_bind_parts(msg, &id.server_name()) {
                         self.out.bytes(part);
                     }
-                    self.shared_slot(Kind::Server(Expect::Bind), Vec::new(), Some(id));
+                    self.shared_slot(Kind::Server(Expect::Bind), undo, Some(id));
                 }
             }
             Request::Describe {
@@ -339,14 +356,10 @@ impl<'a> Planner<'a> {
                 name,
                 msg,
             } if !name.is_empty() => {
-                if let Some(id) = self.statement(name) {
+                if let Some((id, undo)) = self.statement(name) {
                     self.describes((id, name));
                     self.out.bytes(rewrite_describe(msg, &id.server_name()));
-                    self.shared_slot(
-                        Kind::Server(Expect::DescribeStatement),
-                        Vec::new(),
-                        Some(id),
-                    );
+                    self.shared_slot(Kind::Server(Expect::DescribeStatement), undo, Some(id));
                 }
             }
             Request::Describe {
@@ -402,14 +415,16 @@ impl<'a> Planner<'a> {
     /// The `Execute` just planned changes what the rest of the batch finds. Should it fail, that is undone with it.
     fn act(&mut self) {
         let act = self.acts.next().copied().unwrap_or_default();
+        let set = self.sets.next().and_then(Option::as_deref);
+        self.path.ran(self.key, set, act, self.failed_tx);
         if let Some(slot) = self.slots.last_mut() {
             slot.act = act;
         }
         match act {
-            Act::ClearsStatements => self.clear(),
+            Act::ClearsStatements | Act::DiscardsAll => self.clear(),
             // Nothing to undo: if it fails, the rest is skipped.
-            Act::EndsFailedBlock | Act::RollsBackTo => self.failed_tx = false,
-            Act::Other => {}
+            Act::EndsFailedBlock | Act::Commits | Act::RollsBackTo => self.failed_tx = false,
+            Act::Calls | Act::Unforeseen | Act::Other => {}
         }
     }
 
@@ -457,6 +472,9 @@ impl<'a> Planner<'a> {
 
     /// A named `Parse`: recorded for the client, and prepared on the server unless the connection has it.
     fn parse(&mut self, name: &Bytes, body: &ParseBody, memory: Option<&Arc<Reservation>>) {
+        // It was decoded for the start of the batch.
+        let here = self.path.moved().then(|| self.here(body));
+        let body = here.as_ref().unwrap_or(body);
         let id = body.id();
         let duplicate = self.client.contains(name);
         // In a failed transaction PostgreSQL refuses a Parse before looking at the name, unless the statement ends
@@ -528,9 +546,18 @@ impl<'a> Planner<'a> {
         probe(&mut self.out, &mut self.slots, sqlstate, message);
     }
 
+    /// The statement as it is prepared where the next message runs.
+    fn here(&self, body: &ParseBody) -> ParseBody {
+        body.under(self.key, self.path.now())
+    }
+
     /// The server-side id of the client's statement `name`, prepared on the server first if the connection lacks
-    /// it; `None` (with a failure planned) if the client has no such statement.
-    fn statement(&mut self, name: &[u8]) -> Option<StatementId> {
+    /// it, and how to undo what that changed, if no slot has it yet; `None` (with a failure planned) if the client has no
+    /// such statement.
+    ///
+    /// The `search_path` can be another than when the client prepared it. What is prepared now has the id that goes with the
+    /// one in force, or others who have the path of before would get it.
+    fn statement(&mut self, name: &[u8]) -> Option<(StatementId, Vec<Undo>)> {
         let Some((id, body)) = self.client.get(name) else {
             self.fail(
                 "26000",
@@ -538,11 +565,28 @@ impl<'a> Planner<'a> {
             );
             return None;
         };
-        if !self.server.contains(id) {
-            let parse = body.message_parts(&id.server_name());
-            self.prepare(id, parse, Kind::Swallow(Expect::Parse), Vec::new());
+        if self.server.contains(id) {
+            return Some((id, Vec::new()));
         }
-        Some(id)
+        let body = self.here(&body);
+        let id = body.id();
+        let parse = body.message_parts(&id.server_name());
+        let mut undo = Vec::new();
+        if self.client.id(name) != Some(id) {
+            let generation = self.client.generation();
+            let was = self.client.replace(name, body);
+            undo.extend(was.map(|(name, entry)| Undo::ClientRemoved {
+                name,
+                entry,
+                generation,
+            }));
+            undo.shrink_to_fit();
+        }
+        if self.server.contains(id) {
+            return Some((id, undo));
+        }
+        self.prepare(id, parse, Kind::Swallow(Expect::Parse), undo);
+        Some((id, Vec::new()))
     }
 
     /// Sends `parse` for `id`, preceded by a `Close` of the statement the cache evicts for it.
@@ -581,6 +625,7 @@ mod tests {
     use super::super::tests::*;
     use super::*;
     use crate::protocol::ready_for_query;
+    use crate::session::statements::PathInForce;
 
     #[test]
     fn eviction_closes_in_the_same_batch() {
@@ -928,6 +973,51 @@ mod tests {
         );
         w.reply(vec![ok(b'3'), ok(b'3'), ok(b'n'), rfq()]);
         assert_eq!(tags(&w.seen()), "33nZ");
+    }
+
+    /// Where a batch moves the path, what it prepares behind it is another statement; so is one of before that the connection
+    /// lacks. If the batch fails first, all is as it was.
+    #[test]
+    fn what_is_prepared_goes_with_the_path_in_force() {
+        let under = |sql: &str| body(sql).under(&key(), PathInForce::Is("a")).id();
+        let (one, two) = (body("select 1").id(), body("select 2").id());
+        for fails in [false, true] {
+            let mut w = World::new(10);
+            w.client.insert(b"known", body("select 1"));
+            w.client.insert(b"lacking", body("select 2"));
+            w.server.insert(one);
+            // Of another client.
+            w.server.insert(body("select 3").id());
+            let to_server = w.send(vec![
+                parse("", "set search_path = a"),
+                bind(""),
+                execute(),
+                parse("new", "select 3"),
+                bind("known"),
+                bind("lacking"),
+                bind("lacking"),
+                ok(b'S'),
+            ]);
+            assert_eq!(tags(&to_server), "PBEPBPBBS");
+            assert_eq!(to_server[3].1, under("select 3").server_name());
+            assert_eq!(to_server[4].1, one.server_name(), "as in PostgreSQL");
+            for (_, name) in &to_server[5..8] {
+                assert_eq!(*name, under("select 2").server_name());
+            }
+            if fails {
+                w.reply(vec![ok(b'1'), ok(b'2'), err(), rfq()]);
+                assert_eq!(w.client.id(b"new"), None);
+                assert_eq!(w.client.id(b"lacking"), Some(two));
+                assert!(!w.server.contains(under("select 2")));
+            } else {
+                w.reply(vec![ok(b'1'), ok(b'2'), done("SET"), ok(b'1'), ok(b'2')]);
+                w.reply(vec![ok(b'1'), ok(b'2'), ok(b'2'), rfq()]);
+                assert_eq!(tags(&w.seen()), "12C1222Z");
+                assert_eq!(w.client.id(b"new"), Some(under("select 3")));
+                assert_eq!(w.client.id(b"lacking"), Some(under("select 2")));
+            }
+            assert!(!w.server.contains(two));
+        }
     }
 
     /// A batch waits for a reply only behind an `Execute` nobody can tell of, and only if something depends on it.

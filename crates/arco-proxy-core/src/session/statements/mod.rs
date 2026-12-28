@@ -6,11 +6,16 @@
 //! records which ones a server connection has, bounded by `prepared_cache_size` with least-recently-used eviction.
 //! A server connection never leaves its pool, so statements are only ever shared between clients of one pool.
 //!
+//! The `search_path` in force where a statement is prepared is part of its content ([`PathInForce`]), also when it is
+//! prepared once more because the connection lacks it. If the proxy does not know the path the statement is nobody
+//! else's: it is closed when its transaction ends, and the client's next use of it prepares it as any other.
+//!
 //! Nothing here logs or formats query text: `Debug` shows neither SQL nor statement names.
 
 mod lexer;
 mod maps;
 mod names;
+mod path;
 mod rewrite;
 
 pub(crate) use lexer::{Lexer, Tok, Token, is_one_piece};
@@ -22,7 +27,9 @@ pub(crate) use maps::{STATEMENT_OVERHEAD, kept_cost};
 pub use names::{
     Deallocate, is_server_name, is_transaction_exit, parse_deallocate, touches_server_names,
 };
-pub(crate) use names::{MAX_NAME_BYTES, clears_all, rolls_back_to};
+pub(crate) use names::{MAX_NAME_BYTES, clears_all, first_word_is, rolls_back_to};
+pub(crate) use path::BatchPath;
+pub use path::PathInForce;
 pub(crate) use rewrite::split_cstr;
 pub use rewrite::{rewrite_bind, rewrite_bind_parts, rewrite_describe, rewrite_parse};
 
@@ -37,7 +44,8 @@ mod tests {
         key: &StatementKey,
         search_path: Option<&str>,
     ) -> Option<(Bytes, ParseBody)> {
-        ParseBody::decode(&Bytes::copy_from_slice(payload.as_ref()), key, search_path)
+        let payload = Bytes::copy_from_slice(payload.as_ref());
+        ParseBody::decode(&payload, key, search_path.into())
     }
 
     pub(super) fn parse_payload(name: &str, sql: &str, types: &[u32]) -> Vec<u8> {
