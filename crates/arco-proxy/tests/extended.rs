@@ -908,6 +908,43 @@ async fn sql_prepare_works_within_a_transaction() {
     }
 }
 
+/// `DEALLOCATE ALL` within a transaction goes to the server, where it frees the statements other clients share too:
+/// they are prepared again when they are used.
+#[tokio::test]
+async fn deallocate_all_in_a_transaction_costs_other_clients_nothing() {
+    let Some(env) = setup("deallocall", "").await else {
+        return;
+    };
+    let (mut a, mut b) = (env.raw().await, env.raw().await);
+    let pid = "select pg_backend_pid()";
+    b.exchange(&[parse("s", "select n from t where n = $1", &[]), sync()])
+        .await;
+    let run = [bind("", "s", &["7"]), execute("", 0), sync()];
+    assert_eq!(values(&b.exchange(&run).await), ["7"]);
+    let held = values(&b.query(pid).await);
+
+    assert_eq!(values(&a.query(pid).await), held, "one server connection");
+    let on_server = "select count(*) from pg_prepared_statements where not from_sql";
+    assert_ne!(values(&a.query(on_server).await), ["0"]);
+    for sql in ["begin", "deallocate all"] {
+        assert_eq!(tags(&a.query(sql).await), "CZ", "{sql}");
+    }
+    assert_eq!(
+        values(&a.query(on_server).await),
+        ["0"],
+        "it went to the server"
+    );
+    assert_eq!(tags(&a.query("commit").await), "CZ");
+
+    let r = b.exchange(&run).await;
+    assert_eq!((&*tags(&r), values(&r)), ("2DCZ", vec!["7".to_string()]));
+    assert_eq!(
+        values(&b.query(pid).await),
+        held,
+        "still the same connection"
+    );
+}
+
 #[tokio::test]
 async fn sql_cannot_touch_shared_statement_names() {
     let Some(env) = setup("reserved", "").await else {

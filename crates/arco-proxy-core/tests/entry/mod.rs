@@ -109,7 +109,7 @@ pub fn scram_client(data: &[u8]) {
         .split(',')
         .filter_map(|a| a.strip_prefix("i=")?.parse::<u32>().ok())
         .max();
-    if asked.is_some_and(|i| i > MOST_ITERATIONS) {
+    if asked.is_some_and(|i| (MOST_ITERATIONS + 1..=10_000_000).contains(&i)) {
         return;
     }
     let _ = client.handle_server_first(&first);
@@ -117,6 +117,16 @@ pub fn scram_client(data: &[u8]) {
         client.verify_server_final(last).is_err(),
         "accepted an unproven server"
     );
+}
+
+/// The answer to a server that asks for `iterations`, and whether there is one.
+pub fn answers_scram(iterations: u32) -> bool {
+    let mut client = ScramClient::new(&Secret::new("right".into()));
+    let nonce = nonce_of(&client.client_first()).to_vec();
+    let first = format!("r=@more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i={iterations}");
+    client
+        .handle_server_first(&fill(first.as_bytes(), &nonce))
+        .is_ok()
 }
 
 /// Splits at the first NUL, which no SCRAM message has.

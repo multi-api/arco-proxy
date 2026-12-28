@@ -975,16 +975,23 @@ fn pool(name: &str, size: usize, password: &str) -> String {
     )
 }
 
+/// Skips the test, or fails it where `ARCO_DIFFERENTIAL_REQUIRED` says that it has to run.
+fn skip(why: &str) {
+    let required = std::env::var_os("ARCO_DIFFERENTIAL_REQUIRED").is_some();
+    assert!(!required, "the comparison did not run: {why}");
+    skipped(why);
+}
+
 #[tokio::test]
 async fn the_proxy_behaves_as_pgbouncer() {
     let Some(pg) = plain_pg() else {
-        return skipped("ARCO_TEST_PG is not set");
+        return skip("ARCO_TEST_PG is not set");
     };
     let Ok(bouncer) = std::env::var("ARCO_TEST_PGBOUNCER") else {
-        return skipped("ARCO_TEST_PGBOUNCER is not set (scripts/test-pgbouncer.sh up)");
+        return skip("ARCO_TEST_PGBOUNCER is not set (scripts/test-pgbouncer.sh up)");
     };
     if upstream_tls_wanted() {
-        return skipped("ARCO_TEST_UPSTREAM_TLS is 1");
+        return skip("ARCO_TEST_UPSTREAM_TLS is 1");
     }
     let (bouncer_host, bouncer_port) = bouncer.rsplit_once(':').expect("host:port");
     let mut passwords = BTreeMap::new();
@@ -1010,7 +1017,7 @@ async fn the_proxy_behaves_as_pgbouncer() {
     let only = std::env::var("ARCO_DIFFERENTIAL").ok();
     let mut wrong = String::new();
     let mut met = BTreeSet::new();
-    let mut steps = 0;
+    let (mut steps, mut left_out) = (0, 0);
     for script in scripts() {
         if only.as_ref().is_some_and(|only| only != script.name) {
             continue;
@@ -1026,7 +1033,6 @@ async fn the_proxy_behaves_as_pgbouncer() {
         clean(&pg, script.database).await;
         let other = play(&script, &at(bouncer_host, bouncer_port.parse().unwrap())).await;
         assert_eq!(arco.len(), other.len());
-        steps += arco.len();
         let names: BTreeSet<_> = arco.iter().map(|(step, _)| step).collect();
         assert_eq!(
             names.len(),
@@ -1037,19 +1043,28 @@ async fn the_proxy_behaves_as_pgbouncer() {
         if only.is_some() {
             println!("arco-proxy: {arco:#?}\npgbouncer: {other:#?}");
         }
-        let mut gone = BTreeSet::new();
+        let mut gone = BTreeMap::new();
         for ((step, arco), (_, other)) in arco.iter().zip(&other) {
             // Of a client that one of them has closed there is nothing left to compare.
             let who = step.split(':').next().expect("a client").to_string();
-            if gone.contains(&who) {
+            if let Some(by_pgbouncer) = gone.get(&who) {
+                left_out += 1;
+                // One that PgBouncer closed goes on with the proxy.
+                if *by_pgbouncer && step.ends_with(": (end)") {
+                    let row = arco
+                        .iter()
+                        .any(|m| m.starts_with("D ") && m.ends_with("end"));
+                    assert!(row, "{} / {step}: {arco:#?}", script.name);
+                }
                 continue;
             }
+            steps += 1;
             if arco != other
                 && [arco, other]
                     .iter()
                     .any(|o| o.last().is_some_and(|m| m == CLOSED))
             {
-                gone.insert(who);
+                gone.insert(who, arco.last().is_none_or(|m| m != CLOSED));
             }
             let known = KNOWN
                 .iter()
@@ -1075,7 +1090,8 @@ async fn the_proxy_behaves_as_pgbouncer() {
         }
     }
     println!(
-        "{steps} steps compared with PostgreSQL {version}, {} known differences",
+        "{steps} steps compared with PostgreSQL {version}, {} known differences; {left_out} steps left out after one of the \
+         two had closed the client",
         met.len()
     );
     assert!(wrong.is_empty(), "{wrong}");

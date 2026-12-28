@@ -46,6 +46,9 @@ jobs:
     name: comparison with PgBouncer
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # A test that skips itself, because a container is gone, fails here.
+      ARCO_DIFFERENTIAL_REQUIRED: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL
