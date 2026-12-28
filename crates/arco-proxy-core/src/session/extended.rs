@@ -29,13 +29,15 @@
 //! # Sending a batch again
 //!
 //! A shared statement goes stale when a schema change alters its result type: PostgreSQL then answers `0A000` to a
-//! `Bind` or `Describe` of it. If nothing of the batch has run by then, the session prepares the statement again and
-//! sends the batch once more. [`repeatable`] says which batches qualify, [`Replies::arm`] starts watching one, and
+//! `Bind` or `Describe` of it. If nothing of the batch has run by then, and the batch asks for the statement's
+//! description before its first `Execute`, the session prepares the statement again and sends the batch once more.
+//! Without the description ([`Plan::described`]) the client would decode the new rows by the one it got when it
+//! prepared the statement, so it gets the error. [`repeatable`] says which batches qualify, [`Replies::arm`] starts watching one, and
 //! [`Replies::stale`] recognises the error. While armed, [`Replies`] keeps the undo records of the client's statement
 //! map for replies already passed, so [`Replies::rewind`] can take the whole batch back. It disarms itself at the
 //! first reply to an `Execute` (sent in order, so none has run before it) and at every other error.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -271,6 +273,9 @@ pub(crate) struct Plan {
     pub(crate) slots: Vec<Slot>,
     /// A statement was refused because it does not fit in `memory_limit`.
     pub(crate) out_of_memory: bool,
+    /// The shared statements whose description the client asks for before its first `Execute`, directly or through a
+    /// portal bound from them.
+    pub(crate) described: Vec<StatementId>,
 }
 
 impl Plan {
@@ -283,11 +288,6 @@ impl Plan {
         for (slot, set) in executes.zip(sets) {
             slot.set = set.clone();
         }
-    }
-
-    /// Whether some `Bind` or `Describe` of the batch can find a shared statement stale.
-    pub(crate) fn uses_shared(&self) -> bool {
-        self.slots.iter().any(|s| s.uses.is_some())
     }
 }
 
@@ -332,7 +332,9 @@ pub(crate) fn plan(
         client,
         server,
         failed_tx,
-        shared_portals: HashSet::new(),
+        shared_portals: HashMap::new(),
+        described: Vec::new(),
+        executes: false,
         out: Outgoing::new(),
         slots: Vec::with_capacity(reqs.len()),
         out_of_memory: false,
@@ -343,6 +345,7 @@ pub(crate) fn plan(
     Plan {
         out: p.out.finish(),
         slots: p.slots,
+        described: p.described,
         out_of_memory: p.out_of_memory,
     }
 }
@@ -356,6 +359,7 @@ pub(crate) fn refuse_query(sqlstate: &str, message: &str) -> Plan {
     Plan {
         out: out.finish(),
         slots,
+        described: Vec::new(),
         out_of_memory: false,
     }
 }
@@ -377,6 +381,7 @@ pub(crate) fn refuse_batch(sqlstate: &str, message: &str) -> Plan {
     Plan {
         out: out.finish(),
         slots,
+        described: Vec::new(),
         out_of_memory: false,
     }
 }
@@ -413,8 +418,11 @@ struct Planner<'a> {
     client: &'a mut ClientStatements,
     server: &'a mut ServerStatements,
     failed_tx: bool,
-    /// Portals this batch bound from a shared statement: their `Execute` runs the proxy's statement.
-    shared_portals: HashSet<Vec<u8>>,
+    /// Portals this batch bound from a shared statement, and which: their `Execute` runs the proxy's statement.
+    shared_portals: HashMap<Vec<u8>, StatementId>,
+    described: Vec<StatementId>,
+    /// An `Execute` was planned.
+    executes: bool,
     out: Outgoing,
     slots: Vec<Slot>,
     out_of_memory: bool,
@@ -422,6 +430,7 @@ struct Planner<'a> {
 
 impl Planner<'_> {
     fn add(&mut self, r: &Request) {
+        self.executes |= matches!(r, Request::Execute(_));
         match r {
             Request::Parse { body, .. } if touches_server_names(body.query()) => {
                 self.fail("42939", RESERVED_NAME);
@@ -435,7 +444,7 @@ impl Planner<'_> {
             Request::Bind { stmt, msg } => {
                 self.shared_portals.remove(portal_name(msg));
                 if let Some(id) = self.statement(stmt) {
-                    self.shared_portals.insert(portal_name(msg).to_vec());
+                    self.shared_portals.insert(portal_name(msg).to_vec(), id);
                     for part in rewrite_bind_parts(msg, &id.server_name()) {
                         self.out.bytes(part);
                     }
@@ -448,6 +457,7 @@ impl Planner<'_> {
                 msg,
             } if !name.is_empty() => {
                 if let Some(id) = self.statement(name) {
+                    self.describes(id);
                     self.out.bytes(rewrite_describe(msg, &id.server_name()));
                     self.shared_slot(
                         Kind::Server(Expect::DescribeStatement),
@@ -459,7 +469,12 @@ impl Planner<'_> {
             Request::Describe {
                 kind: b'S', msg, ..
             } => self.raw(msg, Expect::DescribeStatement),
-            Request::Describe { msg, .. } => self.raw(msg, Expect::DescribePortal),
+            Request::Describe { name, msg, .. } => {
+                if let Some(&id) = self.shared_portals.get(name) {
+                    self.describes(id);
+                }
+                self.raw(msg, Expect::DescribePortal);
+            }
             Request::Close {
                 kind: b'S', name, ..
             } if !name.is_empty() => {
@@ -475,7 +490,7 @@ impl Planner<'_> {
                 self.slot(Kind::Synth(close_complete()), undo);
             }
             Request::Close { msg, .. } => self.raw(msg, Expect::Close),
-            Request::Execute(msg) if self.shared_portals.contains(portal_name(msg)) => {
+            Request::Execute(msg) if self.shared_portals.contains_key(portal_name(msg)) => {
                 self.out.message(msg.tag, &msg.payload);
                 self.shared_slot(Kind::Server(Expect::Execute), Vec::new(), None);
             }
@@ -493,6 +508,13 @@ impl Planner<'_> {
                 self.out.message(msg.tag, &msg.payload);
                 self.slot(Kind::Copy { end: *end }, Vec::new());
             }
+        }
+    }
+
+    /// The client asks for the description of `id`.
+    fn describes(&mut self, id: StatementId) {
+        if !self.executes {
+            self.described.push(id);
         }
     }
 
@@ -683,8 +705,15 @@ pub(crate) struct Replies {
     slots: VecDeque<Slot>,
     discarding: bool,
     poisoned: bool,
-    /// The batch may be sent again: the changes to the client's statements made by the slots already passed.
-    armed: Option<Vec<Undo>>,
+    /// The batch may be sent again.
+    armed: Option<Armed>,
+}
+
+struct Armed {
+    /// [`Plan::described`]: a second send is only for one of these.
+    described: Vec<StatementId>,
+    /// The changes to the client's statements made by the slots already passed.
+    passed: Vec<Undo>,
 }
 
 impl Replies {
@@ -692,9 +721,13 @@ impl Replies {
         self.slots.extend(slots);
     }
 
-    /// Watches the batch about to be pushed, which may be sent again as long as this stays armed.
-    pub(crate) fn arm(&mut self) {
-        self.armed = Some(Vec::new());
+    /// Watches the batch about to be pushed, which may be sent again as long as this stays armed. `described`: from its
+    /// [`Plan`].
+    pub(crate) fn arm(&mut self, described: Vec<StatementId>) {
+        self.armed = Some(Armed {
+            described,
+            passed: Vec::new(),
+        });
     }
 
     /// From here on the batch must not be sent again.
@@ -714,10 +747,13 @@ impl Replies {
         client: &mut ClientStatements,
         server: &mut ServerStatements,
     ) -> Option<StatementId> {
-        if !self.armed() || msg.tag != b'E' || sqlstate(&msg.payload) != Some(b"0A000") {
+        if msg.tag != b'E' || sqlstate(&msg.payload) != Some(b"0A000") {
             return None;
         }
         let id = self.slots.front()?.uses?;
+        if !self.armed.as_ref()?.described.contains(&id) {
+            return None;
+        }
         self.fail_head(client, server);
         Some(id)
     }
@@ -729,7 +765,7 @@ impl Replies {
         client: &mut ClientStatements,
         server: &mut ServerStatements,
     ) -> Result<(), Violation> {
-        let records = self.armed.take().ok_or(Violation)?;
+        let records = self.armed.take().ok_or(Violation)?.passed;
         let sync = self.slots.pop_front().ok_or(Violation)?;
         if !matches!(sync.kind, Kind::Server(Expect::Sync)) || !self.slots.is_empty() {
             return Err(Violation);
@@ -744,8 +780,8 @@ impl Replies {
         let Some(slot) = self.slots.pop_front() else {
             return;
         };
-        if let Some(records) = &mut self.armed {
-            records.extend(
+        if let Some(armed) = &mut self.armed {
+            armed.passed.extend(
                 slot.undo
                     .into_iter()
                     .filter(|u| matches!(u, Undo::ClientAdded { .. } | Undo::ClientRemoved { .. })),
@@ -1106,6 +1142,8 @@ mod tests {
         server: ServerStatements,
         replies: Replies,
         out: BytesMut,
+        /// Watch the batches sent.
+        arm: bool,
     }
 
     impl World {
@@ -1116,6 +1154,7 @@ mod tests {
                 server: ServerStatements::new(capacity),
                 replies: Replies::default(),
                 out: BytesMut::new(),
+                arm: false,
             }
         }
 
@@ -1129,6 +1168,9 @@ mod tests {
                 self.failed_tx,
                 &Budget::new(usize::MAX),
             );
+            if self.arm {
+                self.replies.arm(plan.described);
+            }
             self.replies.push(plan.slots);
             self.replies
                 .advance(&mut self.out, &mut self.client, &mut self.server);
@@ -1818,7 +1860,7 @@ mod tests {
         w.server.insert(stale);
         w.client.insert(b"gone", body("select 1"));
         w.client.insert(b"late", body("select 2"));
-        w.replies.arm();
+        w.arm = true;
         w.send(vec![
             target(b'C', b'S', "gone"),
             parse("gone", "select 3"),
@@ -1826,6 +1868,7 @@ mod tests {
             bind("s1"),
             target(b'C', b'S', "late"),
             parse("late", "select 4"),
+            target(b'D', b'S', "s1"),
             execute(),
             ok(b'S'),
         ]);
@@ -1846,7 +1889,17 @@ mod tests {
         let mut w = World::new(10);
         w.client.insert(b"a", body("select 1"));
         w.server.insert(body("select 1").id());
-        let batch = || vec![bind("a"), execute(), bind("a"), execute(), ok(b'S')];
+        let batch = || {
+            let describe = target(b'D', b'P', "");
+            vec![
+                bind("a"),
+                describe,
+                execute(),
+                bind("a"),
+                execute(),
+                ok(b'S'),
+            ]
+        };
         // Not watched.
         w.send(batch());
         assert_eq!(w.stale(), None);
@@ -1854,9 +1907,9 @@ mod tests {
         assert!(w.replies.take_poisoned());
 
         // The first Execute was answered.
-        w.replies.arm();
+        w.arm = true;
         w.send(batch());
-        w.reply(vec![ok(b'2')]);
+        w.reply(vec![ok(b'2'), ok(b'n')]);
         assert!(w.replies.armed());
         w.reply(vec![m(b'D', b"\0\0")]);
         assert!(!w.replies.armed());
@@ -1866,11 +1919,35 @@ mod tests {
         assert!(w.replies.take_poisoned());
 
         // The error answers an Execute.
-        w.replies.arm();
         w.send(batch());
-        w.reply(vec![ok(b'2')]);
+        w.reply(vec![ok(b'2'), ok(b'n')]);
         assert_eq!(w.stale(), None);
         w.reply(vec![stale_error(), rfq()]);
         assert!(!w.replies.armed());
+    }
+
+    #[test]
+    fn stale_is_only_reported_for_a_described_statement() {
+        let portal = || target(b'D', b'P', "");
+        let statement = |name| target(b'D', b'S', name);
+        for (want, msgs) in [
+            (true, vec![bind("a"), portal(), execute()]),
+            (true, vec![bind("a"), statement("a"), execute()]),
+            (false, vec![bind("a"), execute()]),
+            (false, vec![bind("a"), execute(), portal()]),
+            (false, vec![bind("a"), bind("b"), portal(), execute()]),
+            (false, vec![bind("a"), statement("b"), execute()]),
+        ] {
+            let mut w = World::new(10);
+            for (name, sql) in [("a", "select 1"), ("b", "select 2")] {
+                w.client.insert(name.as_bytes(), body(sql));
+                w.server.insert(body(sql).id());
+            }
+            w.arm = true;
+            let mut msgs = msgs;
+            msgs.push(ok(b'S'));
+            let what = format!("{:?}", w.send(msgs));
+            assert_eq!(w.stale().is_some(), want, "{what}");
+        }
     }
 }

@@ -1212,6 +1212,17 @@ async fn stale_client(env: &Env, sql: &str) -> RawClient {
     c
 }
 
+/// `Bind`, `Describe` of the portal, `Execute`, `Sync`: what libpq sends for each execution. Only a batch that asks for
+/// the description is sent again when its statement went stale.
+fn bind_describe_exec(stmt: &str, params: &[&str]) -> Vec<Frame> {
+    vec![
+        bind("", stmt, params),
+        describe(b'P', ""),
+        execute("", 0),
+        sync(),
+    ]
+}
+
 /// Inside a transaction the stale statement fails once per server connection, and that connection is replaced.
 #[tokio::test]
 async fn schema_change_costs_one_error_per_connection() {
@@ -1234,7 +1245,7 @@ async fn schema_change_costs_one_error_per_connection() {
     migrate(&env, ADD_COLUMN).await;
 
     assert_eq!(tags(&c.query("BEGIN").await), "CZ");
-    let r = c.exchange(&bind_exec("s1", &["1"])).await;
+    let r = c.exchange(&bind_describe_exec("s1", &["1"])).await;
     assert_eq!(tags(&r), "EZ");
     assert_eq!(error_fields(&r[0]).0, "0A000");
     assert_eq!(tags(&c.query("ROLLBACK").await), "CZ");
@@ -1248,8 +1259,8 @@ async fn schema_change_costs_one_error_per_connection() {
     assert_eq!(tags(&r), "12DCZ");
     assert_eq!(rows(&r)[0].len(), 4);
     // So does the statement prepared before the change.
-    let r = c.exchange(&bind_exec("s1", &["1"])).await;
-    assert_eq!(tags(&r), "2DCZ");
+    let r = c.exchange(&bind_describe_exec("s1", &["1"])).await;
+    assert_eq!(tags(&r), "2TDCZ");
     assert_eq!(rows(&r)[0].len(), 4);
 
     assert_ne!(
@@ -1268,15 +1279,15 @@ async fn schema_change_is_invisible_outside_a_transaction() {
     let mut c = stale_client(&env, BY_ID).await;
     let before = backend(&mut c).await;
     for _ in 0..3 {
-        let r = c.exchange(&bind_exec("s1", &["1"])).await;
-        assert_eq!(tags(&r), "2DCZ");
+        let r = c.exchange(&bind_describe_exec("s1", &["1"])).await;
+        assert_eq!(tags(&r), "2TDCZ");
         assert_eq!(rows(&r)[0].len(), 4);
         assert_eq!(rows(&r)[0][3], "7");
     }
     // Each change is absorbed, and the connection stays in the pool.
     migrate(&env, "ALTER TABLE t DROP COLUMN extra").await;
-    let r = c.exchange(&bind_exec("s1", &["1"])).await;
-    assert_eq!((tags(&r).as_str(), rows(&r)[0].len()), ("2DCZ", 3));
+    let r = c.exchange(&bind_describe_exec("s1", &["1"])).await;
+    assert_eq!((tags(&r).as_str(), rows(&r)[0].len()), ("2TDCZ", 3));
     assert_eq!(backend(&mut c).await, before, "the backend was kept");
     // The stale server-side statement was replaced, not left beside the new one.
     let r = c
@@ -1296,13 +1307,13 @@ async fn schema_change_inside_a_transaction_still_errors_once() {
     let before = backend(&mut c).await;
     assert_eq!(tags(&c.query("BEGIN").await), "CZ");
     assert_eq!(tags(&c.query("select 1").await), "TDCZ");
-    let r = c.exchange(&bind_exec("s1", &["1"])).await;
+    let r = c.exchange(&bind_describe_exec("s1", &["1"])).await;
     assert_eq!(tags(&r), "EZ");
     assert_eq!(error_fields(&r[0]).0, "0A000");
     assert_eq!(&r[1].payload[..], b"E", "the transaction is aborted");
     assert_eq!(tags(&c.query("ROLLBACK").await), "CZ");
-    let r = c.exchange(&bind_exec("s1", &["1"])).await;
-    assert_eq!((tags(&r).as_str(), rows(&r)[0].len()), ("2DCZ", 4));
+    let r = c.exchange(&bind_describe_exec("s1", &["1"])).await;
+    assert_eq!((tags(&r).as_str(), rows(&r)[0].len()), ("2TDCZ", 4));
     assert_ne!(backend(&mut c).await, before);
     assert_backend_closed(&env, before).await;
 }
@@ -1326,7 +1337,7 @@ async fn retry_happens_at_most_once() {
     migrate(&env, "INSERT INTO broken VALUES (1)").await;
     let before = backend(&mut c).await;
     // First the stale plan, then, prepared again, the function's own error: relayed.
-    let r = c.exchange(&bind_exec("s1", &["1"])).await;
+    let r = c.exchange(&bind_describe_exec("s1", &["1"])).await;
     assert_eq!(tags(&r), "EZ");
     assert_eq!(
         error_fields(&r[0]),
@@ -1349,28 +1360,28 @@ async fn nothing_is_executed_twice() {
     let sql = "insert into t (who, n) values ($1, 5) returning *";
     let mut c = stale_client(&env, sql).await;
     let before = backend(&mut c).await;
-    let r = c.exchange(&bind_exec("s1", &["once"])).await;
-    assert_eq!((tags(&r).as_str(), rows(&r)[0].len()), ("2DCZ", 4));
+    let r = c.exchange(&bind_describe_exec("s1", &["once"])).await;
+    assert_eq!((tags(&r).as_str(), rows(&r)[0].len()), ("2TDCZ", 4));
     let count = "select count(*) from t where who like 'once%'";
     assert_eq!(values(&c.query(count).await), ["1"]);
 
     // A pipeline far larger than the socket buffers: the error arrives while the batch is still being written.
     migrate(&env, "ALTER TABLE t ADD COLUMN more int").await;
     let who = format!("once{}", "x".repeat(100_000));
-    let mut batch = Vec::new();
+    let mut batch = vec![describe(b'S', "s1")];
     for _ in 0..100 {
         batch.extend([bind("", "s1", &[&who]), execute("", 0)]);
     }
     batch.push(sync());
     let r = c.exchange(&batch).await;
-    assert_eq!(tags(&r), format!("{}Z", "2DC".repeat(100)));
+    assert_eq!(tags(&r), format!("tT{}Z", "2DC".repeat(100)));
     assert_eq!(values(&c.query(count).await), ["101"]);
     assert_eq!(backend(&mut c).await, before);
 }
 
 /// The stale statement comes second: the first one has run, so the batch is not sent again.
 #[tokio::test]
-async fn retry_keeps_reply_order_with_pipelined_statements() {
+async fn no_retry_once_an_earlier_statement_has_run() {
     let Some(env) = setup_sized("reprepare_pipe", "", 1).await else {
         return;
     };
@@ -1383,6 +1394,7 @@ async fn retry_keeps_reply_order_with_pipelined_statements() {
             bind("", "a", &[]),
             execute("", 0),
             bind("", "s1", &["1"]),
+            describe(b'P', ""),
             execute("", 0),
             sync(),
         ])
@@ -1393,6 +1405,128 @@ async fn retry_keeps_reply_order_with_pipelined_statements() {
     assert_eq!(values(&c.query("select nextval('runs')").await), ["2"]);
     assert_ne!(backend(&mut c).await, before);
     assert_backend_closed(&env, before).await;
+}
+
+/// The stale statement comes first: nothing has run, and the second send answers both in order.
+#[tokio::test]
+async fn retry_keeps_reply_order_when_the_stale_statement_is_first() {
+    let Some(env) = setup_sized("reprepare_first", "", 1).await else {
+        return;
+    };
+    migrate(&env, "CREATE SEQUENCE runs").await;
+    let mut c = stale_client(&env, BY_ID).await;
+    let before = backend(&mut c).await;
+    let batch = |stale: &str| {
+        [
+            bind("", stale, &["1"]),
+            describe(b'P', ""),
+            execute("", 0),
+            parse("a", "select nextval('runs')", &[]),
+            bind("", "a", &[]),
+            execute("", 0),
+            close(b'S', "a"),
+            sync(),
+        ]
+    };
+    let r = c.exchange(&batch("s1")).await;
+    let mut direct = env.direct().await;
+    direct.exchange(&[parse("s1", BY_ID, &[]), sync()]).await;
+    direct.query("select setval('runs', 1, false)").await;
+    assert_eq!(tags(&r), "2TDC12DC3Z");
+    assert_eq!(values(&r), ["1", "1"]);
+    assert_eq!(wire(&r), wire(&direct.exchange(&batch("s1")).await));
+    assert_eq!(backend(&mut c).await, before);
+}
+
+/// There is one second send: it runs the first statement, so the second one's error is relayed.
+#[tokio::test]
+async fn two_stale_statements_in_one_batch() {
+    let Some(env) = setup_sized("reprepare_two", "", 1).await else {
+        return;
+    };
+    let mut c = env.raw().await;
+    let r = c
+        .exchange(&[
+            parse("s1", BY_ID, &[]),
+            parse("s2", "select * from t where id = $1 + 1", &[]),
+            sync(),
+        ])
+        .await;
+    assert_eq!(tags(&r), "11Z");
+    let before = backend(&mut c).await;
+    migrate(&env, ADD_COLUMN).await;
+    let batch = [
+        bind("", "s1", &["1"]),
+        describe(b'P', ""),
+        execute("", 0),
+        bind("", "s2", &["1"]),
+        describe(b'P', ""),
+        execute("", 0),
+        sync(),
+    ];
+    let r = c.exchange(&batch).await;
+    assert_eq!(tags(&r), "2TDCEZ");
+    assert_eq!(rows(&r)[0].len(), 4);
+    assert_eq!(error_fields(&r[4]).0, "0A000");
+    assert_eq!(tags(&c.exchange(&batch).await), "2TDC2TDCZ");
+    assert_ne!(backend(&mut c).await, before);
+    assert_backend_closed(&env, before).await;
+}
+
+/// A client that does not ask for the description decodes rows with the one it got at prepare time: it must hear of
+/// the change.
+#[tokio::test]
+async fn undescribed_execute_still_reports_the_schema_change() {
+    let Some(env) = setup_sized("reprepare_bare", "", 1).await else {
+        return;
+    };
+    let mut c = stale_client(&env, BY_ID).await;
+    let before = backend(&mut c).await;
+    let r = c.exchange(&bind_exec("s1", &["1"])).await;
+    assert_eq!(tags(&r), "EZ");
+    assert_eq!(error_fields(&r[0]).0, "0A000");
+    let r = c
+        .exchange(&[
+            parse("s2", BY_ID, &[]),
+            describe(b'S', "s2"),
+            bind("", "s2", &["1"]),
+            execute("", 0),
+            sync(),
+        ])
+        .await;
+    assert_eq!((tags(&r).as_str(), rows(&r)[0].len()), ("1tT2DCZ", 4));
+    assert_ne!(backend(&mut c).await, before);
+    assert_backend_closed(&env, before).await;
+
+    // The description of another statement, or one asked for only after the first Execute, does not count.
+    for (column, batch) in [
+        (
+            "x1",
+            vec![
+                parse("", "select 1", &[]),
+                describe(b'S', ""),
+                bind("", "s2", &["1"]),
+                execute("", 0),
+                sync(),
+            ],
+        ),
+        (
+            "x2",
+            vec![
+                bind("", "s2", &["1"]),
+                execute("", 0),
+                describe(b'S', "s2"),
+                sync(),
+            ],
+        ),
+    ] {
+        migrate(&env, &format!("ALTER TABLE t ADD COLUMN {column} int")).await;
+        let r = c.exchange(&batch).await;
+        let error = r.iter().find(|m| m.tag == b'E').expect("an error");
+        assert_eq!(error_fields(error).0, "0A000", "{column}");
+        let r = c.exchange(&bind_exec("s2", &["1"])).await;
+        assert_eq!(tags(&r), "2DCZ");
+    }
 }
 
 /// What PDO does with a statement text another client prepared before the change.
@@ -1431,6 +1565,7 @@ async fn a_retried_batch_is_one_batch() {
     let r = c
         .exchange(&[
             bind("", "s1", &["1"]),
+            describe(b'P', ""),
             execute("", 0),
             parse("", "set statement_timeout to '31s'", &[]),
             bind("", "", &[]),
@@ -1438,7 +1573,7 @@ async fn a_retried_batch_is_one_batch() {
             sync(),
         ])
         .await;
-    assert_eq!(tags(&r), "2DC12CZ");
+    assert_eq!(tags(&r), "2TDC12CZ");
     let mut other = env.raw().await;
     let show = "show statement_timeout";
     assert_eq!(values(&other.query(show).await), ["0"]);
@@ -1448,7 +1583,7 @@ async fn a_retried_batch_is_one_batch() {
     let r = c.exchange(&[parse("slow", sql, &[]), sync()]).await;
     assert_eq!(tags(&r), "1Z");
     migrate(&env, "ALTER TABLE t ADD COLUMN more int").await;
-    c.send_all(&bind_exec("slow", &["1"])).await;
+    c.send_all(&bind_describe_exec("slow", &["1"])).await;
     let admin = admin_client(&env.pg, "postgres").await;
     let deadline = Instant::now() + Duration::from_secs(10);
     let sleeping = "select 1 from pg_stat_activity where pid = $1 and wait_event = 'PgSleep'";
@@ -1478,20 +1613,25 @@ async fn retry_is_not_attempted_without_sync() {
     };
     let mut c = stale_client(&env, BY_ID).await;
     let before = backend(&mut c).await;
-    c.send_all(&[bind("", "s1", &["1"]), execute("", 0), flush()])
-        .await;
+    c.send_all(&[
+        bind("", "s1", &["1"]),
+        describe(b'P', ""),
+        execute("", 0),
+        flush(),
+    ])
+    .await;
     assert_eq!(error_fields(&c.recv().await).0, "0A000");
     assert_eq!(tags(&c.exchange(&[sync()]).await), "Z");
 
     // Nor for a batch with a Sync whose head went ahead with a Flush.
     assert_ne!(backend(&mut c).await, before);
     let before = backend(&mut c).await;
-    let r = c.exchange(&bind_exec("s1", &["1"])).await;
-    assert_eq!(tags(&r), "2DCZ");
+    let r = c.exchange(&bind_describe_exec("s1", &["1"])).await;
+    assert_eq!(tags(&r), "2TDCZ");
     c.send_all(&[parse("", "select 1", &[]), flush()]).await;
     assert_eq!(c.recv().await.tag, b'1');
     migrate(&env, "ALTER TABLE t ADD COLUMN more int").await;
-    let r = c.exchange(&bind_exec("s1", &["1"])).await;
+    let r = c.exchange(&bind_describe_exec("s1", &["1"])).await;
     assert_eq!(tags(&r), "EZ");
     assert_eq!(error_fields(&r[0]).0, "0A000");
     assert_backend_closed(&env, before).await;

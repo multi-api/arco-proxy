@@ -19,8 +19,9 @@
 //! # Statements that went stale
 //!
 //! A batch that a shared statement fails with `0A000` after a schema change is sent once more, with the statement
-//! prepared again, if nothing of it can have run: it started outside a transaction, ends with `Sync`, and no `Execute`
-//! was answered before the error (see [`Retry`]). No reply is held back for this: replies are written to the client in
+//! prepared again, if nothing of it can have run and the client learns of the change: it started outside a transaction,
+//! ends with `Sync`, no `Execute` was answered before the error, and it asks for the statement's description before its
+//! first `Execute` (see [`Retry`]). No reply is held back for this: replies are written to the client in
 //! chunks or at ReadyForQuery anyway, and the first write ends the chance of a second send. In every other case the
 //! client gets the error and the connection is closed when its transaction ends.
 //!
@@ -531,12 +532,14 @@ struct Session<S, C: Connector> {
 }
 
 /// A batch that was sent and may be sent once more: nothing of it has run yet as far as the replies tell, and none of
-/// its replies was written to the client. Dropped, with its memory, as soon as that is no longer so.
+/// its replies was written to the client. Dropped as soon as that is no longer so.
 struct Retry {
     reqs: Vec<Request>,
     /// What each `Execute` does to session parameters.
     sets: Vec<Option<SetStmt>>,
-    memory: Option<Reservation>,
+    /// Shared with [`Session::exchange`], which holds the messages as well until they are written: the bytes are given
+    /// back when both are done.
+    memory: Option<Arc<Reservation>>,
     /// Where the batch's replies start in `Session::out`.
     start: usize,
     stale: Option<Stale>,
@@ -1011,7 +1014,7 @@ where
         // Only a connection checked out for this batch is known to have no transaction, explicit or implicit.
         let fresh = self.checkout.is_none();
         // Kept until the batch is written to the server and will not be sent again, or dropped on the way.
-        let memory = self.batch_memory.take();
+        let memory = self.batch_memory.take().map(Arc::new);
         let mut reqs = Vec::with_capacity(self.batch.len());
         let search_path = self.params.search_path().map(str::to_owned);
         for msg in std::mem::take(&mut self.batch) {
@@ -1060,19 +1063,19 @@ where
             self.shared.events.memory_limit();
         }
         plan.tag_executes(&sets);
-        if !(fresh && plan.uses_shared() && extended::repeatable(&reqs)) {
+        if !fresh || plan.described.is_empty() || !extended::repeatable(&reqs) {
             drop(reqs);
             return self.send_plan(plan, memory).await;
         }
-        self.replies.arm();
+        self.replies.arm(std::mem::take(&mut plan.described));
         self.retry = Some(Retry {
             reqs,
             sets,
-            memory,
+            memory: memory.clone(),
             start: self.out.len(),
             stale: None,
         });
-        self.send_plan(plan, None).await?;
+        self.send_plan(plan, memory).await?;
         match self.retry.take() {
             Some(retry) => self.send_again(retry).await,
             None => Ok(()),
@@ -1190,7 +1193,7 @@ where
     async fn send_plan(
         &mut self,
         plan: Plan,
-        memory: Option<Reservation>,
+        memory: Option<Arc<Reservation>>,
     ) -> Result<(), SessionError> {
         let conn = self.checkout.as_mut().expect("a plan needs a connection");
         self.unsynced = true;
@@ -1205,7 +1208,7 @@ where
     async fn exchange(
         &mut self,
         batch: Outgoing,
-        memory: Option<Reservation>,
+        memory: Option<Arc<Reservation>>,
     ) -> Result<(), SessionError> {
         let mut pos = WritePos::default();
         let mut client_copy = false;
@@ -2137,6 +2140,8 @@ mod tests {
         NotIdle,
         /// The `Close` of the stale statement fails.
         CloseFails,
+        /// No statement is stale; each `Execute` is followed by a notice.
+        Fresh,
     }
 
     struct StaleServer {
@@ -2162,7 +2167,8 @@ mod tests {
                 out.extend_from_slice(&ready_for_query(b'I'));
                 s.write_all(&out).await.unwrap();
                 let mut buf = BytesMut::new();
-                let (mut stale, mut skipping, mut status) = (true, false, b'I');
+                let fresh = server.quirk == Quirk::Fresh;
+                let (mut stale, mut skipping, mut status) = (!fresh, false, b'I');
                 while let Ok(m) = read_message(&mut s, &mut buf).await {
                     server.log.lock().unwrap().push(m.tag as char);
                     let mut r = BytesMut::new();
@@ -2200,7 +2206,13 @@ mod tests {
                             stale = false;
                             write_message(&mut r, b'3', &[]);
                         }
-                        b'E' => r.extend_from_slice(&command_complete("SELECT 0")),
+                        b'D' => write_message(&mut r, b'n', &[]),
+                        b'E' => {
+                            r.extend_from_slice(&command_complete("SELECT 0"));
+                            if fresh {
+                                write_message(&mut r, b'N', b"SNOTICE\0\0");
+                            }
+                        }
                         _ => {}
                     }
                     if s.write_all(&r).await.is_err() {
@@ -2241,13 +2253,19 @@ mod tests {
         (shared, server, c)
     }
 
-    /// `Bind` of `s` with a parameter of 1000 bytes, `Execute`, `Sync`.
-    async fn run_statement(c: &mut DuplexStream) {
+    /// `Bind` of `s` with a parameter of `len` bytes.
+    fn bind_payload(len: usize) -> Vec<u8> {
         let mut bind = b"\0s\0\0\0\0\x01".to_vec();
-        bind.extend_from_slice(&1000i32.to_be_bytes());
-        bind.extend_from_slice(&[b'x'; 1000]);
+        bind.extend_from_slice(&(len as i32).to_be_bytes());
+        bind.extend_from_slice(&vec![b'x'; len]);
         bind.extend_from_slice(&[0, 0]);
-        send(c, b'B', &bind).await;
+        bind
+    }
+
+    /// `Bind` of `s` with a parameter of 1000 bytes, `Describe` of its portal, `Execute`, `Sync`.
+    async fn run_statement(c: &mut DuplexStream) {
+        send(c, b'B', &bind_payload(1000)).await;
+        send(c, b'D', b"P\0").await;
         send(c, b'E', &[0; 5]).await;
         send(c, b'S', b"").await;
     }
@@ -2273,10 +2291,42 @@ mod tests {
         }
         assert!(shared.memory_used() > stored + 1000);
         server.binds.add_permits(2);
-        assert_eq!(until_ready(&mut c).await, "2CZI");
+        assert_eq!(until_ready(&mut c).await, "2nCZI");
         assert_eq!(shared.memory_used(), stored);
-        assert_eq!(*server.log.lock().unwrap(), "BESCSPBES");
+        assert_eq!(*server.log.lock().unwrap(), "BDESCSPBDES");
         assert_eq!(connections(&shared), 1);
+    }
+
+    /// The first reply to an `Execute` ends the chance of a second send, but the batch is still held until it is
+    /// written: it stays reserved until then.
+    #[tokio::test]
+    async fn a_batch_still_being_written_stays_reserved() {
+        const BINDS: usize = 32;
+        const LEN: usize = 1024 * 1024;
+        let (shared, server, mut c) = stale_setup(Quirk::Fresh, 1).await;
+        let stored = shared.memory_used();
+        send(&mut c, b'D', b"Ss\0").await;
+        for _ in 0..BINDS {
+            send(&mut c, b'B', &bind_payload(LEN)).await;
+            send(&mut c, b'E', &[0; 5]).await;
+        }
+        send(&mut c, b'S', b"").await;
+        // The server has run the first statement and reads no further than the second.
+        for tag in *b"n2CN" {
+            assert_eq!(recv(&mut c).await.tag, tag);
+        }
+        assert!(
+            server.log.lock().unwrap().len() <= 4,
+            "the server went on reading"
+        );
+        let used = shared.memory_used();
+        assert!(used > stored + BINDS * LEN, "only {used} bytes reserved");
+        server.binds.add_permits(BINDS - 1);
+        assert_eq!(
+            until_ready(&mut c).await,
+            format!("{}ZI", "2CN".repeat(BINDS - 1))
+        );
+        assert_eq!(shared.memory_used(), stored);
     }
 
     /// What the server says on its own account after the error reaches the client once.
@@ -2284,17 +2334,17 @@ mod tests {
     async fn notices_after_the_stale_error_are_kept() {
         let (_shared, server, mut c) = stale_setup(Quirk::StatusAfter, 2).await;
         run_statement(&mut c).await;
-        assert_eq!(until_ready(&mut c).await, "SN2CZI");
-        assert_eq!(*server.log.lock().unwrap(), "BESCSPBES");
+        assert_eq!(until_ready(&mut c).await, "SN2nCZI");
+        assert_eq!(*server.log.lock().unwrap(), "BDESCSPBDES");
     }
 
     /// Where the second send is ruled out the client gets the error, and the connection goes.
     #[tokio::test]
     async fn a_batch_that_cannot_be_sent_again_reports_the_error() {
         for (quirk, sent, seen) in [
-            (Quirk::StatusBefore, "BES", "SEZI"),
-            (Quirk::CloseFails, "BESCS", "EZI"),
-            (Quirk::NotIdle, "BES", "EZE"),
+            (Quirk::StatusBefore, "BDES", "SEZI"),
+            (Quirk::CloseFails, "BDESCS", "EZI"),
+            (Quirk::NotIdle, "BDES", "EZE"),
         ] {
             let (shared, server, mut c) = stale_setup(quirk, 2).await;
             let stored = shared.memory_used();
