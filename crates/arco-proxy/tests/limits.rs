@@ -3,21 +3,27 @@
 //! They need the throwaway PostgreSQL (`scripts/test-pg.sh up`) and skip when `ARCO_TEST_PG` is unset.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Barrier, Semaphore, SemaphorePermit};
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use arco_proxy_core::protocol::{Message, write_message};
+use arco_proxy_core::protocol::{MAX_MESSAGE_LEN, Message, read_message, write_message};
 use bytes::BytesMut;
 use test_support::http::get;
 use test_support::raw::{
     Frame, RawClient, bind, close, error_fields, execute, parse, query, sync, tags, values,
 };
 use test_support::{
-    TempDir, TestProxy, assert_upstream_encryption, create_tenant, free_port, skipped, spawn_proxy,
-    test_pg,
+    TempDir, TestPg, TestProxy, UpstreamTls, assert_upstream_encryption, create_tenant, free_port,
+    skipped, spawn_proxy_with_env, test_pg,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
@@ -25,6 +31,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_arco-proxy");
 const SLACK: Duration = Duration::from_secs(1);
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F];
 const CANCEL_REQUEST: u32 = 80_877_102;
+
+/// The proxy's threads, fixed because the allocator keeps free memory for each: what a test measures of the process would
+/// follow from the number of processors of the machine.
+const THREADS: usize = 8;
 
 /// These tests measure time while others burst logins, so few run at once.
 static GATE: Semaphore = Semaphore::const_new(3);
@@ -124,7 +134,7 @@ async fn setup_sized(
         other = Some((name, pw));
     }
     let toml = format!("[node]\n{node}\n{tls}\n{upstream}\n{pools}");
-    let proxy = spawn_proxy(Path::new(BIN), &toml).await;
+    let proxy = start(&toml).await;
     Some(Env {
         proxy,
         name,
@@ -133,6 +143,11 @@ async fn setup_sized(
         _permit: permit,
         _certs: certs,
     })
+}
+
+async fn start(toml: &str) -> TestProxy {
+    let threads = THREADS.to_string();
+    spawn_proxy_with_env(Path::new(BIN), toml, &[("TOKIO_WORKER_THREADS", &threads)]).await
 }
 
 /// A `[node.tls]` table with a self-signed certificate written to `dir`.
@@ -477,8 +492,8 @@ async fn a_statement_of_most_of_the_share_is_accepted() {
 }
 
 /// A line `name:   123 kB` of the proxy's `/proc/<pid>/status`, in bytes.
-fn proxy_memory(env: &Env, name: &str) -> usize {
-    let path = format!("/proc/{}/status", env.proxy.id());
+fn proxy_memory(proxy: &TestProxy, name: &str) -> usize {
+    let path = format!("/proc/{}/status", proxy.id());
     let status = std::fs::read_to_string(path).expect("the status of the proxy");
     let line = status
         .lines()
@@ -519,7 +534,7 @@ async fn crowd(test: &str, frames: Vec<Frame>, expected: &str) {
         assert_eq!(tags(&c.query("select 1").await), "TDCZ");
         clients.push(c);
     }
-    let before = proxy_memory(&env, "VmHWM");
+    let before = proxy_memory(&env.proxy, "VmHWM");
     let mut sent = BytesMut::new();
     for (tag, payload) in frames {
         write_message(&mut sent, tag, &payload);
@@ -549,7 +564,7 @@ async fn crowd(test: &str, frames: Vec<Frame>, expected: &str) {
             refused += 1;
         }
     }
-    let grown = proxy_memory(&env, "VmHWM") - before;
+    let grown = proxy_memory(&env.proxy, "VmHWM") - before;
     println!(
         "{test}: {admitted} admitted, {refused} refused, grown by {} KiB",
         grown / 1024
@@ -571,13 +586,26 @@ async fn a_crowd_of_large_statements_stays_within_the_limit() {
     crowd("crowdparse", frames, "12DCZ").await;
 }
 
-/// What `max_server_message` is for: the longest message of a reply is held twice for each server connection, and no
-/// tenant can make that more by what it selects.
+/// The most of a reply that is held for each server connection.
+const REPLY: usize = 256 * 1024;
+
+/// How much more than [`REPLY`] for each server connection the process may grow by:
+/// - 128 KiB for each connection, for the buffers of the TLS library: 64 KiB of what goes to the client, and of what
+///   comes from the server a record and the text of one or two, of 16 KiB each;
+/// - 128 KiB for each thread, which is what glibc's allocator keeps free at the end of a thread's memory before it gives
+///   any back.
+///
+/// Twenty rows of 100 bytes at once make the process grow by less than 1 MiB.
+const fn allowance(connections: usize) -> usize {
+    (connections + THREADS) * 128 * 1024
+}
+
+/// Rows of 1 MiB, one after another, and one over `max_server_message`: they are passed on in parts, so the process does
+/// not grow with their length, and the refusal of the last costs nothing either.
 #[tokio::test]
 async fn a_crowd_of_large_replies_stays_within_the_limit() {
     const CONNECTIONS: usize = 8;
-    /// For the buffers of 64 KiB of each connection and client, and what the allocator does not give back at once.
-    const MARGIN: usize = 8 * MIB;
+    const LIMIT: usize = CONNECTIONS * REPLY + allowance(CONNECTIONS);
     if !Path::new("/proc/self/status").exists() {
         return skipped("no /proc");
     }
@@ -592,7 +620,7 @@ async fn a_crowd_of_large_replies_stays_within_the_limit() {
         assert_eq!(tags(&c.query("begin").await), "CZ");
         clients.push(c);
     }
-    let before = proxy_memory(&env, "VmHWM");
+    let before = proxy_memory(&env.proxy, "VmHWM");
     let mut tasks = tokio::task::JoinSet::new();
     for mut c in clients {
         tasks.spawn(async move {
@@ -616,14 +644,192 @@ async fn a_crowd_of_large_replies_stays_within_the_limit() {
         });
     }
     let got = tasks.join_all().await;
-    let grown = proxy_memory(&env, "VmHWM") - before;
+    let grown = proxy_memory(&env.proxy, "VmHWM") - before;
     println!("grown by {} KiB", grown / 1024);
     assert_eq!(got, [29; CONNECTIONS]);
-    assert!(
-        grown <= CONNECTIONS * 2 * MIB + MARGIN,
-        "grown by {grown} bytes"
-    );
+    assert!(grown <= LIMIT, "grown by {grown} bytes");
     assert_eq!(tags(&env.client().await.query("select 1").await), "TDCZ");
+}
+
+/// Accepts connections for [`serve_rows`], behind TLS if `tls`. Returns the port.
+async fn row_server(tls: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = tls.then(|| {
+        let c = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(c.key_pair.serialize_der());
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![c.cert.der().clone()], key.into())
+            .unwrap();
+        TlsAcceptor::from(Arc::new(config))
+    });
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Some(acceptor) = acceptor else {
+                    return serve_rows(s).await;
+                };
+                let mut ssl_request = [0u8; 8];
+                s.read_exact(&mut ssl_request).await.unwrap();
+                s.write_all(b"S").await.unwrap();
+                serve_rows(acceptor.accept(s).await.unwrap()).await;
+            });
+        }
+    });
+    port
+}
+
+/// A PostgreSQL that lets anyone in. `begin` opens a transaction, and the query `select <n>` gets one row whose message
+/// announces `n` bytes. All rows are written from one block, so they take no memory however long they are.
+async fn serve_rows(mut s: impl AsyncRead + AsyncWrite + Unpin) {
+    static BLOCK: [u8; 64 * 1024] = [b'x'; 64 * 1024];
+    let len = s.read_u32().await.unwrap() as usize;
+    s.read_exact(&mut vec![0; len - 4]).await.unwrap();
+    let mut out = BytesMut::new();
+    write_message(&mut out, b'R', &0i32.to_be_bytes());
+    write_message(&mut out, b'S', b"server_version\x0016.0\0");
+    write_message(&mut out, b'K', &[0, 0, 0, 1, 7, 7, 7, 7]);
+    write_message(&mut out, b'Z', b"I");
+    s.write_all(&out).await.unwrap();
+    s.flush().await.unwrap();
+    let mut buf = BytesMut::new();
+    while let Ok(m) = read_message(&mut s, &mut buf).await {
+        if m.tag != b'Q' {
+            return;
+        }
+        let sql = std::str::from_utf8(&m.payload).unwrap();
+        let mut end = BytesMut::new();
+        if let Some(n) = sql.trim_end_matches('\0').strip_prefix("select ") {
+            let n: usize = n.parse().expect("a length");
+            // The length word, the number of columns, and the length of the only value.
+            let mut left = n - 4 - 2 - 4;
+            let start = [
+                &b"D"[..],
+                &(n as u32).to_be_bytes(),
+                &1u16.to_be_bytes(),
+                &(left as u32).to_be_bytes(),
+            ];
+            s.write_all(&start.concat()).await.unwrap();
+            while left > 0 {
+                let part = left.min(BLOCK.len());
+                s.write_all(&BLOCK[..part]).await.unwrap();
+                left -= part;
+            }
+            write_message(&mut end, b'C', b"SELECT 1\0");
+        } else {
+            write_message(&mut end, b'C', b"BEGIN\0");
+        }
+        write_message(&mut end, b'Z', b"T");
+        s.write_all(&end).await.unwrap();
+        s.flush().await.unwrap();
+    }
+}
+
+/// A connection to the proxy at `port`, over TLS if the certificate to trust is given.
+async fn connect(port: u16, cert: Option<&CertificateDer<'static>>) -> RawClient {
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let params = [("user", "d"), ("database", "d")];
+    let login = if let Some(cert) = cert {
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tcp.write_all(&SSL_REQUEST).await.unwrap();
+        assert_eq!(tcp.read_u8().await.unwrap(), b'S');
+        let name = ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(Arc::new(tls)).connect(name, tcp).await;
+        RawClient::connect_over(Box::new(tls.expect("TLS")), 196_608, &params, "pw").await
+    } else {
+        RawClient::connect_over(Box::new(tcp), 196_608, &params, "pw").await
+    };
+    login.expect("log in through the proxy")
+}
+
+/// Every client asks for a row whose message announces `len` bytes, all at once. None reads more than half of its row
+/// before all have got there, so that all are under way together.
+async fn rows_at_once(clients: &mut Vec<RawClient>, len: usize) {
+    let halfway = Arc::new(Barrier::new(clients.len()));
+    let mut tasks = tokio::task::JoinSet::new();
+    for mut c in clients.drain(..) {
+        let halfway = halfway.clone();
+        tasks.spawn(async move {
+            c.send_query(&format!("select {len}")).await;
+            let half = len / 2;
+            c.discard(half).await;
+            halfway.wait().await;
+            c.discard(1 + len - half).await;
+            // Not a byte more or less than the row: the end is where it should be.
+            assert_eq!(tags(&c.until_ready().await), "CZ");
+            c
+        });
+    }
+    clients.extend(tasks.join_all().await);
+}
+
+/// What large replies cost: for each server connection no more than [`REPLY`] of the rows, whatever a tenant selects. The
+/// server is a scripted one, so this needs no PostgreSQL.
+#[tokio::test]
+async fn twenty_large_rows_at_once_stay_small() {
+    const CONNECTIONS: usize = 20;
+    const ALLOWANCE: usize = allowance(CONNECTIONS);
+    if !Path::new("/proc/self/status").exists() {
+        return skipped("no /proc");
+    }
+    let _permit = GATE.acquire().await.unwrap();
+    let mut results = Vec::new();
+    for encrypted in [false, true] {
+        let certs = TempDir::new("arco-proxy-limits");
+        let (client_tls, server_tls) = match encrypted {
+            true => (tls(certs.path()), UpstreamTls::Require),
+            false => (String::new(), UpstreamTls::Disable),
+        };
+        let cert = encrypted
+            .then(|| CertificateDer::from_pem_file(certs.path().join("cert.pem")).unwrap());
+        let server = TestPg::new("127.0.0.1", row_server(encrypted).await, server_tls);
+        // The wait at half of the row is no fault of the client's, and the machine may be busy.
+        let toml = format!(
+            "[node]\nclient_write_timeout = \"5m\"\n{client_tls}\n{}\n\
+             [[pools]]\nupstream = \"main\"\ndatabase = \"d\"\nuser = \"d\"\n\
+             password = {{ value = \"pw\" }}\npool_size = {CONNECTIONS}\n",
+            server.upstream("main", CONNECTIONS)
+        );
+        let proxy = start(&toml).await;
+        let mut clients = Vec::new();
+        for _ in 0..CONNECTIONS {
+            let mut c = connect(proxy.port, cert.as_ref()).await;
+            // Holds its server connection, so that all are open.
+            assert_eq!(tags(&c.query("begin").await), "CZ");
+            clients.push(c);
+        }
+        let opened = proxy_memory(&proxy, "VmHWM");
+        rows_at_once(&mut clients, 100).await;
+        let (before, resident) = (proxy_memory(&proxy, "VmHWM"), proxy_memory(&proxy, "VmRSS"));
+        let start = Instant::now();
+        rows_at_once(&mut clients, MAX_MESSAGE_LEN).await;
+        let grown = proxy_memory(&proxy, "VmHWM") - before;
+        println!(
+            "TLS {encrypted}: with small rows {} KiB more, then peak {} KiB, resident {} KiB; grown by {} KiB in {:?}",
+            (before - opened) / 1024,
+            before / 1024,
+            resident / 1024,
+            grown / 1024,
+            start.elapsed()
+        );
+        results.push(grown);
+    }
+    for grown in results {
+        assert!(
+            grown <= CONNECTIONS * REPLY + ALLOWANCE,
+            "grown by {grown} bytes"
+        );
+    }
 }
 
 /// A batch of many small messages costs the proxy far more than their bytes, and that is counted.
@@ -720,7 +926,7 @@ async fn copy_data_is_not_held() {
     };
     let mut c = env.client().await;
     c.query("create table copied (v text)").await;
-    let before = proxy_memory(&env, "VmHWM");
+    let before = proxy_memory(&env.proxy, "VmHWM");
     c.send_query("copy copied from stdin").await;
     assert_eq!(c.recv().await.tag, b'G');
     let mut data = "x".repeat(60 * MIB).into_bytes();
@@ -729,7 +935,7 @@ async fn copy_data_is_not_held() {
     c.send(b'd', b"last\n").await;
     c.send(b'c', b"").await;
     assert_eq!(told(&c.until_ready().await), "CZ []");
-    let grown = proxy_memory(&env, "VmHWM") - before;
+    let grown = proxy_memory(&env.proxy, "VmHWM") - before;
     println!("grown by {} KiB", grown / 1024);
     let lengths = "select string_agg(length(v)::text, ',' order by length(v)) from copied";
     let length = values(&c.query(lengths).await);

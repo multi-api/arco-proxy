@@ -124,7 +124,7 @@ value stays until the process is restarted; **new connections**, only server con
 | `node.max_unauthenticated` | `2000` | connections that have not finished authentication, at least 1 | yes |
 | `node.shutdown_grace` | `30s` | time running transactions get at shutdown; may be 0 | yes |
 | `node.memory_limit` | `256MiB` | client data the proxy holds, at least `64MiB`; see [Memory](#memory) | yes |
-| `node.max_server_message` | `64MiB` | the longest message taken from a server, such as a row of a result; from `64KiB` to `64MiB`. Lower it on a small instance: see [Memory](#memory) | yes, for each server connection from its next transaction on |
+| `node.max_server_message` | `64MiB` | the longest message taken from a server, such as a row of a result; from `64KiB` to `64MiB`. A guard, not a matter of memory: see [Memory](#memory) | yes, for each server connection from its next transaction on |
 | `node.cancel_permits_per_pool` | `4` | cancel requests on their way to servers for one pool, at least 1 | yes |
 | `node.tls.cert_file` | none | PEM certificate chain for clients; `[node.tls]` needs it and `key_file` | restart |
 | `node.tls.key_file` | none | PEM private key | restart |
@@ -245,32 +245,50 @@ was full) or a pool that stays near its half are the sign to raise the limit.
 message is thrown away. After it the client gets `FATAL 57P05` (`25P03` if it holds a server connection) and is closed. The two
 idle timeouts end its silence as well, if they are shorter. `COPY` data has no such time.
 
-It is still not a ceiling on the memory of the process. Not counted, but bounded:
+It is still not a ceiling on the memory of the process. Not counted in it, but bounded:
 
 | What | At most |
 |---|---|
-| each client: messages up to 64 KiB, the buffers to read from it and write to it, its session settings and what its open transaction does to them, TLS | about 1 MiB if it makes the most of all of them; an idle client takes a few KB |
-| each server connection: one message of a reply, which the proxy holds twice while it passes it on | 2 x `max_server_message`, and 64 KiB; otherwise twice the longest row, and 64 KiB |
-| each server connection: a batch of up to 256 messages that needs statements prepared again | 1 MiB |
+| each client: messages up to 64 KiB, the buffers to read from it and write to it, its session settings and what its open transaction does to them, TLS | about 1 MiB if it makes the most of all of them; an idle client takes a few KB, and less than 64 KiB more if its last reply left a buffer |
+| each server connection: what the proxy holds of a reply, however long its rows are | 256 KiB |
+| each server connection: the buffers of the TLS library while a reply passes, with TLS on both sides | 128 KiB |
 
 So the worst case for a node is
 
 ```
-memory_limit + max_clients x 1 MiB + the sum of upstream_max x (2 x max_server_message + 1 MiB)
+memory_limit + max_clients x 1 MiB + the sum of upstream_max x (256 KiB + 128 KiB for TLS)
 ```
 
-which takes clients that all do their worst at once. For sizing, use `memory_limit`, a few KB for each idle client, and for
-each server connection twice the longest row your applications read.
+which takes clients that all do their worst at once. With `upstream_max = 20` the part of the replies is 7.5 MiB. For sizing,
+use `memory_limit`, a few KB for each idle client, and that part.
 
-**Set `max_server_message` on a small instance.** The part of the replies, `upstream_max` x 2 x `max_server_message`, is the
-one a single tenant can bring about with a query: `select repeat('x', 60000000)` on each of its `pool_size` connections at the
-same time. With `upstream_max = 20` and the default of 64 MiB it is 2.5 GiB, and a process that is killed for want of memory
-takes all tenants with it. With `max_server_message = "4MiB"` it is 160 MiB, which with `memory_limit = "128MiB"` leaves room on
-an instance with 1 GiB. Choose it above the longest row, `COPY` line and value (a `bytea` or `json` column is sent as text, a
-`bytea` in twice its bytes) that your applications read: a longer one ends the client's connection with `08006`, each time it
-is asked for, and `server_lost` with the reason `reply_too_large` in the log. As with any lost connection, an open transaction
-is rolled back, but a statement or batch outside one may have been committed before, and the rest of a batch that the server
-already has can still run and be committed after the client gets the error.
+**The formula leaves out** what is small, or takes a special case:
+
+- the process itself, less than 10 MiB, and what the allocator keeps free for later: about 2.5 MiB were seen with 8 threads,
+  one for each processor
+- for a server connection with a batch of up to 256 messages that needs statements prepared again: 1 MiB
+- for a server connection whose server reports a parameter with a long value, or ends a statement with a long tag. Such a
+  message is read whole, up to 1 MiB, and there are up to five copies of it while it is passed on, counting the value before;
+  one stays with the connection. PostgreSQL's own parameters and tags are short, but for `search_path`, which it
+  reports from version 18 on
+- for a server connection that is asked what a transaction left of the settings: 256 KiB for the answer
+
+**A long row does not take more memory than a short one.** A message longer than 64 KiB is passed on in parts as it arrives, and
+the next part is read only when the client has taken the one before. A test holds the proxy to it: 20 rows of 64 MiB on 20
+connections at once, all of them stopped halfway, make the process grow by about 2 MiB, and by about 6 MiB with TLS on both
+sides. Two things follow:
+
+- **a client that reads a large row slowly holds its server connection** until it has read it, as with any long result.
+  `client_write_timeout` bounds the wait for each part, not for the row
+- **if the server is lost in the middle of a large row, the client's connection is closed without a message**: it already has a
+  part of the row, and would read an error as more of it
+
+**`max_server_message` is a guard on what a server may announce**, not a means to save memory: there is no need to lower it on a
+small instance. A longer message ends the client's connection with `08006`, each time it is asked for, and `server_lost` with
+the reason `reply_too_large` in the log. If you do lower it, choose it above the longest row, `COPY` line and value (a `bytea` or
+`json` column is sent as text, a `bytea` in twice its bytes) that your applications read. As with any lost connection, an open
+transaction is rolled back, but a statement or batch outside one may have been committed before, and the rest of a batch that the
+server already has can still run and be committed after the client gets the error.
 
 ## Timeouts and what a client sees
 
@@ -800,11 +818,11 @@ clients of the same (database, user) pool.
   may have the default instead of the login value. A `SET` after the `RESET` that stands is kept
 - **more sent right behind the end of a `COPY ... FROM STDIN` by the extended protocol, without waiting for its result**: a
   statement, or only a `Parse` or `Close`. If the `COPY` fails before the server reads any data, as with a
-  `BEFORE ... FOR EACH STATEMENT` trigger that raises, PostgreSQL goes on with what follows. The proxy closes both connections
-  instead, and the client gets the error of the `COPY` and then `08006`. After any other failure PostgreSQL skips it up to the
-  next `Sync`, and so does the proxy, but for one case that also ends in `08006`: a `Flush` at the end of it in place of a
-  `Sync`, and in it a `Close` that goes to the server (of a portal or the unnamed statement, or the proxy's own, to make room
-  for another prepared statement)
+  `BEFORE ... FOR EACH STATEMENT` trigger that raises, PostgreSQL goes on with what follows. Through the proxy it can end
+  in `08006` after the error of the `COPY`, with both connections closed: that is so if the proxy had already taken up what
+  follows when it read the error. After any other failure PostgreSQL skips it up to the next `Sync`, and so does the proxy,
+  but for one case that can also end in `08006`: a `Flush` at the end of it in place of a `Sync`, and in it a `Close` that goes
+  to the server (of a portal or the unnamed statement, or the proxy's own, to make room for another prepared statement)
 - a `Sync` sent in the middle of the data of such a `COPY` is not passed on. If the `COPY` fails before the server reads any
   data, PostgreSQL answers it and the proxy does not
 
@@ -830,9 +848,6 @@ Other limits that are easy to miss, each described where the link goes:
 - The CI workflow has never run.
 - A password change has no grace period: the old password stops working at the reload.
 - There is no limit on clients per pool; it is planned for a later milestone.
-- Replies of servers are bounded for each server connection (2 x `max_server_message`), not counted against `memory_limit` or
-  the pool's share of it. At the default of 64 MiB one tenant can make a small instance run out of memory: lower
-  `max_server_message` there ([Memory](#memory)).
 - The configuration comes only from a file.
 - [SECURITY.md](SECURITY.md) has no contact for reports yet.
 

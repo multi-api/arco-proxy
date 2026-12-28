@@ -4,7 +4,7 @@
 use arco_proxy_core::Secret;
 use arco_proxy_core::protocol::{Message, read_message, write_message};
 use arco_proxy_core::{ScramClient, protocol::MAX_STARTUP_LEN};
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Duration;
@@ -290,6 +290,20 @@ impl RawClient {
     /// The next message, or `None` once the peer has closed the connection.
     pub async fn try_recv(&mut self) -> Option<Message> {
         read_message(&mut self.stream, &mut self.buf).await.ok()
+    }
+
+    /// Reads `n` bytes and drops them as they come.
+    pub async fn discard(&mut self, n: usize) {
+        let buffered = n.min(self.buf.len());
+        self.buf.advance(buffered);
+        let mut left = n - buffered;
+        let mut chunk = vec![0; 64 * 1024];
+        while left > 0 {
+            let most = left.min(chunk.len());
+            let got = self.stream.read(&mut chunk[..most]).await.expect("recv");
+            assert!(got > 0, "closed with {left} bytes to come");
+            left -= got;
+        }
     }
 
     /// Every byte up to the end of the stream, and how that came: an error if it was not in good order, which over TLS
