@@ -80,13 +80,7 @@ async fn setup_with(test: &str, node: &str) -> Option<Env> {
     let permit = GATE.acquire().await.unwrap();
     let name = format!("t8_{test}");
     let pw = create_tenant(&pg, &name).await;
-    let toml = format!(
-        "[node]\n{node}\n{}\n\
-         [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
-         pool_size = 1\n",
-        pg.upstream("main", 10)
-    );
-    let proxy = spawn_proxy(Path::new(BIN), &toml).await;
+    let proxy = pool_proxy(&pg, &name, &pw, node).await;
     Some(Env {
         pg,
         proxy,
@@ -94,6 +88,17 @@ async fn setup_with(test: &str, node: &str) -> Option<Env> {
         pw,
         _permit: permit,
     })
+}
+
+/// A proxy with one pool of size 1 for the tenant `name`.
+async fn pool_proxy(pg: &TestPg, name: &str, pw: &str, node: &str) -> TestProxy {
+    let toml = format!(
+        "[node]\n{node}\n{}\n\
+         [[pools]]\nupstream = \"main\"\ndatabase = \"{name}\"\nuser = \"{name}\"\npassword = {{ value = \"{pw}\" }}\n\
+         pool_size = 1\n",
+        pg.upstream("main", 10)
+    );
+    spawn_proxy(Path::new(BIN), &toml).await
 }
 
 /// The first column of the first row of a simple query.
@@ -576,15 +581,14 @@ fn extended(sql: &[&str]) -> Exchanges {
 }
 
 /// Transactions of ten rounds by `c`, counted as by [`transactions_during`], and the tags of all it was told. `c`
-/// flushes the statistics itself: only its own backend can, and another client would have other parameters. Its
-/// first `select 1` is outside the count: it takes off the server what the client before left there.
+/// flushes the statistics itself: only its own backend can, and another client would have other parameters. The
+/// first flush, outside the count, also takes off the server what the client before left there.
 async fn transactions_of_rounds(
     env: &Env,
     admin: &Client,
     mut c: RawClient,
     round: &[Vec<Frame>],
 ) -> (i64, Vec<String>) {
-    c.query("select 1").await;
     assert_eq!(tags(&c.query(FLUSH).await), "TDCZ");
     let before = xact_commits(admin, &env.name).await;
     let mut told = Vec::new();
@@ -597,22 +601,17 @@ async fn transactions_of_rounds(
     (xact_commits(admin, &env.name).await - before, told)
 }
 
-/// What ten rounds cost on a direct connection and through the proxy: the lowest of three tries for each, since an
-/// autovacuum worker can only add to a count.
-async fn cost_directly_and_through_the_proxy(
-    env: &Env,
-    admin: &Client,
-    round: &[Vec<Frame>],
-) -> (i64, i64) {
-    let (mut direct, mut proxied) = (i64::MAX, i64::MAX);
-    for _ in 0..3 {
+/// What ten rounds cost in each of three tries, on a direct connection and through the proxy.
+async fn three_tries(env: &Env, admin: &Client, round: &[Vec<Frame>]) -> ([i64; 3], [i64; 3]) {
+    let (mut direct, mut proxied) = ([0; 3], [0; 3]);
+    for (direct, proxied) in direct.iter_mut().zip(&mut proxied) {
         let c = RawClient::connect_host(&env.pg.host, env.pg.port, &env.name, &env.name, &env.pw)
             .await
             .expect("direct connection");
         let (n, expected) = transactions_of_rounds(env, admin, c, round).await;
-        direct = direct.min(n);
+        *direct = n;
         let (n, told) = transactions_of_rounds(env, admin, env.raw().await, round).await;
-        proxied = proxied.min(n);
+        *proxied = n;
         assert_eq!(told, expected, "the proxy answers as the server does");
     }
     (direct, proxied)
@@ -620,9 +619,14 @@ async fn cost_directly_and_through_the_proxy(
 
 /// What needs no reset and no added round trip must go on needing none: each case costs as many transactions through
 /// the proxy as on a direct connection, where a replay, a reset and a question to the server would each be one more.
+///
+/// An autovacuum worker visiting the database can only add to a count. So the direct cost is the lowest of three
+/// tries, but every try through the proxy must equal it: a cost that is not paid each time is a cost too. A case
+/// that fails is run again, twice at most, and passes only if a whole run is clean. Every run has a proxy of its own,
+/// so that nothing a proxy or its server connection paid for once, or learned, is there already.
 #[tokio::test]
 async fn what_is_free_stays_free() {
-    let Some(env) = setup("free").await else {
+    let Some(mut env) = setup("free").await else {
         return;
     };
     // Autovacuum runs transactions in the database too; keep it off the tenant's table.
@@ -685,19 +689,34 @@ async fn what_is_free_stays_free() {
 
     let mut dear = Vec::new();
     for (name, round) in &cases {
-        let (direct, proxied) = cost_directly_and_through_the_proxy(&env, &admin, round).await;
-        eprintln!("{name}: direct {direct}, proxy {proxied}");
-        if proxied != direct {
-            dear.push(format!("{name}: direct {direct}, proxy {proxied}"));
+        let mut runs = Vec::new();
+        let clean = loop {
+            env.proxy = pool_proxy(&env.pg, &env.name, &env.pw, "").await;
+            let (direct, proxied) = three_tries(&env, &admin, round).await;
+            runs.push(format!("direct {direct:?}, proxy {proxied:?}"));
+            let clean = proxied.iter().all(|n| Some(n) == direct.iter().min());
+            if clean || runs.len() == 3 {
+                break clean;
+            }
+        };
+        let seen = format!("{name}: {}", runs.join("; again: "));
+        eprintln!("{seen}");
+        if !clean {
+            dear.push(seen);
         }
     }
     assert!(dear.is_empty(), "no longer free: {dear:#?}");
 
     // The measure sees a reset.
+    env.proxy = pool_proxy(&env.pg, &env.name, &env.pw, "").await;
     let round = simply(&["set statement_timeout = 1; select 1"]);
-    let (direct, proxied) = cost_directly_and_through_the_proxy(&env, &admin, &round).await;
-    eprintln!("a case that resets: direct {direct}, proxy {proxied}");
-    assert!(proxied > direct, "direct {direct}, proxy {proxied}");
+    let (direct, proxied) = three_tries(&env, &admin, &round).await;
+    let seen = format!("direct {direct:?}, proxy {proxied:?}");
+    eprintln!("a case that resets: {seen}");
+    assert!(
+        proxied.iter().all(|n| Some(n) > direct.iter().min()),
+        "{seen}"
+    );
 }
 
 /// What a raw client has been told about reported parameters: the ParameterStatus set at login, then every
