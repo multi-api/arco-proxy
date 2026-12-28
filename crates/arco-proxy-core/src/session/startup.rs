@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use super::limiter::Verdict;
 use super::stream::{ClientStream, FrontendReader};
 use super::{SessionError, Shared};
 use crate::auth::{AuthError, ScramServer, ScramVerifier};
@@ -185,8 +186,8 @@ where
         truncate(user, MAX_SHOWN_NAME)
     );
 
-    // Checked and reserved in one step, so parallel attempts cannot all pass before the first one fails.
-    let Some(mut attempt) = shared.auth_limiter.begin(peer.ip()) else {
+    // Pre-check on recorded failures only: a key at its limit is refused before any SCRAM work.
+    let Some(mut attempt) = shared.auth_limiter.begin(peer.ip(), database, user) else {
         return refuse(
             &mut stream,
             "53300",
@@ -217,7 +218,7 @@ where
     write_flush(&mut stream, &out).await?;
     out.clear();
 
-    // Before server-first, an attempt that ends for any reason only releases its reservation.
+    // An attempt that ends before server-first records nothing.
     let msg = read_password_message(&mut stream, &mut reader).await?;
     let Some((mechanism, client_first)) = parse_sasl_initial(&msg) else {
         return sasl_violation(&mut stream).await;
@@ -236,9 +237,17 @@ where
     out.clear();
 
     let msg = read_password_message(&mut stream, &mut reader).await?;
-    match (scram.handle_client_final(&msg), pool) {
-        (Ok(server_final), Some(pool)) => {
-            attempt.succeeded();
+    let server_final = match scram.handle_client_final(&msg) {
+        Ok(m) => Some(m),
+        Err(AuthError::BadProof) => None,
+        // A malformed client-final after the salt was sent: the attempt is dropped without a verdict, which records a
+        // failure.
+        Err(_) => return sasl_violation(&mut stream).await,
+    };
+    // The verdict and the limit are decided together, so parallel attempts reveal at most ten verdicts per key.
+    let proof_ok = server_final.is_some() && pool.is_some();
+    match (attempt.judge(proof_ok), server_final, pool) {
+        (Verdict::Accepted, Some(server_final), Some(pool)) => {
             auth_request(&mut out, 12, &server_final);
             auth_request(&mut out, 0, &[]);
             write_flush(&mut stream, &out).await?;
@@ -249,12 +258,16 @@ where
                 key_len,
             }))
         }
-        (Ok(_) | Err(AuthError::BadProof), _) => {
-            attempt.failed();
-            refuse(&mut stream, "28P01", &failed, SessionError::AuthFailed).await
+        (Verdict::Limited, _, _) => {
+            refuse(
+                &mut stream,
+                "53300",
+                "too many failed login attempts",
+                SessionError::Refused("too many failed login attempts"),
+            )
+            .await
         }
-        // A malformed client-final after the salt was sent counts as a failure (the attempt is dropped disclosed).
-        (Err(_), _) => sasl_violation(&mut stream).await,
+        _ => refuse(&mut stream, "28P01", &failed, SessionError::AuthFailed).await,
     }
 }
 

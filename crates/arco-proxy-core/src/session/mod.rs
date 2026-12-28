@@ -28,7 +28,7 @@ mod startup;
 pub mod statements;
 mod stream;
 
-pub use limiter::AuthLimiter;
+pub use limiter::{AuthLimiter, LoginAttempt, Verdict};
 
 use std::collections::HashMap;
 use std::fmt;

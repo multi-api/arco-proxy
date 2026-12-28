@@ -621,6 +621,57 @@ async fn rate_limits_failed_logins() {
     assert_eq!(code(&e), "53300", "{e}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burst_of_valid_logins_is_not_limited() {
+    let Some(env) = setup("burst", 1, "").await else {
+        return;
+    };
+    let a = env.name(0).to_string();
+    let pw = env.pw(0).to_string();
+    let logins: Vec<_> = (0..200)
+        .map(|_| {
+            let (port, a, pw) = (env.proxy.port, a.clone(), pw.clone());
+            tokio::spawn(async move { connect(port, &a, &a, &pw).await.map_err(|e| code(&e)) })
+        })
+        .collect();
+    let mut clients = Vec::new();
+    for t in logins {
+        match t.await.unwrap() {
+            Ok(c) => clients.push(c),
+            Err(code) => panic!("a valid login was refused with {code}"),
+        }
+    }
+    assert_eq!(clients.len(), 200);
+    // Sessions are usable (one at a time: the pool has two connections).
+    for (c, _) in clients.iter().take(5) {
+        assert_eq!(row(c, "select 1").await, vec!["1"]);
+    }
+}
+
+#[tokio::test]
+async fn one_tenant_failing_does_not_lock_out_another() {
+    let Some(env) = setup("lockout", 2, "").await else {
+        return;
+    };
+    let (a, b) = (env.name(0), env.name(1));
+    let mut answers = Vec::new();
+    for _ in 0..15 {
+        let e = connect(env.proxy.port, a, a, "wrong").await.err().unwrap();
+        answers.push(code(&e));
+    }
+    assert!(answers[..10].iter().all(|c| c == "28P01"), "{answers:?}");
+    assert!(answers[10..].iter().all(|c| c == "53300"), "{answers:?}");
+    // Same address, another tenant: not affected.
+    let c = env.client(1).await;
+    assert_eq!(row(&c, "select current_user").await, vec![b.to_string()]);
+    // The failing tenant itself stays limited, right password or not, until its minute is over.
+    let e = connect(env.proxy.port, a, a, env.pw(0))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(code(&e), "53300", "{e}");
+}
+
 #[tokio::test]
 async fn parallel_failures_are_limited() {
     let Some(env) = setup("parallel", 1, "").await else {
