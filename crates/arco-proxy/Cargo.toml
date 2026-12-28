@@ -3,6 +3,7 @@ name = "arco-proxy"
 description = "arco-proxy, a PostgreSQL connection pooler"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lints]

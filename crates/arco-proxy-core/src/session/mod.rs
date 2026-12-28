@@ -1506,6 +1506,42 @@ mod tests {
         assert_eq!(pool.stats().active + pool.stats().idle, 0);
     }
 
+    /// Sockets admitted at the same moment never exceed the cap, and every place comes back.
+    #[tokio::test]
+    async fn admit_grants_exactly_the_cap_under_contention() {
+        const CAP: usize = 7;
+        const THREADS: usize = 16;
+        let cfg = Arc::new(config(1));
+        let mut shared = Shared::new(cfg.clone(), UpstreamConnector::new(cfg))
+            .await
+            .unwrap();
+        // Below the validated minimum, so that the threads crowd the last places.
+        let mut changed = config(1);
+        changed.node.max_unauthenticated = CAP;
+        shared.config = Arc::new(changed);
+        for _ in 0..100 {
+            let start = std::sync::Barrier::new(THREADS);
+            let guards: Vec<Unauthenticated> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            (0..CAP).filter_map(|_| shared.admit()).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .flat_map(|t| t.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(guards.len(), CAP);
+            assert_eq!(shared.unauthenticated(), CAP);
+            drop(guards);
+            assert_eq!(shared.unauthenticated(), 0);
+        }
+    }
+
     /// Size of the large replies of [`stall_server`]: far beyond the client buffer of [`stalled_client`], far below
     /// [`FLUSH_AT`], so the whole reply up to ReadyForQuery is buffered and first written at the release-time flush.
     const BIG: usize = 16 * 1024;
