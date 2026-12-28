@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The measurements of section 7 of the design, from a load generator, against the arco-proxy and the PgBouncer that
+# The measurements of the performance targets (README.md), from a load generator, against the arco-proxy and the PgBouncer that
 # bench/server.sh started on <proxy-host>, in front of the PostgreSQL <pg-host>. Prints, in Markdown, the tables of
 # bench/RESULTS.md for this run: what was run, the targets this run can judge, and every measurement.
 # Usage: bench/run.sh <proxy-host> <pg-host>          see bench/README.md
@@ -308,7 +308,7 @@ cat <<MARKDOWN
 |---|---|---|
 MARKDOWN
 
-# The targets of section 7 of the design. One that this run was not set up for says why, never "met". Memory is judged on
+# The performance targets of README.md. One that this run was not set up for says why, never "met". Memory is judged on
 # the KiB that were read, not on the rounded figures of the full table, and shown with enough digits that a miss by one
 # KiB does not read as the limit.
 awk -F'|' -v instance="$proxy_instance" -v plain="$([ "$sslmode" = disable ] && echo 1)" -v vcpus="$vcpus" \
@@ -321,7 +321,7 @@ awk -F'|' -v instance="$proxy_instance" -v plain="$([ "$sslmode" = disable ] && 
     printf "| %s | %s | %s |\n", target, result, number
   }
   function get(m, t) { return (m, t) in cell ? cell[m, t] : "-" }
-  # Why this machine does not judge a target that names a t4g.nano, or one of the two instance types of section 7.
+  # Why this machine does not judge a target that names a t4g.nano, or one of the two instance types of the targets.
   function not_nano() { return instance == "t4g.nano" ? "" : "instance type " instance ", not t4g.nano" }
   function not_either() {
     return instance == "t4g.nano" || instance == "t4g.small" ? "" : "instance type " instance ", not t4g.nano or t4g.small"

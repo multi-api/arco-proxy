@@ -2860,7 +2860,7 @@ impl Given {
 const EMPTY_CUSTOM: &str = "the empty custom value";
 
 /// The only differences from a session of its own that a client of the proxy may show, each with its reason. Each
-/// says which value the client may show instead of the reference's. All are permanent: section 5.2 of the design leaves
+/// says which value the client may show instead of the reference's. All are permanent: the design leaves
 /// them as they are.
 fn accepted(name: &str, history: &History) -> Option<&'static str> {
     let p = NAMES.iter().position(|n| *n == name).expect("a name");

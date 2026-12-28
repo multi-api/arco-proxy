@@ -1,6 +1,6 @@
 # Benchmark results
 
-**Not measured yet.** The targets of section 7 of the [design](../docs/superpowers/specs/arco-proxy-design.md)
+**Not measured yet.** The [performance targets](../README.md#performance)
 have not been measured on real hardware. No number taken on a laptop goes on this page.
 
 How to measure, and what each row means, is in [README.md](README.md#steps). `bench/run.sh` prints the three tables below

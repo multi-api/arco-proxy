@@ -8,8 +8,8 @@ RDS and Aurora in particular) and for short-lived clients such as AWS Lambda fun
 **Pre-release. Do not run it in production yet**: see [Known gaps before production](#known-gaps-before-production).
 Milestone 3 is the public beta. Built: the core proxy, timeouts and limits, logs, reload, the admin console, metrics and a
 status page, and for the beta a limit on clients for each pool, replies that are never held whole, a release build and
-the guides. Not there yet: a published release, measurements on real hardware, AWS SSM Parameter Store as a
-configuration source, and Arco Cloud mode.
+the guides. Each version has archives and a container image: see [Installing](docs/operations.md#installing). Not there
+yet: measurements on real hardware, AWS SSM Parameter Store as a configuration source, and Arco Cloud mode.
 
 ## What it is
 
@@ -62,7 +62,7 @@ Other clients are not tested as such. The Rust integration tests drive the proxy
 raw protocol client.
 
 The Rust test suites pass against PostgreSQL 14, 15, 16, 17 and 18 (on 14 one test that measures round trips through
-`pg_stat_force_next_flush()`, which 14 lacks, skips). The CI workflow, which has never run, is set up to run them on
+`pg_stat_force_next_flush()`, which 14 lacks, skips). The CI workflow runs them on
 those five, and the isolation gate and the PDO suite on 16 and 18. By hand, the gate and the PDO suite have also passed
 on 14, 15 and 17, at an earlier commit of Milestone 2.
 
@@ -138,7 +138,6 @@ If the burst of 1,000 clients misses on a `t4g.nano`, `t4g.micro` becomes the de
 ## Known gaps before production
 
 - The performance targets have not been measured on real hardware. The harness is in [`bench/`](bench/README.md).
-- The CI workflow has never run.
 - A password change has no grace period: the old password stops working at the reload.
 - The configuration comes only from a file.
 - A session-level advisory lock that a client leaves behind can block clients of other pools of the same database, up to
@@ -147,7 +146,6 @@ If the burst of 1,000 clients misses on a `t4g.nano`, `t4g.micro` becomes the de
   few of them can hold a whole pool. Set a `statement_timeout` on the role of each pool: see
   [Timeouts](docs/operations.md#timeouts-and-what-a-client-sees).
 - A server that still accepts TCP but no longer speaks the protocol is waited for without a limit: see the same place.
-- Vulnerability reports are not yet accepted: see [SECURITY.md](SECURITY.md).
 
 The smaller gaps of the proxy itself are listed with these two in [Limitations](docs/limitations.md#known-gaps).
 

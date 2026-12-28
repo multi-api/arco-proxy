@@ -4,10 +4,7 @@ arco-proxy sits between applications and PostgreSQL, so security reports are tak
 
 ## Reporting a vulnerability
 
-Reports go through GitHub's private vulnerability reporting for this repository.
-
-**Reports are not yet accepted.** That starts when the repository is public and its owner has switched private
-vulnerability reporting on. Do not report a security defect in a public issue or pull request.
+Send reports by e-mail to <joaquin@multiapi.cl>. Do not report a security defect in a public issue or pull request.
 
 A report should include the version or commit, a description of the problem and, if possible, steps to reproduce. Never
 include real credentials or production data in it.

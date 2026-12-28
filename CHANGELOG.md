@@ -4,7 +4,7 @@ Versions below 1.0 may change settings and behaviour between minor versions; wha
 workflow publishes the entry of the version as the notes of the release, and refuses one without a date: an entry dated
 `YYYY-MM-DD` is not released.
 
-## 0.1.0 - YYYY-MM-DD
+## 0.1.0 - 2026-12-28
 
 First public pre-release. Do not run it in production yet: the README lists the known gaps.
 

@@ -21,7 +21,11 @@ do, or does otherwise than PostgreSQL, is in [Limitations](limitations.md).
 
 ## Installing
 
-Nothing is published yet: binary and image are built from the repository, with only Docker installed.
+Each version is published as a pre-release on the releases page of the repository, with an archive for `linux-amd64` and
+one for `linux-arm64` (the binary, its `.sha256`, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`), and as the container
+image `ghcr.io/multi-api/arco-proxy:<version>` for both architectures. A published version is never replaced.
+
+The same can be built from the repository, with only Docker installed:
 
 ```sh
 scripts/release-build
@@ -409,11 +413,12 @@ below its idle limit. There is no retry in the proxy when a connection is lost w
 
 **A server that still accepts TCP but no longer speaks the protocol is waited for without a limit.** The host or its
 kernel answers while PostgreSQL itself does nothing: a stopped process, or storage that stalls, as can happen in an
-incident of the instance. Keep-alive and the user timeout see nothing wrong, and `statement_timeout` does not run
-either. There is no timeout for a client that was handed such a connection, neither while the proxy applies the
+incident of the instance. Keep-alive sees nothing wrong, and `statement_timeout` does not run either; the user timeout
+ends only a connection that has data waiting to be sent, which is not the usual case (this has not been tried against
+such a server). There is no timeout for a client that was handed such a connection, neither while the proxy applies the
 client's settings to it nor once a statement has been sent: the client waits, its leaving goes unnoticed, and the place
 in the pool stays taken. What you see: `arco_proxy_oldest_transaction_seconds` keeps growing, `SHOW CLIENTS` has
-clients that stay `active`, nothing about them is in the log, and once the pool is full the others get `53300` (new
+clients that stay `active` or `in_transaction`, nothing about them is in the log, and once the pool is full the others get `53300` (new
 server connections are not affected in the same way: `connect_timeout` bounds the opening). What you can do: restart
 PostgreSQL or fail it over, so that its connections are closed or become unreachable, and the clients get `08006`; or
 restart the proxy, which cuts them at the end of `shutdown_grace`. Give the applications a timeout of their own for a

@@ -1,11 +1,11 @@
 # Benchmarks
 
-The harness that measures the targets of section 7 of the [design](../docs/superpowers/specs/arco-proxy-design.md),
+The harness that measures the [performance targets](../README.md#performance),
 arco-proxy beside PgBouncer on one machine. The proxy it measures is the released one: the image that
 [`scripts/release-build`](../scripts/release-build) makes, with the static binary, not a development build. **The
 measurements on real hardware have not been made yet.** Their page is [RESULTS.md](RESULTS.md).
 
-**Numbers taken in Docker on a laptop are not valid for section 7**: not those of a Mac, not those of any machine that
+**Numbers taken in Docker on a laptop are not valid for the targets**: not those of a Mac, not those of any machine that
 also runs the load or the database. A local run shows that the harness works, nothing else.
 
 ## What is asked
